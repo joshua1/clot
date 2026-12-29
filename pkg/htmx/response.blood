@@ -1,0 +1,162 @@
+namespace htmx
+
+// What an answer tells htmx, in front of what it swaps in: `(htmx.HxRetarget("#errors"), fragment)` in a `.clot` file,
+// where `htmx.HxRetarget("#errors")` stands for `htmx.HxRetarget { value: "#errors" }`.
+
+/// Where the answer goes, seen from the target.
+@derive(Copy, Eq, Show)
+pub enum SwapOption {
+    /// In the target, in place of what was there.
+    InnerHtml
+    /// In place of the target itself.
+    OuterHtml
+    BeforeBegin
+    AfterBegin
+    BeforeEnd
+    AfterEnd
+    /// Nowhere: the target is removed.
+    Delete
+    /// Nowhere.
+    None
+}
+/// What htmx calls it, such as `innerHTML`.
+pub fn SwapOption.as_str(s: SwapOption) -> str {
+    match s {
+        .InnerHtml => "innerHTML", .OuterHtml => "outerHTML", .BeforeBegin => "beforebegin", .AfterBegin => "afterbegin"
+        .BeforeEnd => "beforeend", .AfterEnd => "afterend", .Delete => "delete", .None => "none"
+    }
+}
+
+/// An address in a header: letters outside ASCII are written as `%XX`.
+priv fn address(url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(url.len())
+    let raw: [u8] = url
+    for c in raw { if c >= 127 { out.push_byte('%'); out.push_hex(c.to_u64(), 2, .Upper) } else { out.push_byte(c) } }
+    out.into_str_lossy()
+}
+
+/// Adds this address to the browser's history.
+@derive(Eq, Show)
+pub struct HxPushUrl { pub value: str }
+/// Leaves the history as it is, whatever the page's own attributes say.
+pub fn HxPushUrl.prevent() -> HxPushUrl { HxPushUrl { value: "false" } }
+impl clotweb.IntoResponseParts for HxPushUrl {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { clotweb.Error } { clotweb.set_header(mut r, HX_PUSH_URL, address(v.value))? }
+}
+/// Shows this address in the browser, instead of the one it had.
+@derive(Eq, Show)
+pub struct HxReplaceUrl { pub value: str }
+/// Leaves the address as it is, whatever the page's own attributes say.
+pub fn HxReplaceUrl.prevent() -> HxReplaceUrl { HxReplaceUrl { value: "false" } }
+impl clotweb.IntoResponseParts for HxReplaceUrl {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { clotweb.Error } { clotweb.set_header(mut r, HX_REPLACE_URL, address(v.value))? }
+}
+/// Sends the browser to another page, as a link would.
+@derive(Eq, Show)
+pub struct HxRedirect { pub value: str }
+impl clotweb.IntoResponseParts for HxRedirect {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { clotweb.Error } { clotweb.set_header(mut r, HX_REDIRECT, address(v.value))? }
+}
+/// Has the browser load the whole page again.
+@derive(Copy, Eq, Show)
+pub struct HxRefresh { pub value: bool }
+impl clotweb.IntoResponseParts for HxRefresh {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { clotweb.Error } { clotweb.set_header(mut r, HX_REFRESH, if v.value { "true" } else { "false" })? }
+}
+/// Swaps the answer in another way than the page's `hx-swap` says.
+@derive(Copy, Eq, Show)
+pub struct HxReswap { pub value: SwapOption }
+impl clotweb.IntoResponseParts for HxReswap {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { clotweb.Error } { clotweb.set_header(mut r, HX_RESWAP, v.value.as_str())? }
+}
+/// Puts the answer in the element that this CSS selector finds, instead of the page's `hx-target`.
+@derive(Eq, Show)
+pub struct HxRetarget { pub value: str }
+impl clotweb.IntoResponseParts for HxRetarget {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { clotweb.Error } { clotweb.set_header(mut r, HX_RETARGET, v.value)? }
+}
+/// Takes only what this CSS selector finds in the answer, instead of the page's `hx-select`.
+@derive(Eq, Show)
+pub struct HxReselect { pub value: str }
+impl clotweb.IntoResponseParts for HxReselect {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { clotweb.Error } { clotweb.set_header(mut r, HX_RESELECT, v.value)? }
+}
+
+/// Has htmx get another page and swap that in, without loading the browser's page again:
+/// `htmx.HxLocation.new("/home").target("#main")`. What isn't said is as htmx does it itself.
+pub struct HxLocation {
+    priv path: str
+    /// As htmx names them, with their JSON.
+    priv options: Vec<(str, str)> = []
+}
+pub fn HxLocation.new(path: str) -> HxLocation { HxLocation { path: address(path) } }
+priv fn HxLocation.having(move l: HxLocation, name: str, move json: str) -> HxLocation {
+    l.options = l.options.filter { o => o.0 != name }
+    l.options.push((name.clone(), json))
+    l
+}
+/// The element the request comes from.
+pub fn HxLocation.source(move l: HxLocation, source: str) -> HxLocation { l.having("source", std.json.encode(source)) }
+/// The event that is said to have set it off.
+pub fn HxLocation.event(move l: HxLocation, event: str) -> HxLocation { l.having("event", std.json.encode(event)) }
+/// JavaScript that deals with the answer.
+pub fn HxLocation.handler(move l: HxLocation, handler: str) -> HxLocation { l.having("handler", std.json.encode(handler)) }
+/// Where the answer goes, as a CSS selector.
+pub fn HxLocation.target(move l: HxLocation, target: str) -> HxLocation { l.having("target", std.json.encode(target)) }
+pub fn HxLocation.swap(move l: HxLocation, swap: SwapOption) -> HxLocation { l.having("swap", std.json.encode(swap.as_str())) }
+/// Which part of the answer is taken, as a CSS selector.
+pub fn HxLocation.select(move l: HxLocation, select: str) -> HxLocation { l.having("select", std.json.encode(select)) }
+/// What is sent along: a struct whose fields are the values.
+pub fn HxLocation.values<T: std.Json>(move l: HxLocation, values: T) -> HxLocation { l.having("values", std.json.encode(values)) }
+/// Headers to send along: a struct or map.
+pub fn HxLocation.headers<T: std.Json>(move l: HxLocation, headers: T) -> HxLocation { l.having("headers", std.json.encode(headers)) }
+/// The address alone, or JSON when there is more to say.
+priv fn HxLocation.header(l: HxLocation) -> str {
+    if l.options.is_empty() { return l.path.clone() }
+    let fields = l.options.clone()
+    fields.push(("path", std.json.encode(l.path)))
+    fields.sort_by { (a: (str, str), b: (str, str)) -> Ordering => a.0.cmp(b.0) }
+    object(fields)
+}
+/// A JSON object of fields whose values are JSON already.
+priv fn object(fields: Vec<(str, str)>) -> str { clotweb.header_json("{${std.text.join(fields.map { f => "${std.json.encode(f.0)}:${f.1}" }, ",")}}") }
+impl clotweb.IntoResponseParts for HxLocation {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { clotweb.Error } { clotweb.set_header(mut r, HX_LOCATION, v.header())? }
+}
+
+/// An event for the page, and what goes with it as JSON.
+pub struct HxEvent { pub name: str, priv data: Option<str> = .None }
+pub fn HxEvent.new(name: str) -> HxEvent { HxEvent { name: name.clone() } }
+/// The page's code finds `data` in `event.detail`: a struct's fields as they are, and anything else as `value`.
+pub fn HxEvent.with_data<T: std.Json>(name: str, data: T) -> HxEvent { HxEvent { name: name.clone(), data: .Some(std.json.encode(data)) } }
+/// What an [[HxResponseTrigger]] can be made of: a name such as `"saved"`, or an [[HxEvent]].
+pub trait IntoHxEvent { fn into_event(v: Self) -> HxEvent }
+impl IntoHxEvent for str { fn into_event(v: Self) -> HxEvent { HxEvent.new(v) } }
+impl IntoHxEvent for HxEvent { fn into_event(v: Self) -> HxEvent { v.clone() } }
+
+/// When the events of an answer happen.
+@derive(Copy, Eq, Show)
+pub enum TriggerTiming { Receive, AfterSettle, AfterSwap }
+
+/// Sets off events in the browser: `htmx.HxResponseTrigger.receive(["saved"])`.
+pub struct HxResponseTrigger { pub timing: TriggerTiming, pub events: Vec<HxEvent> }
+/// As soon as the answer is there.
+pub fn HxResponseTrigger.receive<T: IntoHxEvent>(events: [T]) -> HxResponseTrigger { triggers(.Receive, events) }
+/// Once what was swapped in has settled.
+pub fn HxResponseTrigger.after_settle<T: IntoHxEvent>(events: [T]) -> HxResponseTrigger { triggers(.AfterSettle, events) }
+/// Once the answer is swapped in.
+pub fn HxResponseTrigger.after_swap<T: IntoHxEvent>(events: [T]) -> HxResponseTrigger { triggers(.AfterSwap, events) }
+priv fn triggers<T: IntoHxEvent>(timing: TriggerTiming, events: [T]) -> HxResponseTrigger {
+    let all: Vec<HxEvent> = []
+    for e in events { all.push(T.into_event(e)) }
+    HxResponseTrigger { timing, events: all }
+}
+impl clotweb.IntoResponseParts for HxResponseTrigger {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { clotweb.Error } {
+        let name = match v.timing { .Receive => HX_TRIGGER, .AfterSettle => HX_TRIGGER_AFTER_SETTLE, .AfterSwap => HX_TRIGGER_AFTER_SWAP }
+        // htmx reads names alone as a list, and anything else as JSON.
+        let plain = v.events.all { e => e.data is .None }
+        let value = if plain { std.text.join(v.events.map { e => e.name.clone() }, ", ") } else { object(v.events.map { e => (e.name.clone(), e.data.clone() ?? "null") }) }
+        clotweb.set_header(mut r, name, value)?
+    }
+}

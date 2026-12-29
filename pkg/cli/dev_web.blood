@@ -1,0 +1,200 @@
+namespace clotcli
+
+// The small web server of `clot dev`. Pages of the app load `/dev.js` from it and keep a WebSocket open, over
+// which they hear about builds; the app itself asks for `/ready/ADDRESS` when it can be used. It outlives the
+// app, so pages stay connected while that is replaced.
+
+/// The first port to try, as in Topcoat.
+priv const WEB_PORT: u16 = 59_039
+priv const WEB_PORTS: u16 = 100
+priv const HEAD_MAX: u64 = 16_384
+/// How long someone may take to say what they want.
+priv const HEAD_NS: u64 = 10_000_000_000
+priv const TOKEN_DOOR: u64 = 0
+priv const TOKEN_KEYS: u64 = 1
+
+/// What the pages hear. The browser script knows these words.
+@derive(Copy, Eq, Show)
+pub enum News { Rebuilding, BuildFailed, AppExited, Reload, UpToDate }
+pub fn News.word(n: News) -> str {
+    match n { .Rebuilding => "rebuilding", .BuildFailed => "build-failed", .AppExited => "app-exited", .Reload => "reload", .UpToDate => "up-to-date" }
+}
+
+/// Someone connected.
+pub linear struct Guest {
+    priv fd: std.os.Fd, priv id: u64, priv came: u64
+    priv rx: std.bytes.Bytes, priv tx: std.bytes.Bytes
+    /// This one has a WebSocket.
+    priv open: bool = false
+    /// Nothing more to say once `tx` is gone.
+    priv last: bool = false
+    priv dead: bool = false
+    /// The poller tells when there's room to write.
+    priv waits: bool = false
+}
+pub linear struct Web {
+    priv door: std.os.Fd, priv poller: std.sys.Poller, priv port: u16
+    priv guests: Vec<Guest>, priv next: u64 = 2
+    /// What a page that connects now has to know.
+    priv standing: Option<News> = .None
+}
+/// What happened during a turn.
+pub struct Turn { priv ready: Option<str> = .None, priv keys: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn Web.open(keys: bool) -> Web needs { std.sys.Net, std.sys.Poll } fails { Trouble, std.sys.IoError } {
+    for i in 0..WEB_PORTS {
+        let port = WEB_PORT + i
+        let door = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) { .Ok(d) => d, .Err(_) => continue }
+        errdefer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poller, door.borrow().raw_fd(), std.sys.Token { raw: TOKEN_DOOR }, std.sys.Interest.of(.Readable))?
+        if keys { std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: TOKEN_KEYS }, std.sys.Interest.of(.Readable))? }
+        return Web { door, poller, port, guests: Vec.new_linear<Guest>() }
+    }
+    fail Trouble { message: "every port from $WEB_PORT to ${WEB_PORT + WEB_PORTS - 1} is taken, so pages couldn't hear about new builds" }
+}
+pub fn Web.close(move w: Web) needs { std.sys.Net, std.sys.Poll } {
+    let Web { door, poller, port: _, guests, next: _, standing: _ } = move w
+    for g in move guests { std.sys.Net.close_quiet(fd_of(move g)) }
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move door)
+}
+priv fn fd_of(move g: Guest) -> std.os.Fd {
+    let Guest { fd, id: _, came: _, rx: _, tx: _, open: _, last: _, dead: _, waits: _ } = move g
+    fd
+}
+
+/// Tells every page.
+pub fn Web.tell(mut w: Web, news: News) needs { std.sys.Net, std.sys.Poll } {
+    // After these the app that runs is the newest there is.
+    w.standing = if news == .Reload || news == .UpToDate { .None } else { .Some(news) }
+    for i in 0..w.guests.len() {
+        if !w.guests[i].open { continue }
+        push_word(mut w.guests[i].tx, news)
+        w.serve(i)
+    }
+    w.sweep()
+}
+/// A text message. All the words are short.
+priv fn push_word(mut tx: std.bytes.Bytes, news: News) {
+    let word = news.word()
+    tx.push_byte(0x81)
+    tx.push_byte(word.len().to_u8())
+    tx.push_str(word)
+}
+
+/// Waits until something happens, but no longer than `wait_ns`, and answers whoever asked something.
+pub fn Web.turn(mut w: Web, wait_ns: u64, now: u64) -> Turn needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let turn = Turn {}
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut w.poller, mut events, .Some(wait_ns)) ?? 0
+    for e in events {
+        if e.token.raw == TOKEN_DOOR { w.let_in(now); continue }
+        if e.token.raw == TOKEN_KEYS {
+            let n = std.sys.Stdio.read_in_max(mut turn.keys, 256) ?? 0
+            if n == 0 { std.sys.Poll.deregister(mut w.poller, 0) ?? () }
+            continue
+        }
+        for i in 0..w.guests.len() { if w.guests[i].id == e.token.raw { let standing = w.standing; w.guests[i].hear(standing, mut turn); w.serve(i) } }
+    }
+    for i in 0..w.guests.len() { if !w.guests[i].open && now >= w.guests[i].came + HEAD_NS { w.guests[i].dead = true } }
+    w.sweep()
+    turn
+}
+pub fn Web.let_in(mut w: Web, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let fd = match try std.sys.Net.accept_nonblocking(w.door) { .Ok(f) => f, .Err(_) => return }
+        let id = w.next
+        w.next += 1
+        let known: Option<()> = try std.sys.Poll.register(mut w.poller, fd.borrow().raw_fd(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))
+        if known.is_none() { std.sys.Net.close_quiet(move fd); continue }
+        w.guests.push_linear(Guest { fd, id, came: now, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+    }
+}
+/// Whether `e` only says that there is nothing to do yet.
+priv fn is_later(e: std.sys.IoError) -> bool {
+    match e.kind { .WouldBlock => true, .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR, _ => e.is_interrupted() }
+}
+pub fn Guest.hear(mut g: Guest, standing: Option<News>, mut turn: Turn) needs { std.sys.Net } {
+    match try std.sys.Net.recv_upto(g.fd, mut g.rx, HEAD_MAX) {
+        .Ok(n) => { if n == 0 { g.dead = true; return } }
+        .Err(e) => { if !is_later(e) { g.dead = true }; return }
+    }
+    if g.open {
+        // Pages have nothing to say, except goodbye.
+        if (g.rx.byte(0) & 0x0f) == 8 { g.tx.push_byte(0x88); g.tx.push_byte(0); g.last = true }
+        g.rx.clear()
+        return
+    }
+    let head = std.bytes.to_str(g.rx.view_of().to_vec()) ?? ""
+    if !head.contains("\r\n\r\n") { if g.rx.len() >= HEAD_MAX { g.dead = true }; return }
+    g.rx.clear()
+    answer(head, standing, mut g.tx, mut g.open, mut turn)
+    g.last = !g.open
+}
+/// Answers a request.
+priv fn answer(head: str, standing: Option<News>, mut tx: std.bytes.Bytes, mut open: bool, mut turn: Turn) {
+    let first = head.lines()[0].split(" ")
+    let path = if first.len() == 3 && first[0] == "GET" { first[1].clone() } else { "" }
+    if path == "/dev.js" || path.starts_with("/dev.js?") { reply(mut tx, "200 OK", "application/javascript; charset=utf-8", DEV_JS); return }
+    if path == "/ws" {
+        let .Some(key) = header_of(head, "sec-websocket-key") else { reply(mut tx, "400 Bad Request", "text/plain", "this is for WebSockets\n"); return }
+        let proof = std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+        tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${std.enc.base64_str(proof, .Standard)}\r\n\r\n")
+        open = true
+        if standing is .Some(news) { push_word(mut tx, news) }
+        return
+    }
+    if path.starts_with("/ready/") {
+        let at = path[7..].clone()
+        // It's shown in the terminal, and any page could ask for this.
+        if at.len() <= 21 && at.contains(":") && std.bytes.of_str(at).all({ b => b >= '0' && b <= ':' || b == '.' }) {
+            turn.ready = .Some(at)
+            reply(mut tx, "200 OK", "text/plain", "")
+            return
+        }
+    }
+    reply(mut tx, "404 Not Found", "text/plain", "there is nothing here\n")
+}
+priv fn reply(mut tx: std.bytes.Bytes, status: str, kind: str, body: str) {
+    tx.push_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    tx.push_str(body)
+}
+priv fn header_of(head: str, name: str) -> Option<str> {
+    for line in head.lines() {
+        let at: Option<u64> = try line.find(":")
+        if at is .Some(i) {
+            let said = line.clone()
+            if std.text.ascii_lower_str(said[..i].clone()) == name { return .Some(said[i + 1..].trim().clone()) }
+        }
+    }
+    .None
+}
+/// Writes what a guest is owed, as far as it takes it.
+pub fn Web.serve(mut w: Web, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    w.guests[i].send()
+    let waits = !w.guests[i].tx.is_empty()
+    if waits == w.guests[i].waits || w.guests[i].dead { return }
+    w.guests[i].waits = waits
+    let want = std.sys.Interest.of(.Readable)
+    std.sys.Poll.modify(mut w.poller, w.guests[i].fd.borrow().raw_fd(), std.sys.Token { raw: w.guests[i].id }, if waits { want.with(.Writable) } else { want }) ?? ()
+}
+pub fn Guest.send(mut g: Guest) needs { std.sys.Net } {
+    while !g.tx.is_empty() && !g.dead {
+        match try std.sys.Net.send_vectored2(g.fd, g.tx.view_of(), "") {
+            .Ok(n) => { if n == 0 { g.dead = true } else { g.tx.consume(n) } }
+            .Err(e) => { if !is_later(e) { g.dead = true }; break }
+        }
+    }
+    if g.tx.is_empty() && g.last { g.dead = true }
+}
+/// Lets go of those that are done.
+pub fn Web.sweep(mut w: Web) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < w.guests.len() {
+        if !w.guests[i].dead { i += 1; continue }
+        std.sys.Poll.deregister(mut w.poller, w.guests[i].fd.borrow().raw_fd()) ?? ()
+        match try w.guests.swap_remove(i) { .Ok(g) => std.sys.Net.close_quiet(fd_of(move g)), .Err(_) => {} }
+    }
+}

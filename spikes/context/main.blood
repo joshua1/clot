@@ -1,0 +1,54 @@
+namespace p2
+
+pub struct Post { id: u64, title: str }
+
+/// The request, reachable from any component without passing it along.
+pub shareable service Req { fn path() -> str; }
+pub layer Req.Of(path: str): Req { fn path() -> str { path.clone() } }
+
+pub shareable service Posts { fn get(id: u64) -> Post; fn hits() -> u64; }
+
+/// The slow source, counting how often it is asked.
+pub layer Posts.Slow: Posts {
+    let n: Shared<Atomic<u64>> = Shared.new_atomic<u64>(0)
+    fn get(id: u64) -> Post {
+        n.with { a => a.fetch_add(1, .SeqCst) }
+        Post { id, title: "post $id" }
+    }
+    fn hits() -> u64 { n.with { a => a.load(.SeqCst) } }
+}
+
+/// Per-request memoization: the same service, wrapped once per request.
+pub layer Posts.Memo: Posts needs { Posts } {
+    let seen: Shared<Mutex<Map<u64, Post>>> = Shared.new_mutex<Map<u64, Post>>(Map.new())
+    fn get(id: u64) -> Post {
+        let hit = Shared.with_mutex(seen, { m => m.lookup(id) })
+        if hit is .Some(p) { return p.clone() }
+        let p = Posts.get(id)
+        Shared.with_mutex(seen, { mut m => m.insert(id, p.clone()) })
+        p
+    }
+    fn hits() -> u64 { Posts.hits() }
+}
+
+priv fn title(id: u64) -> str needs { Posts, Req } { "${Req.path()}:${Posts.get(id).title}" }
+
+pub fn handle(path: str) -> str needs { Posts } {
+    provide { Req.Of(path), Posts.Memo } { "${title(1)} ${title(1)} ${title(2)}" }
+}
+
+test "a request layer and a memo layer nest per request" {
+    provide { Posts.Slow } {
+        assert handle("/a") == "/a:post 1 /a:post 1 /a:post 2"
+        assert Posts.hits() == 2
+        assert handle("/b") == "/b:post 1 /b:post 1 /b:post 2"
+        assert Posts.hits() == 4
+    }
+}
+
+test "siblings render at the same time and keep their order" {
+    provide { Posts.Slow, Req.Of("/c"), std.tasks.PoolTasks } {
+        let (a, b) = all { title(1), title(2) }
+        assert "$a $b" == "/c:post 1 /c:post 2"
+    }
+}

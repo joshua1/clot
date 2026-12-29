@@ -1,0 +1,5 @@
+namespace harbor
+
+/// Shows every address that nothing else serves as the 404 page, inside the root layout.
+#[page("/{*rest}", with(Metadata.new().title(PageError.NotFound.document_title())))]
+fn unknown_page() -> View fails { Error } { fail not_found() }

@@ -1,0 +1,16 @@
+namespace runtimedemo
+
+#[page("/show")]
+fn show_page() -> View {
+    let show = signal(false)
+
+    view! {
+        <button @click=$(|_e| show.toggle())>
+            "click to "
+            $(if show.get() { "hide" } else { "reveal" })
+        </button>
+
+        // A bind attribute keeps `hidden` in sync with the signal.
+        <div :hidden=$(!show.get())>"hello world!"</div>
+    }
+}

@@ -1,0 +1,9 @@
+/// Topcoat's `asset` example: an image that is built into the program.
+Package {
+    name: "assetdemo"
+    entry: "assetdemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,10 @@
+/// The first slice: a layout, a component, a counter and a slow region.
+Package {
+    name: "slice"
+    entry: "slice.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

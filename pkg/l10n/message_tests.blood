@@ -1,0 +1,168 @@
+namespace l10n_tests
+
+// These tests follow those of Topcoat's catalog.rs, translation.rs and format/*.rs. The words that are filled in have
+// marks around them that keep texts in two directions apart; `bare` takes them out.
+
+priv const EN: str = r#"title = Welcome
+items = { $count ->
+    [one] One item
+   *[other] { $count } items
+}
+login-input = Log in
+    .placeholder = Your name
+only-english = Only in English
+greeting = Hello, { $name }!
+"#
+priv const DE: str = r#"title = Willkommen
+items = { $count ->
+    [one] Ein Artikel
+   *[other] { $count } Artikel
+}
+login-input = Anmelden
+greeting = Hallo, { $name }!
+"#
+fn bare(text: str) -> str { text.replace("\u{2068}", "").replace("\u{2069}", "") }
+fn catalog(texts: Vec<(str, str)>) -> l10n.Catalog {
+    let locales: Vec<(l10n.Locale, Vec<str>)> = []
+    for t in texts { locales.push((at(t.0), [t.1.clone()])) }
+    l10n.Catalog.new(locales) catch { e => { dbg("$e"); l10n.Catalog.new([]) catch { _ => stop() } } }
+}
+fn stop() -> l10n.Catalog { let none: Vec<l10n.Catalog> = []; none[0].clone() }
+fn say(c: l10n.Catalog, locale: str, name: str, args: Vec<(str, l10n.Argument)>) -> str { bare(c.format(at(locale), name, args) ?? "none") }
+/// The text of the message `n`, in English, with `$n`.
+fn one(locale: str, text: str, n: f64) -> str { say(catalog([(locale.clone(), "n = $text\n")]), locale, "n", [l10n.arg("n", n)]) }
+
+test "messages come from the locale that serves the one that's wanted" {
+    let c = catalog([("en", EN), ("de", DE)])
+    same(say(c, "de-AT", "title", []), "Willkommen")
+    same(say(c, "en-US", "title", []), "Welcome")
+    same(say(c, "ja", "title", []), "none")
+    same(say(c, "en", "login-input.placeholder", []), "Your name")
+}
+test "a message the locale doesn't have" {
+    let c = catalog([("en", EN), ("de", DE)])
+    same(say(c, "de", "only-english", []), "none")
+    same(say(c, "de", "login-input.placeholder", []), "none")
+    same(say(c, "de", "missing", []), "none")
+}
+test "what's filled in is written as the language does" {
+    let c = catalog([("en", EN), ("de", DE)])
+    same(say(c, "de", "items", [l10n.arg("count", 1234u64)]), "1.234 Artikel")
+    same(say(c, "de", "items", [l10n.arg("count", 1u64)]), "Ein Artikel")
+    same(c.format(at("de"), "greeting", [l10n.arg("name", "Ada")]) ?? "", "Hallo, \u{2068}Ada\u{2069}!")
+}
+test "a country's locale takes what it lacks from its parents" {
+    let c = catalog([("de", DE), ("de-CH", "title = Gruezi\nlogin-input = Aamälde\n")])
+    same(say(c, "de-CH", "title", []), "Gruezi")
+    same(say(c, "de-CH", "greeting", [l10n.arg("name", "Ada")]), "Hallo, Ada!")
+    same(say(c, "de", "title", []), "Willkommen")
+    let e = catalog([("en", "color = Color\n"), ("en-001", "color = Colour\n"), ("en-AU", "title = Welcome\n"), ("en-US", "title = Welcome\n")])
+    same(say(e, "en-AU", "color", []), "Colour")
+    same(say(e, "en-US", "color", []), "Color")
+}
+test "a message is taken as a whole" {
+    let c = catalog([("de", "search = Suche\n    .title = Suchen\n"), ("de-CH", "search = Suechi\n")])
+    same(say(c, "de-CH", "search", []), "Suechi")
+    same(say(c, "de-CH", "search.title", []), "none")
+}
+fn refused(locales: Vec<(l10n.Locale, Vec<str>)>) -> str { match try l10n.Catalog.new(locales) { .Ok(_) => "it was fine", .Err(e) => "$e" } }
+test "mistakes in a catalog" {
+    same(refused([(at("en"), ["a = A\n", "a = B\n"])]), "`a` is defined twice in `en`")
+    same(refused([(at("zh"), ["a = A\n"]), (at("zh-Hans"), ["a = A\n"])]), "`zh` and `zh-Hans` are the same locale")
+    same(refused([(at("en"), ["a = A\nb = {\n"])]), "`en`, line 3, column 1: Expected an inline expression")
+}
+test "the locales of a catalog" {
+    let out: Vec<str> = []
+    for l in catalog([("en", EN), ("de-CH", DE)]).locales() { out.push("$l") }
+    same(std.text.join(out, " "), "en de-CH")
+}
+
+test "the options of NUMBER" {
+    same(one("de", "{ $$n }", 1234.5), "1.234,5")
+    same(one("en", "{ NUMBER($$n, minimumIntegerDigits: 2, minimumFractionDigits: 2) }", 7.0), "07.00")
+    same(one("en", "{ NUMBER($$n, maximumFractionDigits: 0) }", 2.5), "3")
+    same(one("en", "{ NUMBER($$n, minimumSignificantDigits: 3, maximumSignificantDigits: 3) }", 1234.5), "1,230")
+    same(one("de", "{ NUMBER($$n, useGrouping: \"false\") }", 1234.5), "1234,5")
+    same(one("de", "{ NUMBER($$n, style: \"percent\") }", 1234.5), "1234.5")
+}
+priv const FORMS: str = r#"{ $n ->
+    [zero] zero
+    [one] one
+    [two] two
+    [few] few
+    [many] many
+   *[other] other
+}"#
+test "the plural forms of a language" {
+    same(one("en", FORMS, 1.0), "one")
+    same(one("en", FORMS, 1.5), "other")
+    same(one("ru", FORMS, 21.0), "one")
+    same(one("ru", FORMS, 3.0), "few")
+    same(one("ru", FORMS, 5.0), "many")
+    same(one("ar", FORMS, 103.0), "few")
+    same(one("cy", FORMS, 0.0), "zero")
+    same(one("ja", FORMS, 1.0), "other")
+    // As it's shown, this is 1.0.
+    same(one("en", FORMS.replace("{ $$n ->", "{ NUMBER($$n, minimumFractionDigits: 1) ->"), 1.0), "other")
+    // No rules of its own: like English.
+    same(one("tlh", FORMS, 1.0), "one")
+}
+test "first, second, third" {
+    let text = FORMS.replace("{ $$n ->", "{ NUMBER($$n, type: \"ordinal\") ->")
+    same("${one("en", text, 1.0)} ${one("en", text, 2.0)} ${one("en", text, 3.0)} ${one("en", text, 11.0)} ${one("en", text, 22.0)}", "one two few other two")
+    same(one("de", text, 1.0), "other")
+}
+test "variants with a number or a word" {
+    same(one("en", "{ $$n ->\n    [0] none\n    [one] one\n   *[other] many\n}", 0.0), "none")
+    let c = catalog([("en", "who = { $$who ->\n    [admin] The boss\n   *[other] A user\n}\n")])
+    same(say(c, "en", "who", [l10n.arg("who", "admin")]), "The boss")
+    same(say(c, "en", "who", [l10n.arg("who", "someone")]), "A user")
+    same(say(c, "en", "who", []), "A user")
+}
+test "dates in messages" {
+    let c = catalog([("en", "plain = { $$date }\nlong = { DATETIME($$date, dateStyle: \"long\") }\nboth = { DATETIME($$date, dateStyle: \"short\", timeStyle: \"short\") }\nno-date = { DATETIME($$count) }\n")])
+    let args: Vec<(str, l10n.Argument)> = [l10n.arg("date", both()), l10n.arg("count", 1u64)]
+    same(say(c, "en", "plain", args), both().resolve_in(at("en")))
+    same(say(c, "en", "long", args), "October 12, 2026")
+    same(say(c, "en", "both", args), both().date_style(.Short).time_style(.Short).resolve_in(at("en")))
+    same(say(c, "en", "no-date", args), "DATETIME()")
+}
+test "messages and terms within messages" {
+    let c = catalog([("en", "-brand = { $$case ->\n    [long] Clot, the framework\n   *[short] Clot\n}\n    .kind = thing\nabout = About { -brand }\nmore = More about { -brand(case: \"long\") }\ninfo = { about }. { more.nothing }{ none }{ -none }\nkind = { -brand.kind ->\n    [thing] It\n   *[other] They\n}\n")])
+    same(say(c, "en", "about", [l10n.arg("case", "long")]), "About Clot")
+    same(say(c, "en", "more", []), "More about Clot, the framework")
+    same(say(c, "en", "info", []), "About Clot. {more.nothing}{none}{-none}")
+    same(say(c, "en", "kind", []), "It")
+}
+test "a term keeps its arguments after another term" {
+    let c = catalog([("en", "-inner = in\n-outer = { -inner(a: 1) } { $$x }\nm = { -outer(x: \"kept\") }\n")])
+    same(say(c, "en", "m", []), "in kept")
+}
+test "what can't be filled in shows its name" {
+    let c = catalog([("en", "a = { $$who }\nb = { NOPE() }\nc = { d }\nd = { c }\n")])
+    same(say(c, "en", "a", []), "{$$who}")
+    same(say(c, "en", "b", []), "{NOPE()}")
+    same(say(c, "en", "c", []), "{c}")
+    let none: Option<str> = .None
+    same(say(c, "en", "a", [l10n.arg("who", none)]), "")
+}
+test "a message can't grow without end" {
+    let text = "a = x\n"
+    for n in ["b", "c", "d"] { let from = match n { "b" => "a", "c" => "b", _ => "c" }; let ten = ""; for _ in 0..10 { ten.push("{ $from }") }; text.push("$n = $ten\n") }
+    let long = say(catalog([("en", text)]), "en", "d", [])
+    assert long.len() < 400
+}
+
+fn greeting(name: str) -> l10n.Translation { l10n.Translation.clot_new(packed(), name, [l10n.arg("name", "Ada"), l10n.arg("count", 8u64)]) }
+fn packed() -> str { fluent.pack([fluent.Locale { tag: (try fluent.Tag.parse("en")).ok() ?? fluent.Tag.unknown(), files: [fluent.parse(EN)] }, fluent.Locale { tag: (try fluent.Tag.parse("de")).ok() ?? fluent.Tag.unknown(), files: [fluent.parse(DE)] }]) }
+test "a translation is in the current locale or another one" {
+    let t = greeting("greeting")
+    provide { l10n.In(at("de")) } {
+        same(bare(t.resolve()), "Hallo, Ada!")
+        same(bare(t.resolve_in(at("en"))), "Hello, Ada!")
+    }
+}
+test "a translation that isn't there shows its name and arguments" {
+    same(greeting("missing.label").resolve_in(at("en")), "missing.label(name: \"Ada\", count: 8)")
+    same(greeting("greeting").resolve_in(at("fr")), "greeting(name: \"Ada\", count: 8)")
+}

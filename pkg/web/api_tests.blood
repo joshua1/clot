@@ -1,0 +1,131 @@
+namespace clotweb
+
+/// Pages beside routes of an app's own, and something mounted.
+priv layer Mixed: Pages {
+    fn routes() -> Vec<Route> { [Route { pattern: "/", id: 0 }, Route { pattern: "/posts", id: 1 }, Route { pattern: "/docs/*rest", id: 2 }] }
+    fn page(id: u64, req: http.Request, mut o: Out, _l: view Lines) -> Answer {
+        if id == 2 { o.raw(std.text.join(path_rest(req, 0), "|")); return .Done }
+        if !req.query().is_empty() { return .Reply(respond(not_found())) }
+        o.raw("page $id")
+        .Done
+    }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+    fn shards() -> Vec<Route> { [Route { pattern: "/_clot/shards/a", id: 0 }] }
+    fn endpoints() -> Vec<Endpoint> { [
+        Endpoint { method: .Post, pattern: "/posts", page: .Some(1) },
+        Endpoint { method: .Get, pattern: "/api/items/{id}" },
+        Endpoint { method: .Put, pattern: "/api/items/{id}", limit: BodyLimit.max(4) },
+        Endpoint { method: .Post, pattern: "/api/shop", origins: OriginPolicy.trust_origins(["https://shop.example"]) },
+        Endpoint { method: .Post, pattern: "/api/hook", origins: OriginPolicy.dangerous_disable() },
+        Endpoint { method: .Get, pattern: "/api/broken" },
+        Endpoint { method: .Post, pattern: "/api/big", limit: BodyLimit.max(3_000_000) },
+    ] }
+    fn endpoint(id: u64, req: http.Request, _l: view Lines, _run: Option<RunId>) -> Answer {
+        if id == 1 { return .Reply(respond("item ${path_value<str>(req, 0) ?? "?"}")) }
+        if id == 5 { return .Reply(respond(broken("sql.Error.Busy"))) }
+        .Reply(respond("route $id, ${req.body_bytes().len()} bytes"))
+    }
+    fn mounts() -> Vec<Endpoint> fails { http.RouteConflict } { [Endpoint { method: .Post, pattern: "/rpc/{name}" }] }
+    fn mounted(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(respond("mount ${meta.route_id} ${req.route_id} ${req.param(0) ?? ""}")) }
+}
+priv fn answer_to(move req: http.TestReq) -> (u16, str) needs { Pages, std.sys.Stdio } {
+    let res = ask(req)
+    (res.status, res.body_text() ?? "?")
+}
+priv fn allowed(move req: http.TestReq) -> str needs { Pages, std.sys.Stdio } {
+    let res = ask(req)
+    if res.status == 405 { (res.header("Allow") ?? "").to_owned() } else { "${res.status}" }
+}
+
+test "routes answer beside the pages" {
+    provide { std.sys.Stdio.Capture, Mixed } {
+        assert answer_to(http.TestReq.get("/posts")) == (200, "page 1")
+        assert answer_to(http.TestReq.post("/posts").body_text("abc")) == (200, "route 0, 3 bytes")
+        // The browser script asks for the page again at the same address.
+        assert answer_to(http.TestReq.post("/posts").header("X-Topcoat-Runtime", "true").body_json("{}")) == (200, "page 1")
+        assert answer_to(http.TestReq.get("/posts?lost")) == (404, "not found")
+        assert answer_to(http.TestReq.get("/api/items/a%2Fb%20c")) == (200, "item a/b c")
+        assert ask(http.TestReq.head("/api/items/7")).status == 200
+        assert answer_to(http.TestReq.post("/rpc/todos.list")) == (200, "mount 0 0 todos.list")
+        assert answer_to(http.TestReq.get("/docs/a/b%20c")) == (200, "a|b c")
+        assert answer_to(http.TestReq.get("/docs/")) == (404, "not found")
+        assert answer_to(http.TestReq.get("/none")) == (404, "not found")
+    }
+}
+test "a route that fails is a 500 that says no more, and is reported" {
+    provide { std.sys.Stdio.Capture, Mixed } {
+        let res = ask(http.TestReq.get("/api/broken"))
+        assert res.status == 500 && (res.body_text() ?? "?") == "internal server error" && res.header("X-Clot-Why").is_none()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("the route GET /api/broken failed: sql.Error.Busy\n")
+    }
+}
+test "the wrong method is told the ones that work" {
+    provide { std.sys.Stdio.Capture, Mixed } {
+        // POST is there for the browser script only, so nobody else hears of it.
+        assert allowed(http.TestReq.delete("/")) == "GET, HEAD"
+        assert allowed(http.TestReq.post("/")) == "GET, HEAD"
+        assert allowed(http.TestReq.options("/docs/a")) == "GET, HEAD"
+        assert allowed(http.TestReq.delete("/posts")) == "GET, HEAD, POST"
+        assert allowed(http.TestReq.post("/api/items/7")) == "GET, HEAD, PUT"
+        assert allowed(http.TestReq.get("/api/shop")) == "POST"
+        assert allowed(http.TestReq.get("/_clot/shards/a")) == "POST"
+        assert allowed(http.TestReq.get("/rpc/x")) == "POST"
+    }
+}
+test "a route decides which websites may send to it" {
+    provide { std.sys.Stdio.Capture, Mixed } {
+        for (path, from, want) in [
+            ("/posts", "https://shop.example", 403u16), ("/api/shop", "https://shop.example", 200), ("/api/shop", "https://SHOP.example", 200), ("/api/shop", "https://evil.example", 403),
+            ("/api/shop", "null", 403), ("/api/hook", "https://evil.example", 200),
+        ] {
+            assert ask(http.TestReq.post(path).header("Origin", from)).status == want
+            assert ask(http.TestReq.post(path).header("Origin", from).header("Sec-Fetch-Site", "cross-site")).status == want
+        }
+        for site in ["same-origin", "none"] { assert ask(http.TestReq.post("/posts").header("Sec-Fetch-Site", site)).status == 200 }
+        assert ask(http.TestReq.post("/posts").header("Sec-Fetch-Site", "same-site")).status == 403
+        assert ask(http.TestReq.post("/posts").host("app.example").header("Origin", "https://app.example")).status == 200
+        assert ask(http.TestReq.get("/api/items/7").header("Origin", "https://evil.example").header("Sec-Fetch-Site", "cross-site")).status == 200
+    }
+}
+test "a route has its own limit for a body" {
+    provide { std.sys.Stdio.Capture, Mixed } {
+        assert ask(http.TestReq.put("/api/items/7").body_text("four")).status == 200
+        assert ask(http.TestReq.put("/api/items/7").body_text("fives")).status == 413
+        let big = std.text.repeat("a", 2_097_153)
+        assert ask(http.TestReq.post("/api/hook").body_text(big)).status == 413
+        assert answer_to(http.TestReq.post("/api/big").body_text(big)) == (200, "route 6, 2097153 bytes")
+    }
+}
+test "parts of an address can have other names in another route" {
+    assert unnamed("/a/{id}/b-{x}.csv/*rest") == "/a/{p0}/b-{p1}.csv/*p2"
+    assert unnamed("/2*3/") == "/2*3/"
+    provide { std.sys.Stdio.Capture, Names } {
+        assert answer_to(http.TestReq.get("/a/1")) == (200, "page 0")
+        assert answer_to(http.TestReq.get("/a/1/b/2")) == (200, "page 1")
+        assert answer_to(http.TestReq.post("/a/7")) == (200, "route 7")
+    }
+}
+priv layer Names: Pages {
+    fn routes() -> Vec<Route> { [Route { pattern: "/a/{x}", id: 0 }, Route { pattern: "/a/{y}/b/{z}", id: 1 }] }
+    fn page(id: u64, _req: http.Request, mut o: Out, _l: view Lines) -> Answer { o.raw("page $id"); .Done }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+    fn endpoints() -> Vec<Endpoint> { [Endpoint { method: .Post, pattern: "/a/{w}", page: .Some(0) }] }
+    fn endpoint(_id: u64, req: http.Request, _l: view Lines, _run: Option<RunId>) -> Answer { .Reply(respond("route ${path_value<str>(req, 0) ?? "?"}")) }
+}
+
+/// Two pages at one address.
+priv layer Clash: Pages {
+    fn routes() -> Vec<Route> { [Route { pattern: "/a/{x}", id: 0 }, Route { pattern: "/a/{y}", id: 1 }] }
+    fn page(_id: u64, _req: http.Request, mut _o: Out, _l: view Lines) -> Answer { .Done }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+}
+test "an app whose routes clash isn't served" {
+    provide { std.sys.Stdio.Capture, Clash } {
+        assert ask(http.TestReq.get("/a/1")).status == 500
+        provide { OnlyPages } { assert (try check_site(table())).is_err() }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("clot can't start: two routes answer GET /a/{p0}")
+    }
+}

@@ -1,0 +1,53 @@
+namespace metadatademo.products.product_id
+
+module_param!(product_id)
+
+pub struct Product {
+    pub id: u32
+    pub name: str
+    pub description: str
+    pub image: str
+}
+
+pub const PRODUCTS: [Product; 2] = [
+    Product {
+        id: 1,
+        name: "Teapot",
+        description: "A sturdy teapot that brews six cups.",
+        image: "/images/teapot.png",
+    },
+    Product {
+        id: 2,
+        name: "Kettle",
+        description: "An electric kettle with a temperature dial.",
+        image: "/images/kettle.png",
+    },
+]
+
+/// The product with this number, or a 404 when there is none.
+fn find_product(id: u32) -> Product fails { Error } {
+    for product in PRODUCTS {
+        if product.id == id { return product.clone() }
+    }
+    fail not_found()
+}
+
+// `with(...)` can use what the page takes from its address, and it can fail as the page can. It runs
+// first, so an address without a product is a 404 before anything is written.
+#[page(
+    with({
+        let product = find_product(product_id)?
+        Metadata.new()
+            .title(product.name)
+            .description(product.description)
+            .open_graph(OpenGraph.new().image(Image.new(product.image).size(1200, 630).alt(product.name)))
+    })
+)]
+fn page(#[path_param(error = not_found)] product_id: u32) -> View fails { Error } {
+    let product = find_product(product_id)?
+
+    view! {
+        <h1>(product.name)</h1>
+        <p>(product.description)</p>
+    }
+}

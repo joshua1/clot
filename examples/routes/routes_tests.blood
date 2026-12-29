@@ -1,0 +1,53 @@
+namespace routesdemo
+
+/// A request's answer: its status and text.
+priv fn said(move req: http.TestReq) -> (u16, str) needs { clotweb.Pages, std.sys.Stdio } {
+    let res = clotweb.ask(req)
+    (res.status, res.body_text() ?? "?")
+}
+
+test "JSON goes in and out" {
+    provide { std.sys.Stdio.Capture, routesdemo.clotapp.Live } {
+        assert said(http.TestReq.post("/api/users").body_json("{\"name\":\"Ada\"}")) == (200, "{\"name\":\"Ada\"}")
+        assert said(http.TestReq.post("/api/users").body_json("{}")) == (400, "bad request: invalid JSON value: missing field `name` (at `.`)")
+        assert said(http.TestReq.post("/api/users").body_json("{\"name\":1}")) == (400, "bad request: invalid JSON value: expected a string, found a number at line 1 column 9 (at `name`)")
+        assert said(http.TestReq.post("/api/maybe-user")) == (200, "no user provided")
+        assert said(http.TestReq.post("/api/maybe-user").body_json("{")).0 == 400
+        assert said(http.TestReq.post("/api/signed").body_json("{\"name\":\"Ada\"}")) == (400, "bad request: missing x-signature header")
+        assert said(http.TestReq.post("/api/signed").header("X-Signature", "topcoat-demo").body_json("{\"name\":\"Ada\"}")).0 == 200
+    }
+}
+test "a route answers with a status, headers and a value" {
+    provide { std.sys.Stdio.Capture, routesdemo.clotapp.Live } {
+        let made = clotweb.ask(http.TestReq.post("/api/notes").body_text("Milk"))
+        assert made.status == 201
+        assert made.header("Location") == .Some("/api/notes/3")
+        assert made.body_text()? == "{\"id\":3,\"text\":\"Milk\"}"
+        assert said(http.TestReq.post("/api/notes")) == (400, "bad request: a note needs some text")
+        assert said(http.TestReq.get("/api/notes/1")) == (200, "{\"id\":1,\"text\":\"Note 1\"}")
+        assert said(http.TestReq.get("/api/notes/9")) == (404, "not found")
+        assert said(http.TestReq.get("/api/notes/x")) == (400, "bad request: invalid value for path parameter \"id\"")
+        assert said(http.TestReq.put("/api/notes/1")) == (204, "")
+        assert said(http.TestReq.delete("/api/notes/1")) == (204, "")
+        assert said(http.TestReq.patch("/api/notes/1")) == (418, "nothing else to do with note 1")
+    }
+}
+test "a page and the form on it share an address" {
+    provide { std.sys.Stdio.Capture, routesdemo.clotapp.Live } {
+        assert said(http.TestReq.get("/posts?page=2&q=%3Cb%3E")).1.contains("&lt;b&gt;")
+        let sent = clotweb.ask(http.TestReq.post("/posts").header("Content-Type", "application/x-www-form-urlencoded").body_text("q=a%26b"))
+        assert sent.status == 303
+        assert sent.header("Location") == .Some("/posts?q=a%26b")
+        assert clotweb.ask(http.TestReq.post("/posts").header("Origin", "https://evil.example").body_text("q=a")).status == 403
+        assert clotweb.ask(http.TestReq.post("/hooks/paid").header("Origin", "https://pay.example").body_text("{}")).status == 202
+    }
+}
+test "a page takes values from its address, and says when they don't fit" {
+    provide { std.sys.Stdio.Capture, routesdemo.clotapp.Live } {
+        assert said(http.TestReq.get("/posts/42")).1.contains("Post 42")
+        assert said(http.TestReq.get("/posts/abc")) == (400, "bad request: Post ID must be a number!")
+        let cleared = clotweb.ask(http.TestReq.get("/posts?page=x"))
+        assert cleared.status == 307 && cleared.header("Location") == .Some("?")
+        assert said(http.TestReq.get("/docs/a/b%20c")).1.contains("<li>a</li><li>b c</li>")
+    }
+}

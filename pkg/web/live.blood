@@ -1,0 +1,897 @@
+namespace clotweb
+
+// What stays open after it was sent: a region that updates itself, an event stream, a WebSocket. Here that's a
+// run. A few threads carry all of them, apart from the threads that render pages. A run that has nothing to do
+// is put aside with its stack (see stacks.blood) and listens to its bell. That rings when there is something for
+// it, and when nobody is there any more, so nothing stays behind when a visitor leaves. It goes on on the thread
+// it began on.
+
+/// One use of a place for a run. A place is used again and again, each time with another `turn`.
+@derive(Copy, Eq, Hash)
+pub struct RunId { priv slot: u64, priv turn: u64 }
+/// Tells a thread that there is a run to begin with.
+priv const NOBODY: RunId = RunId { slot: std.u64.MAX, turn: 0 }
+
+/// Something is in emission `count` of a `live!`, which the next one replaces.
+@derive(Copy, Eq)
+priv struct Level { priv run: RunId, priv count: u64 }
+
+/// What a run is for.
+priv enum Duty {
+    /// Render a component with a `live!`, for the page that waits for it.
+    Region { job: Job, req: Option<http.Request> }
+    /// Answer an API route that keeps something open.
+    Route { id: u64, req: http.Request }
+}
+
+/// How something live begins, for whoever waits for it.
+priv enum Start {
+    /// The component up to its first emission, which is the `size` bytes from `at`.
+    Shown { out: Out, at: u64, size: u64 }
+    /// What an API route answered with, whether it streams after that or not.
+    Answered { answer: Answer, beat: Option<Beat>, streams: bool }
+    Broke(Error)
+}
+
+/// What an event stream sends when it has been quiet for `every` nanoseconds.
+priv struct Beat { priv text: std.bytes.Bytes, priv every: u64 }
+
+/// Something that is open.
+priv struct Run {
+    priv turn: u64 = 0
+    /// It hasn't ended.
+    priv busy: bool = false
+    /// Someone waits for how it begins: another run, or a thread that listens to this one of [[Lines.ears]].
+    priv awaited: bool = false
+    priv asker: Option<RunId> = .None
+    priv ear: Option<u64> = .None
+    /// The thread it's on, and its stack while it's put aside there.
+    priv thread: u64 = 0
+    priv stack: u64 = 0
+    /// Its bell has rung, and it hasn't noticed yet.
+    priv rung: bool = false
+    /// It listens to its bell, for the `nap`th time, and goes on by itself at `until`.
+    priv naps: bool = false
+    priv nap: u64 = 0
+    priv until: Option<u64> = .None
+    /// It has ended or waits for something, so what it has shown is all there is for now.
+    priv settled: bool = false
+    /// What it's in was sent, so more can follow.
+    priv open: bool = false
+    /// Nobody is there any more.
+    priv stopped: bool = false
+    priv flight: Reply = Reply { connection: 0, request: 0 }
+    /// Which part of the page started it: one that is thrown away takes what it started along.
+    priv pass: u64 = 0
+    priv place: u64 = 0
+    /// How often it has shown something.
+    priv count: u64 = 0
+    priv within: Vec<Level> = []
+    /// The places of the boundaries around it.
+    priv bounds: Vec<u64> = []
+    priv duty: Option<Duty> = .None
+    priv start: Option<Start> = .None
+    /// Why an event stream had to end, for the terminal.
+    priv why: str = ""
+    /// The WebSocket its route is for, or 0.
+    priv serial: u64 = 0
+}
+
+/// A region still to render, for the response it belongs to.
+priv struct Pending { priv flight: Reply, priv job: Job }
+
+/// A response that isn't all sent. `gone` are the boundaries that show their fallback, so nothing that was in
+/// them is sent any more, and `last` is the newest emission of each `live!` in it.
+priv struct Flight {
+    priv waiting: u64, priv ready: std.bytes.Bytes, priv frames: bool, priv swapped: bool = false, priv left: bool = false
+    priv gone: Vec<u64> = [], priv last: Vec<Level> = [], priv beat: Option<Beat> = .None, priv sent_at: u64 = 0
+    /// For one that goes compressed: how far that is, and what goes before `ready`.
+    priv packing: Option<Packing> = .None, priv packed: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Adds the script or frame that puts `out` at `place`.
+priv fn Flight.swap(mut f: Flight, place: u64, out: Out) {
+    if f.frames { swap_frame(mut f.ready, place, out.buf) } else { swap_chunk(mut f.ready, place, out.buf, !f.swapped) }
+    f.swapped = true
+    f.waiting += out.jobs.len()
+}
+
+/// What a thread that carries runs is doing.
+priv struct Carrier {
+    /// It waits for something to do.
+    priv idle: bool = false
+    /// How many runs it has, and which it's at.
+    priv held: u64 = 0
+    priv now: RunId = NOBODY
+}
+
+/// Everything that is open. One lock for all of it, held only to look something up or note it down.
+priv struct Board {
+    priv runs: Vec<Run> = [], priv free: Vec<u64> = [], priv carriers: Vec<Carrier>
+    /// How many runs there are, and may be.
+    priv count: u64 = 0, priv most: u64
+    /// The places of the runs in each response.
+    priv within: Map<Reply, Vec<u64>> = Map.new<Reply, Vec<u64>>()
+    priv flights: Map<Reply, Flight> = Map.new<Reply, Flight>(), priv trial: Option<str> = .None
+    /// The ones of [[Lines.ears]] that nobody listens to.
+    priv ears: Vec<u64>
+    /// The requests a worker is answering, and whether whoever asked has left already.
+    priv asked: Map<Reply, bool> = Map.new<Reply, bool>()
+    /// The event streams that send something while they are quiet, and when to look at each.
+    priv beating: Vec<(Reply, u64)> = []
+    /// What the routes with a WebSocket and the hub leave for each other, and the connections that have something.
+    priv sockets: Map<u64, Post> = Map.new<u64, Post>(), priv due: Set<u64> = Set.new<u64>()
+    priv sockets_open: u64 = 0
+    /// Connections about to be handed over, by their place on the connection thread.
+    priv guests: Map<u32, Guest> = Map.new<u32, Guest>()
+    /// The files that were asked for, compressed, by their names.
+    priv packed: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    /// The server is about to stop, and then has.
+    priv leaving: bool = false, priv closed: bool = false
+}
+
+/// What the threads of a server share.
+pub struct Lines {
+    priv board: std.sync.Mutex<Board>
+    /// What is in a `suspense`, still to render.
+    priv jobs: std.sync.Channel<Pending>
+    /// What the threads that carry runs have to go on with, each its own.
+    priv calls: Vec<std.sync.Channel<RunId>>
+    /// Something else that can call a run gets a handle of its own. A channel ends with its last handle, so there
+    /// is always one here.
+    priv handles: Vec<std.sync.Sink<RunId>>
+    /// Runs that no thread has begun with.
+    priv starts: std.sync.Channel<RunId>
+    /// Where a thread that renders waits for how a run begins.
+    priv ears: Vec<std.sync.Channel<()>>
+    /// A run that waits can be put aside.
+    priv is_many: bool
+    /// The connection thread, to tell when there is something to send. An app's own tests have none.
+    priv server: Option<http.ServerHandle>
+    /// The thread of the WebSockets, once it runs, and the connections it has yet to take over.
+    priv hub: std.sync.Mutex<Option<std.sys.Waker>>
+    priv arrivals: std.sync.Channel<Arrival>
+    /// The request the connection thread has just read the head of is for a WebSocket.
+    priv door: std.sync.Atomic<bool>
+}
+
+/// Whoever makes this starts [[live_threads]], which carries at most `most` runs on `live` threads. `renderers` is
+/// how many threads there are that can begin one.
+priv fn new_lines(live: u64, most: u64, renderers: u64, is_many: bool, move server: Option<http.ServerHandle>) -> Lines {
+    let calls = Vec.new_linear<std.sync.Channel<RunId>>()
+    let handles = Vec.new_linear<std.sync.Sink<RunId>>()
+    let ears = Vec.new_linear<std.sync.Channel<()>>()
+    let (carriers, free_ears): (Vec<Carrier>, Vec<u64>) = ([], [])
+    for _i in 0..live {
+        let call = std.sync.Channel.new<RunId>(0)
+        handles.push_linear(call.sink())
+        calls.push_linear(call)
+        carriers.push(Carrier {})
+    }
+    for i in 0..renderers { ears.push_linear(std.sync.Channel.new<()>(1)); free_ears.push(i) }
+    let none: Option<std.sys.Waker> = .None
+    Lines {
+        board: std.sync.Mutex.new(Board { carriers, most, ears: free_ears }), jobs: std.sync.Channel.new<Pending>(0), calls, handles, starts: std.sync.Channel.new<RunId>(0),
+        ears, is_many, server, hub: std.sync.Mutex.new(none), arrivals: std.sync.Channel.new<Arrival>(0), door: std.sync.Atomic.new(false),
+    }
+}
+/// For answering without a server, or without anything that stays open.
+priv fn plain_lines() -> Lines { new_lines(0, 0, 0, false, .None) }
+priv fn release_lines(move l: Lines) {
+    let Lines { board, jobs, calls, handles, starts, ears, is_many: _, server, hub, arrivals, door: _ } = move l
+    for h in move handles { h.release() }
+    for call in move calls { let _ = std.sync.Channel.into_vec(move call) }
+    let _ = std.sync.Channel.into_vec(move starts)
+    for ear in move ears { std.sync.Channel.release(move ear) }
+    let _ = std.sync.Mutex.into_inner(move board)
+    let _ = std.sync.Channel.into_vec(move jobs)
+    match move server { .Some(h) => h.release(), .None => {} }
+    match std.sync.Mutex.into_inner(move hub) { .Some(w) => w.release(), .None => {} }
+    // The hub has closed every connection it was given.
+    arrivals.close_drain(|move a: Arrival| {
+        let Arrival { wire, serial: _, app: _, headers: _, refused: _ } = move a
+        let _ = wire.into_raw()
+    })
+}
+/// Does anything stay open here at all?
+pub fn Lines.has_live(l: Lines) -> bool { !l.calls.is_empty() }
+/// Do other threads render what a response still has to come, while it's being sent?
+pub fn Lines.is_served(l: Lines) -> bool { l.server.is_some() || l.has_live() }
+
+/// Waits for something on `ch`, but not past `until`.
+priv fn hear<T: ?Discard + std.Portable>(ch: std.sync.Channel<T>, until: Option<u64>) -> Option<T> {
+    let .Some(end) = until else { return (try ch.recv()).ok() }
+    let now = std.sync.wait_clock_ns()
+    if end > now { ch.recv_timeout(end - now).ok() } else { ch.try_recv().ok() }
+}
+/// Waits a moment, for code that has no bell.
+priv fn doze(until: Option<u64>) {
+    let nothing = std.sync.Channel.new<()>(1)
+    let end = std.sync.wait_clock_ns() + 5_000_000
+    let _ = hear(nothing, .Some(std.num.min(until ?? end, end)))
+    std.sync.Channel.release(move nothing)
+}
+/// Did a boundary around `job` give way to its fallback already, or was the emission it's in replaced?
+/// Boundaries from `place` on don't count.
+priv fn lost(f: Flight, job: Job, place: u64) -> bool {
+    for at in job.within { for now in f.last { if now.run == at.run && now.count > at.count { return true } } }
+    for b in job.bounds {
+        if f.gone.contains(b.place) { return true }
+        if b.place == place { return false }
+    }
+    false
+}
+
+priv fn Board.is(b: Board, id: RunId) -> bool { b.runs[id.slot].turn == id.turn && b.runs[id.slot].busy }
+/// Rings the bell of the run at `slot`.
+priv fn Board.ring(mut b: Board, calls: Vec<std.sync.Channel<RunId>>, slot: u64) {
+    if b.runs[slot].rung { return }
+    b.runs[slot].rung = true
+    if b.runs[slot].naps { let _ = calls[b.runs[slot].thread].send(RunId { slot, turn: b.runs[slot].turn }) }
+}
+priv fn call_run(mut b: Board, l: Lines, id: RunId) { if b.is(id) { b.ring(l.calls, id.slot) } }
+/// The runs in a response.
+priv fn Board.runs_in(b: Board, flight: Reply) -> Vec<u64> { b.within.get_cloned(flight) ?? [] }
+/// Stops the runs in a response that `which` picks.
+priv fn Board.stop(mut b: Board, calls: Vec<std.sync.Channel<RunId>>, flight: Reply, which: Run -> bool) {
+    for i in b.runs_in(flight) {
+        if b.runs[i].stopped || !which(b.runs[i]) { continue }
+        b.runs[i].stopped = true
+        b.ring(calls, i)
+    }
+}
+priv fn stop_all(mut b: Board, calls: Vec<std.sync.Channel<RunId>>) {
+    for i in 0..b.runs.len() { if b.runs[i].busy && !b.runs[i].stopped { b.runs[i].stopped = true; b.ring(calls, i) } }
+}
+/// Lets the live things in content that is being sent go on. Others that the same rendering started were in
+/// something it threw away.
+priv fn Board.let_on(mut b: Board, calls: Vec<std.sync.Channel<RunId>>, flight: Reply, pass: u64, kept: Vec<RunId>) {
+    for i in b.runs_in(flight) {
+        if b.runs[i].open { continue }
+        if kept.contains(RunId { slot: i, turn: b.runs[i].turn }) { b.runs[i].open = true } else if b.runs[i].pass == pass { b.runs[i].stopped = true } else { continue }
+        b.ring(calls, i)
+    }
+}
+/// Is something live still going on in this response?
+priv fn Board.is_live(b: Board, flight: Reply) -> bool {
+    let .Some(all) = b.within.get_view(flight) else { return false }
+    for i in all.view_of() { if b.runs[i].open { return true } }
+    false
+}
+/// Takes a run off the list of its response, and gives its place free.
+priv fn Board.let_go(mut b: Board, id: RunId) {
+    b.runs[id.slot] = Run { turn: id.turn }
+    b.free.push(id.slot)
+}
+/// Tells whoever waits for how a run begins that there is something to see.
+priv fn Board.tell(mut b: Board, l: Lines, id: RunId) {
+    if !b.runs[id.slot].awaited { return }
+    if b.runs[id.slot].ear is .Some(i) { let _ = l.ears[i].try_send(()) }
+    if b.runs[id.slot].asker is .Some(who) { if b.is(who) { b.ring(l.calls, who.slot) } }
+}
+
+/// What became of something to send.
+@derive(Eq, Copy)
+priv enum Put { Sent, Later, Gone }
+
+/// Puts what `id` has to show in its response, once what came before is on its way.
+priv fn Board.put(mut b: Board, calls: Vec<std.sync.Channel<RunId>>, id: RunId, out: Out, raw: bool) -> Put {
+    if !b.is(id) || b.runs[id.slot].stopped { return .Gone }
+    if !b.runs[id.slot].open { return .Later }
+    let flight = b.runs[id.slot].flight
+    let .Some(f) = b.flights.remove(flight) else { return .Gone }
+    if f.left { b.flights.insert(flight, f); return .Gone }
+    if !f.ready.is_empty() { b.flights.insert(flight, f); return .Later }
+    f.sent_at = std.sync.wait_clock_ns()
+    if raw {
+        f.ready.push_bytes(out.buf)
+        b.flights.insert(flight, f)
+        return .Sent
+    }
+    let count = b.runs[id.slot].count + 1
+    b.runs[id.slot].count = count
+    f.swap(b.runs[id.slot].place, out)
+    f.last = f.last.filter { at => at.run != id }
+    f.last.push(Level { run: id, count })
+    b.flights.insert(flight, f)
+    b.stop(calls, flight) { r => for at in r.within { if at.run == id && at.count < count { break true } } else { false } }
+    b.let_on(calls, flight, out.pass, out.runs)
+    .Sent
+}
+
+/// Tells the thread that has the connection of `flight` that there is something to send.
+pub fn Lines.wake(l: Lines, flight: Reply) {
+    if flight.socket {
+        l.board.with { mut b => mark_due(mut b, flight.connection) }
+        l.wake_hub()
+        return
+    }
+    match l.server { .Some(h) => h.wake(), .None => {} }
+}
+pub fn Lines.queue(l: Lines, flight: Reply, move jobs: Vec<Job>) { for job in move jobs { let _ = l.jobs.send(Pending { flight, job }) } }
+
+/// Starts sending a response that isn't complete.
+pub fn Lines.open(l: Lines, flight: Reply, move shell: std.bytes.Bytes, move jobs: Vec<Job>, runs: Vec<RunId>, frames: bool, move beat: Option<Beat> = .None) {
+    let waiting = jobs.len()
+    let wanted = l.board.with { mut b =>
+        // What a page asks for over its connection has a place from the start, unless it was given up since.
+        let wanted = !flight.socket || b.flights.contains(flight)
+        if wanted {
+            if beat is .Some(at) { b.beating.push((flight, std.sync.wait_clock_ns() + at.every)) }
+            b.flights.insert(flight, Flight { waiting, ready: shell, frames, beat, sent_at: std.sync.wait_clock_ns() })
+        }
+        b.let_on(l.calls, flight, 0, if wanted { runs } else { [] })
+        wanted
+    }
+    if wanted { l.queue(flight, move jobs) }
+    if flight.socket { l.wake(flight) }
+}
+pub fn Lines.next(l: Lines) -> Option<Pending> { (try l.jobs.recv()).ok() }
+/// Sends what `job` rendered. `place` is its own, or that of the boundary whose fallback this is.
+pub fn Lines.finish(l: Lines, flight: Reply, job: Job, place: u64, move out: Out) {
+    let shown = l.board.with { mut b =>
+        let shown = false
+        // The visitor may have left while this was rendering.
+        if b.flights.remove(flight) is .Some(f) {
+            shown = !f.left && !lost(f, job, place)
+            f.waiting -= 1
+            if shown {
+                f.swap(place, out)
+                if place != job.place { f.gone.push(place) }
+            }
+            b.flights.insert(flight, f)
+        }
+        if shown && place != job.place { b.stop(l.calls, flight) { r => r.bounds.contains(place) } }
+        b.let_on(l.calls, flight, out.pass, if shown { out.runs } else { [] })
+        shown
+    }
+    if shown { l.queue(flight, std.mem.replace(mut out.jobs, [])) }
+    l.wake(flight)
+}
+/// Sends the fallback of the boundary at `place` instead of what `id` showed in it.
+pub fn Lines.give_way(l: Lines, id: RunId, place: u64, move out: Out) {
+    let flight = l.board.with { mut b => b.runs[id.slot].flight }
+    let shown = l.board.with { mut b =>
+        let shown = false
+        if b.flights.remove(flight) is .Some(f) {
+            shown = !f.left && !f.gone.contains(place) && !b.runs[id.slot].stopped
+            if shown {
+                f.swap(place, out)
+                f.gone.push(place)
+            }
+            b.flights.insert(flight, f)
+        }
+        if shown { b.stop(l.calls, flight) { r => r.bounds.contains(place) } }
+        b.let_on(l.calls, flight, out.pass, if shown { out.runs } else { [] })
+        shown
+    }
+    if shown { l.queue(flight, std.mem.replace(mut out.jobs, [])) }
+    l.wake(flight)
+}
+/// Sends the browser to `location`, and nothing after that.
+pub fn Lines.leave(l: Lines, flight: Reply, location: str) {
+    l.board.with { mut b =>
+        if b.flights.remove(flight) is .Some(f) {
+            if !f.left { if f.frames { redirect_frame(mut f.ready, location) } else { redirect_script(mut f.ready, location) } }
+            f.left = true
+            b.flights.insert(flight, f)
+            b.stop(l.calls, flight) { _r => true }
+        }
+    }
+    l.wake(flight)
+}
+/// What there is to send for `flight`. The connection thread asks this for every open response when one of them
+/// has something, so one that has nothing is done with quickly.
+pub fn Lines.pull(l: Lines, flight: Reply, mut out: std.bytes.Bytes) -> http.PullStep {
+    let (packing, plain): (Option<Packing>, std.bytes.Bytes) = (.None, std.bytes.Bytes.new())
+    let step = l.board.with { mut b =>
+        let live = b.is_live(flight)
+        if b.flights.get_view(flight) is .Some(f) { if !f.left && f.ready.is_empty() && f.packed.is_empty() && (f.waiting > 0 || live) { return http.PullStep.Wait } }
+        if b.flights.remove(flight) is .Some(f) {
+            if f.packing.is_some() {
+                packing = f.packing
+                plain = std.mem.replace(mut f.ready, std.bytes.Bytes.new())
+                out.push_bytes(f.packed)
+                f.packed = std.bytes.Bytes.new()
+            } else { out.push_bytes(f.ready) }
+            if f.left || (f.waiting == 0 && !live) { http.PullStep.Done } else {
+                f.ready = std.bytes.Bytes.new()
+                b.flights.insert(flight, f)
+                for i in b.runs_in(flight) { b.ring(l.calls, i) }
+                http.PullStep.Wait
+            }
+        } else { http.PullStep.Abort }
+    }
+    // Others needn't wait for the board while this compresses. Only the connection's own thread takes from a flight.
+    if packing is .Some(before) {
+        let p = before
+        pack_part(mut p, plain.view_of(), mut out)
+        if step is http.PullStep.Done { pack_end(mut p, mut out) } else if !plain.is_empty() { l.pack_from(flight, p, std.bytes.Bytes.new()) }
+    }
+    step
+}
+/// Has everything of `flight` go compressed, before the connection takes any of it. False when it isn't one of these.
+pub fn Lines.pack(l: Lines, flight: Reply, level: u8) -> bool {
+    let shell = l.board.with { mut b =>
+        if b.flights.remove(flight) is .Some(f) {
+            let shell = std.mem.replace(mut f.ready, std.bytes.Bytes.new())
+            f.packing = .Some(Packing { level })
+            b.flights.insert(flight, f)
+            Option.Some(shell)
+        } else { Option.None }
+    }
+    let .Some(plain) = shell else { return false }
+    let (p, small) = (Packing { level }, std.bytes.Bytes.with_capacity(plain.len() / 4 + 64))
+    pack_part(mut p, plain.view_of(), mut small)
+    l.pack_from(flight, p, small)
+    true
+}
+priv fn Lines.pack_from(l: Lines, flight: Reply, p: Packing, move ahead: std.bytes.Bytes) {
+    l.board.with { mut b =>
+        if b.flights.remove(flight) is .Some(f) {
+            f.packing = .Some(p)
+            if !ahead.is_empty() { f.packed = ahead }
+            b.flights.insert(flight, f)
+        }
+    }
+}
+/// Notes that a worker is going to answer a request.
+pub fn Lines.expects(l: Lines, flight: Reply) { l.board.with { mut b => b.asked.insert(flight, false) } }
+/// It has. What the answer left open ends at once when nobody waits for it any more.
+pub fn Lines.has_answered(l: Lines, flight: Reply) {
+    let gone = l.board.with { mut b => b.asked.remove(flight) ?? false }
+    if gone { l.forget(flight) }
+}
+/// The visitor has left, or never got this response.
+pub fn Lines.forget(l: Lines, flight: Reply) {
+    l.board.with { mut b =>
+        if b.asked.contains(flight) { b.asked.insert(flight, true) }
+        let _ = b.flights.remove(flight)
+        b.stop(l.calls, flight) { _r => true }
+    }
+}
+/// Ends what is live in a response that is something else after all, as nobody will see it.
+pub fn Lines.quiet(l: Lines, flight: Reply) { l.board.with { mut b => b.stop(l.calls, flight) { _r => true } } }
+/// Ends everything that is open, without taking anything new.
+pub fn Lines.close(l: Lines) {
+    l.board.with { mut b =>
+        b.closed = true
+        stop_all(mut b, l.calls)
+    }
+    l.jobs.close()
+    for call in l.calls { let _ = call.send(NOBODY) }
+    l.wake_hub()
+}
+
+/// Has a thread begin with `duty`. `None` when too much is open already. `asker` is the run that waits for how it
+/// begins, or else the thread this is on does. `socket` is the number of the WebSocket a route is for, and its
+/// subprotocol: nobody waits for one of those.
+pub fn Lines.begin(l: Lines, flight: Reply, pass: u64, place: u64, within: Vec<Level>, bounds: Vec<Bound>, move duty: Duty, asker: Option<RunId> = .None, socket: Option<(u64, str)> = .None) -> Option<RunId> {
+    l.board.with { mut b =>
+        if b.closed || b.leaving || b.count >= b.most { return .None }
+        if b.free.is_empty() { b.free.push(b.runs.len()); b.runs.push(Run {}) }
+        let slot = b.free.pop() ?? 0
+        let turn = b.runs[slot].turn + 1
+        let id = RunId { slot, turn }
+        let serial = if socket is .Some((n, protocol)) {
+            b.sockets.insert(n, Post { run: id, protocol: protocol.clone() })
+            n
+        } else { 0 }
+        let ear: Option<u64> = if serial == 0 && asker.is_none() { (try b.ears.pop()).ok() } else { .None }
+        b.runs[slot] = Run { turn, busy: true, awaited: serial == 0, asker, ear, flight, pass, place, within: within.clone(), bounds: bounds.map { b => b.place }, duty: .Some(duty), serial }
+        b.count += 1
+        let beside = b.within.remove(flight) ?? []
+        beside.push(slot)
+        b.within.insert(flight, beside)
+        let _ = l.starts.send(id)
+        // Of the threads that wait for something to do, the one with the least on it.
+        let to: Option<u64> = .None
+        for i in 0..b.carriers.len() { if b.carriers[i].idle { if to is .Some(j) { if b.carriers[j].held <= b.carriers[i].held { continue } }; to = .Some(i) } }
+        if to is .Some(i) {
+            b.carriers[i].idle = false
+            let _ = l.calls[i].send(NOBODY)
+        }
+        .Some(id)
+    }
+}
+/// How long a page waits to see whether a `live!` ends with its first emission.
+priv const SETTLE_NS: u64 = 2_000_000
+pub fn Lines.has_begun(l: Lines, id: RunId) -> bool { l.board.with { mut b => b.runs[id.slot].start.is_some() } }
+pub fn Lines.is_settled(l: Lines, id: RunId) -> bool { l.board.with { mut b => b.runs[id.slot].settled } }
+pub fn Lines.is_wanted(l: Lines, id: RunId) -> bool { l.board.with { mut b => !b.runs[id.slot].stopped } }
+/// How `id` begins, and whether that is all of it. `rest` waits until there is something to see, or until then.
+pub fn Lines.start_from(l: Lines, id: RunId, rest: Option<u64> -> ()) -> (Start, bool) {
+    while !l.has_begun(id) { rest(.None) }
+    let until = std.sync.wait_clock_ns() + SETTLE_NS
+    while std.sync.wait_clock_ns() < until && !l.is_settled(id) { rest(.Some(until)) }
+    l.board.with { mut b =>
+        let start = std.mem.replace(mut b.runs[id.slot].start, .None) ?? Start.Broke(internal_server_error())
+        b.runs[id.slot].awaited = false
+        if b.runs[id.slot].ear is .Some(i) { let _ = l.ears[i].try_recv(); b.ears.push(i); b.runs[id.slot].ear = .None }
+        let over = !b.runs[id.slot].busy
+        if over { b.let_go(id) }
+        (start, over)
+    }
+}
+/// [[Lines.start_from]] on a thread that renders.
+pub fn Lines.start_of(l: Lines, id: RunId) -> (Start, bool) {
+    let ear = l.board.with { mut b => b.runs[id.slot].ear }
+    l.start_from(id) { until => if ear is .Some(i) { let _ = hear(l.ears[i], until) } else { doze(until) } }
+}
+/// Says how `id` begins. `false` when nobody is there any more.
+pub fn Lines.began(l: Lines, id: RunId, move start: Start) -> bool {
+    l.board.with { mut b =>
+        // A stream has nothing more to say here: it only goes on once its answer is on its way.
+        if start is .Answered { .. } { b.runs[id.slot].settled = true }
+        b.runs[id.slot].start = .Some(start)
+        b.runs[id.slot].count = 1
+        b.tell(l, id)
+        !b.runs[id.slot].stopped
+    }
+}
+/// Whoever waits for how `id` begins needn't wait for more.
+pub fn Lines.settle(l: Lines, id: RunId) {
+    l.board.with { mut b => if !b.runs[id.slot].settled { b.runs[id.slot].settled = true; b.tell(l, id) } }
+}
+/// Waits for the bell of `id`, but not past `until`. This may come back early.
+pub fn Lines.nap(l: Lines, id: RunId, until: Option<u64>) needs { Stacks } {
+    // Something it has other threads do can wait too, but the bell is for the code of the run itself.
+    if l.is_many && Stacks.who() != id.slot + 1 { doze(until); return }
+    let thread = l.board.with { mut b =>
+        if std.mem.replace(mut b.runs[id.slot].rung, false) { return Option<u64>.None }
+        b.runs[id.slot].naps = true
+        b.runs[id.slot].nap += 1
+        b.runs[id.slot].until = until
+        Option.Some(b.runs[id.slot].thread)
+    }
+    let t = thread ?? return
+    if Stacks.put_aside() { return }
+    if l.is_many { doze(until) } else { let _ = hear(l.calls[t], until) }
+    l.board.with { mut b =>
+        b.runs[id.slot].naps = false
+        b.runs[id.slot].rung = false
+    }
+}
+/// The same. `false` when nobody is there any more.
+pub fn Lines.listen(l: Lines, id: RunId, until: Option<u64>) -> bool needs { Stacks } {
+    l.settle(id)
+    if !l.is_wanted(id) { return false }
+    l.nap(id, until)
+    l.is_wanted(id)
+}
+/// Sends what `id` has to show next, after what came before it. `false` when nobody is there any more.
+pub fn Lines.show(l: Lines, id: RunId, move out: Out, raw: bool) -> bool needs { Stacks } {
+    l.settle(id)
+    loop {
+        let step = l.board.with { mut b => b.put(l.calls, id, out, raw) }
+        match step {
+            .Sent => break
+            .Later => l.nap(id, .None)
+            .Gone => {
+                l.board.with { mut b => b.let_on(l.calls, b.runs[id.slot].flight, out.pass, []) }
+                return false
+            }
+        }
+    }
+    let flight = l.board.with { mut b => b.runs[id.slot].flight }
+    l.queue(flight, std.mem.replace(mut out.jobs, []))
+    l.wake(flight)
+    true
+}
+/// The code of `id` has ended. `start` is for when it never showed anything.
+pub fn Lines.over(l: Lines, id: RunId, move start: Option<Start>) {
+    let flight = l.board.with { mut b =>
+        let flight = b.runs[id.slot].flight
+        b.runs[id.slot].busy = false
+        b.runs[id.slot].settled = true
+        b.runs[id.slot].duty = .None
+        b.count -= 1
+        let left = (b.within.remove(flight) ?? []).filter { i => i != id.slot }
+        if !left.is_empty() { b.within.insert(flight, left) }
+        if b.runs[id.slot].awaited {
+            if b.runs[id.slot].start.is_none() && b.runs[id.slot].count == 0 { b.runs[id.slot].start = start }
+            b.tell(l, id)
+        } else { b.let_go(id) }
+        flight
+    }
+    // The response may have waited for nothing but this.
+    l.wake(flight)
+}
+
+/// What code that runs for a page or a route uses of a server's [[Lines]]. The compiler provides it.
+pub service Streams {
+    /// The run this is, if it is one.
+    fn here() -> Option<RunId>;
+    /// Can anything stay open? In an app's own tests nothing does.
+    fn has_live() -> bool;
+    fn begin(o: Out, place: u64, move duty: Duty) -> Option<RunId>;
+    fn start_of(id: RunId) -> (Start, bool);
+    fn began(id: RunId, move start: Start) -> bool;
+    fn show(id: RunId, move out: Out, raw: bool) -> bool;
+    fn listen(id: RunId, until: Option<u64>) -> bool;
+    /// The bell of a run, for something else that has to wake it.
+    fn bell(id: RunId) -> Bell;
+    /// Notes why an event stream had to end.
+    fn blame(id: RunId, why: str);
+    /// Keeps what an event stream sends in an app's own tests.
+    fn trial(text: str);
+    /// The WebSocket this route is for.
+    fn wire() -> Option<Wire>;
+    /// The route takes it.
+    fn upgraded(serial: u64);
+    fn received(serial: u64) -> (Vec<Message>, bool);
+    fn post(id: RunId, serial: u64, bytes: [u8]) -> bool;
+    fn hang_up(serial: u64, why: CloseFrame);
+}
+pub layer Streams.Of(l: view Lines, run: Option<RunId>): Streams needs { Stacks } {
+    fn here() -> Option<RunId> { run }
+    fn has_live() -> bool { l.has_live() }
+    fn begin(o: Out, place: u64, move duty: Duty) -> Option<RunId> { l.begin(o.flight, o.pass, place, o.within, o.bounds, move duty, run) }
+    fn start_of(id: RunId) -> (Start, bool) { if run is .Some(me) { l.start_from(id) { until => l.nap(me, until) } } else { l.start_of(id) } }
+    fn began(id: RunId, move start: Start) -> bool { l.began(id, move start) }
+    fn show(id: RunId, move out: Out, raw: bool) -> bool { l.show(id, move out, raw) }
+    fn listen(id: RunId, until: Option<u64>) -> bool { l.listen(id, until) }
+    fn bell(id: RunId) -> Bell { Bell { sink: l.calls[l.board.with { mut b => b.runs[id.slot].thread }].sink(), run: id } }
+    fn blame(id: RunId, why: str) { l.board.with { mut b => b.runs[id.slot].why = why.clone() } }
+    fn trial(text: str) { l.board.with { mut b => let all = b.trial ?? ""; all.push(text); b.trial = .Some(all) } }
+    fn wire() -> Option<Wire> {
+        let id = run ?? return .None
+        l.board.with { mut b => let serial = b.runs[id.slot].serial; b.sockets.get_view(serial).map { move p => Wire { serial, run: id, protocol: p.protocol.clone() } } }
+    }
+    fn upgraded(serial: u64) { l.board.with { mut b => if b.sockets.remove(serial) is .Some(p) { p.used = true; b.sockets.insert(serial, p) } } }
+    fn received(serial: u64) -> (Vec<Message>, bool) { l.received(serial) }
+    fn post(id: RunId, serial: u64, bytes: [u8]) -> bool { l.post(id, serial, bytes) }
+    fn hang_up(serial: u64, why: CloseFrame) { l.hang_up(serial, why) }
+}
+
+/// The site of a `live!`, of which a function has one at most.
+priv const LIVE_SITE: u64 = 0x6C69_7665
+/// Has a run render a component with a `live!`, and waits for its first emission. `false` when nothing can stay
+/// open, as in an app's own tests: then the component is rendered here instead.
+pub fn live(mut o: Out, kind: u64, move args: str, move req: Option<http.Request>) -> bool needs { Streams } {
+    if !Streams.has_live() { return false }
+    let place = mixed(mixed(o.identity, LIVE_SITE), kind)
+    let job = Job { place, kind, args, identity: o.identity, ..o.job() }
+    let id = Streams.begin(o, place, .Region { job, req }) ?? { o.broke(service_unavailable(1)); return true }
+    let (start, over) = Streams.start_of(id)
+    match move start {
+        .Shown { out, at, size } => o.take_in(move out, at, size, if over { .None } else { .Some((place, id)) })
+        .Broke(why) => o.broke(why)
+        .Answered { .. } => o.broke(internal_server_error())
+    }
+    true
+}
+
+/// Where a `live!` is in what its component writes, and how often it has emitted.
+pub struct Live { priv at: u64, priv count: u64 = 0 }
+pub fn Live.here(mut o: Out) -> Live { o.live = true; Live { at: o.buf.len() } }
+/// An output for the next emission.
+pub fn Live.inside(v: Live, o: Out) -> Out needs { Streams } {
+    let out = Out.inside(o)
+    if Streams.here() is .Some(id) {
+        out.within.push(Level { run: id, count: v.count + 1 })
+        // The first one goes out with the component.
+        if v.count > 0 { out.pass = mixed(mixed(id.slot, id.turn), v.count) }
+    }
+    out
+}
+/// Shows an emission. `false` when the `live!` may end: nobody is there any more, or something in this failed,
+/// which is kept in `o`. In an app's own tests that is after the first.
+pub fn Live.emit(mut v: Live, mut o: Out, move out: Out) -> bool needs { Streams } {
+    if std.mem.replace(mut out.fault, .None) is .Some(why) { o.broke(why); return false }
+    v.count += 1
+    let id = Streams.here()
+    if v.count > 1 { return if id is .Some(run) { Streams.show(run, move out, false) } else { false } }
+    let size = out.buf.len()
+    o.insert(v.at, move out)
+    let run = id ?? return false
+    Streams.began(run, .Shown { out: std.mem.replace(mut o, Out.inside(o)), at: v.at, size })
+}
+/// Waits, for a `live!`. `false` when nobody is there any more.
+pub fn pause(d: std.time.Duration) -> bool needs { Streams } {
+    let id = Streams.here() ?? return true
+    let until = std.sync.wait_clock_ns() + std.num.max(d.ns, 0).to_u64()
+    loop {
+        if !Streams.listen(id, .Some(until)) { return false }
+        if std.sync.wait_clock_ns() >= until { return true }
+    }
+}
+
+/// When a run that is put aside goes on by itself.
+@derive(Copy)
+priv struct Alarm { priv at: u64, priv run: RunId, priv nap: u64 }
+/// Adds an alarm to `all`, where the first to go off is at the start: each is before the two at twice its place.
+priv fn add_alarm(mut all: Vec<Alarm>, a: Alarm) {
+    all.push(a)
+    let i = all.len() - 1
+    while i > 0 && all[(i - 1) / 2].at > all[i].at {
+        all.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+priv fn drop_alarm(mut all: Vec<Alarm>) {
+    let last = all.len() - 1
+    all.swap(0, last)
+    let _ = all.pop() ?? return
+    let i: u64 = 0
+    loop {
+        let first = i
+        for next in [i * 2 + 1, i * 2 + 2] { if next < all.len() && all[next].at < all[first].at { first = next } }
+        if first == i { return }
+        all.swap(i, first)
+        i = first
+    }
+}
+
+/// What a thread goes on with: a run it had put aside, or one that is new to it.
+@derive(Copy)
+priv struct Turn { priv run: RunId, priv stack: u64 }
+/// Goes on with a run on thread `t`, if that still waits. `nap` is which time, if that matters.
+priv fn Lines.wake_up(l: Lines, t: u64, id: RunId, nap: Option<u64>) -> Option<Turn> {
+    if id == NOBODY { return .None }
+    l.board.with { mut b =>
+        if !b.is(id) || b.runs[id.slot].stack == 0 || (nap ?? b.runs[id.slot].nap) != b.runs[id.slot].nap { Option.None } else {
+            b.runs[id.slot].naps = false
+            b.runs[id.slot].rung = false
+            b.carriers[t].now = id
+            .Some(Turn { run: id, stack: std.mem.replace(mut b.runs[id.slot].stack, 0) })
+        }
+    }
+}
+priv fn Lines.is_awake(l: Lines, t: u64) { l.board.with { mut b => b.carriers[t].idle = false } }
+/// What thread `t` does next. This waits until there is something, and gives `None` when there never will be.
+priv fn Lines.next_step(l: Lines, t: u64, mut alarms: Vec<Alarm>) -> Option<Turn> {
+    let call: Option<RunId> = .None
+    loop {
+        if call is .Some(id) { if l.wake_up(t, id, .None) is .Some(s) { return .Some(s) } }
+        while !alarms.is_empty() && alarms[0].at <= std.sync.wait_clock_ns() {
+            let a = alarms[0]
+            drop_alarm(mut alarms)
+            if l.wake_up(t, a.run, .Some(a.nap)) is .Some(s) { return .Some(s) }
+        }
+        call = l.calls[t].try_recv().ok()
+        if call.is_some() { continue }
+        let (step, over): (Option<Turn>, bool) = l.board.with { mut b =>
+            // Runs are added under this lock, so a thread that says it waits has seen them all.
+            if l.starts.try_recv().ok() is .Some(id) {
+                b.runs[id.slot].thread = t
+                b.carriers[t].held += 1
+                b.carriers[t].now = id
+                (.Some(Turn { run: id, stack: 0 }), false)
+            } else {
+                b.carriers[t].idle = true
+                (.None, b.closed && b.carriers[t].held == 0)
+            }
+        }
+        if step.is_some() { return step }
+        if over { return .None }
+        call = hear(l.calls[t], if alarms.is_empty() { .None } else { .Some(alarms[0].at) })
+        l.is_awake(t)
+    }
+}
+/// Carries runs until the server stops.
+priv fn live_thread(l: view Lines, t: u64) needs { Pages, std.sys.Stdio } {
+    let alarms: Vec<Alarm> = []
+    while l.next_step(t, mut alarms) is .Some(s) {
+        let (id, slot) = (s.run, s.run.slot)
+        // What this hands over is only ever the same, as code that was put aside may look at it again.
+        let is = Pages.on_stack(s.stack, slot + 1) { set_out(l, t) }
+        if is == STACK_DONE { l.board.with { mut b => b.carriers[t].held -= 1 }; continue }
+        if is == STACK_NONE { no_room(l, t, id); continue }
+        let alarm: Option<Alarm> = l.board.with { mut b =>
+            b.runs[slot].stack = is
+            b.runs[slot].until.map { move at => Alarm { at, run: id, nap: b.runs[slot].nap } }
+        }
+        if alarm is .Some(a) {
+            // Most are for runs that went on before it was time.
+            if alarms.len() > 1024 { l.board.with { mut b => if alarms.len() > b.carriers[t].held * 4 {
+                let old = std.mem.replace(mut alarms, [])
+                for one in old { if b.is(one.run) && b.runs[one.run.slot].nap == one.nap { add_alarm(mut alarms, one) } }
+            } } }
+            add_alarm(mut alarms, a)
+        }
+    }
+}
+/// Begins with the run that thread `t` is at.
+priv fn set_out(l: view Lines, t: u64) needs { Pages, std.sys.Stdio } {
+    let (id, duty) = l.board.with { mut b => let id = b.carriers[t].now; (id, std.mem.replace(mut b.runs[id.slot].duty, .None)) }
+    match move duty {
+        .Some(d) => hold(l, id, move d)
+        .None => {}
+    }
+}
+/// There is no memory for the stack of `id`.
+priv fn no_room(l: Lines, t: u64, id: RunId) {
+    let serial = l.board.with { mut b =>
+        b.carriers[t].held -= 1
+        let serial = b.runs[id.slot].serial
+        if serial != 0 { finish_socket(mut b, serial, 503) }
+        serial
+    }
+    if serial != 0 { l.wake_hub() }
+    l.over(id, .Some(.Broke(service_unavailable(1))))
+}
+priv fn hold(l: view Lines, id: RunId, move duty: Duty) needs { Pages, std.sys.Stdio } {
+    match move duty {
+        .Region { job, req } => hold_region(l, id, job, move req)
+        .Route { id: route, req } => {
+            let answer = Pages.endpoint(route, req, l, .Some(id))
+            let mine = req
+            wipe(mut mine)
+            hold_route(l, id, route, move answer)
+        }
+    }
+}
+/// An API route that keeps something open has ended with `answer`.
+priv fn hold_route(l: view Lines, id: RunId, route: u64, move answer: Answer) needs { Pages, std.sys.Stdio } {
+    let (serial, began, blame) = l.board.with { mut b => (b.runs[id.slot].serial, b.runs[id.slot].count > 0, std.mem.replace(mut b.runs[id.slot].why, "")) }
+    if !blame.is_empty() { std.sys.Stdio.eprintln("clot: ${route_name(route)} streams without its keep-alive: $blame") }
+    if serial == 0 && !began { l.over(id, .Some(.Answered { answer, beat: .None, streams: false })); return }
+    // Its answer is on its way already, so nobody but the terminal hears what went wrong.
+    let status: u16 = match move answer {
+        .Reply(r) => {
+            let mine = r
+            let why = take_why(mut mine)
+            if mine.status == 500 || (began && mine.status >= 400 && mine.status != LEFT) { std.sys.Stdio.eprintln("clot: ${route_name(route)} failed${if mine.status == 500 { why } else { " with ${mine.status}" }}") }
+            mine.status
+        }
+        _ => { std.sys.Stdio.eprintln("clot: ${route_name(route)} failed"); 500 }
+    }
+    if serial != 0 {
+        l.board.with { mut b => finish_socket(mut b, serial, status) }
+        l.wake_hub()
+    }
+    l.over(id, .None)
+}
+priv fn route_name(route: u64) -> str needs { Pages } {
+    let all = Pages.endpoints()
+    "the route ${verb(all[route].method)} ${all[route].pattern}"
+}
+priv fn hold_region(l: view Lines, id: RunId, job: Job, move req: Option<http.Request>) needs { Pages, std.sys.Stdio } {
+    let o = job.out()
+    o.flight = l.board.with { mut b => b.runs[id.slot].flight }
+    let failed = Pages.live(job.kind, job.args, req, mut o, l, id)
+    if failed.is_none() { failed = std.mem.replace(mut o.fault, .None) }
+    if req is .Some(r) { let mine = r; wipe(mut mine) }
+    let shown = l.board.with { mut b => b.runs[id.slot].count > 0 }
+    if !shown {
+        // A component may do without its `live!`, and is like any other then.
+        let start = if failed.is_none() && !o.live { Start.Shown { out: o, at: 0, size: 0 } } else { Start.Broke(failed ?? broken("a `live!` ended without an `emit!`")) }
+        l.over(id, .Some(start))
+        return
+    }
+    // As the page is on its way already, only what can still be shown matters.
+    if failed is .Some(error) { if is_sent(l, id) { too_late(l, id, job, move error) } }
+    l.over(id, .None)
+}
+/// Waits until what `id` is in is on its way. `false` when nobody is there any more.
+priv fn is_sent(l: view Lines, id: RunId) -> bool needs { Pages } {
+    l.settle(id)
+    loop {
+        let (open, stopped) = l.board.with { mut b => (b.runs[id.slot].open, b.runs[id.slot].stopped) }
+        if stopped { return false }
+        if open { return true }
+        Pages.nap(l, id, .None)
+    }
+}
+/// Something live failed after it had shown something. What it showed stays, unless a boundary around it has
+/// a fallback for this.
+priv fn too_late(l: view Lines, id: RunId, job: Job, move error: Error) needs { Pages, std.sys.Stdio } {
+    let to = late_redirect(error)
+    let own = error.status.code == 500
+    let why = why_of(error.headers)
+    let shown = fall_back(l, job, move error)
+    if shown.is_none() { if to is .Some(location) {
+        l.leave(l.board.with { mut b => b.runs[id.slot].flight }, location)
+        return
+    } }
+    if own || shown.is_none() { std.sys.Stdio.eprintln("clot: a `live!` failed after its first `emit!`: number ${job.kind} in gen/clot_app.blood$why") }
+    if shown is .Some((at, fallback)) { l.give_way(id, at, fallback) }
+}
+priv fn live_threads(l: view Lines) needs { Pages, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.with_capacity<std.tasks.Task<(), std.tasks.NoError>>(l.calls.len())
+        for i in 0..l.calls.len() { tasks.push(fork { live_thread(l, i) }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}

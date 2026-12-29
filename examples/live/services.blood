@@ -1,0 +1,20 @@
+namespace livedemo
+
+/// Stores chat messages and notifies whoever waits when a message is added.
+pub service Chat {
+    fn messages() -> Vec<str>;
+    /// Call before reading messages, to miss none that arrive between the two.
+    fn subscribe() -> clotweb.Subscription;
+    fn send(message: str);
+}
+
+pub layer Chat.InMemory: Chat needs { clotweb.Topics } {
+    let all: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+
+    fn messages() -> Vec<str> { all.with { mut m => m.clone() } }
+    fn subscribe() -> clotweb.Subscription { clotweb.Topics.subscribe("chat") }
+    fn send(message: str) {
+        all.with { mut m => m.push(message.clone()) }
+        clotweb.Topics.publish("chat")
+    }
+}

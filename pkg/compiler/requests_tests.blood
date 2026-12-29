@@ -1,0 +1,64 @@
+namespace clotc
+
+test "cookies and sessions last for one request, whichever way it's answered" {
+    let (page, app) = both("#[page(\"/\")]\nfn home() -> View needs { Cookies, Log } { view! { x } }\n#[page(\"/in\")]\nfn inside() -> View needs { Sessions } fails { Error } { view! { y } }\n#[route(POST \"/out\")]\nfn out() -> str needs { Sessions } fails { Error } { \"\" }\n#[procedure]\nfn plain(n: u64) -> u64 { n }\nfn theme(c: CookieJar) -> str needs { Cookies } { let _ = Cookie.new(\"a\", \"b\").with_same_site(SameSite.Lax); \"\" }\n")
+    assert page.contains("fn home(mut clot_o: clotweb.Out) needs { clotweb.Cookies, Log } {")
+    assert page.contains("fn theme(c: clotweb.CookieJar) -> str needs { clotweb.Cookies } { let _ = clotweb.Cookie.new(\"a\", \"b\").with_same_site(clotweb.SameSite.Lax);")
+    // The app provides what they are made of, but not the services themselves.
+    assert app.contains("pub layer Live: clotweb.Pages needs { app.Log, std.sys.Random, clotweb.SessionOptions, std.sys.Clock } {")
+    assert app.contains("provide { clotweb.Cookies.Of(req), clotweb.TokenStore.InCookie, clotweb.Sessions.Of } { clotweb.with_cookies(clot_answer_page(id, req, mut clot_o), mut clot_o, false) }")
+    assert app.contains("fn clot_answer_page(id: u64, _req: http.Request, mut clot_o: clotweb.Out) -> clotweb.Answer needs { clotweb.Cookies, app.Log, clotweb.Sessions } {")
+    assert app.contains("clotweb.with_cookies(clot_answer_endpoint(id, req), mut clot_o, false)")
+    // What doesn't use them is left as it is.
+    assert app.contains("fn procedure(id: u64, args: clotweb.Sent, _req: http.Request, mut clot_o: clotweb.Out, _l: view clotweb.Lines) -> clotweb.Answer {\n        try {")
+}
+test "an app without cookies is compiled as if there were none" {
+    let (_p, app) = both("#[page(\"/\")]\nfn home() -> View needs { Log } { view! { x } }\n")
+    assert app.contains("needs { app.Log } {") && !app.contains("clot_answer") && !app.contains("Cookies") && !app.contains("Random")
+}
+test "cookies alone don't bring sessions along" {
+    let (_p, app) = both("#[shard]\nfn list() -> View needs { Cookies } { view! { x } }\n#[procedure]\nfn save() needs { clotweb.Cookies } {}\n")
+    assert app.contains("needs { std.sys.Random } {") && !app.contains("Sessions")
+    assert app.contains("clotweb.with_cookies(clot_answer_shard(id, args, req, mut clot_o), mut clot_o, false)")
+    assert app.contains("clotweb.with_cookies(clot_answer_procedure(id, args, req, mut clot_o), mut clot_o, true)")
+}
+test "a layer uses the session, and gives what it found" {
+    let (page, app) = both("#[layer(\"/account\")]\nfn member(req: Request, next: Next<User>) -> Response needs { Sessions, Db } fails { Error } { provide { User.Is(1) } { next.run(req)? } }\n#[page(\"/account\")]\nfn account() -> View needs { User, Cookies } { view! { x } }\n")
+    assert page.contains("needs { clotweb.Sessions, app.Db, clotweb.Cookies } fails { Error }") || page.contains("needs { clotweb.Sessions, app.Db, clotweb.Cookies } fails { clotweb.Error }")
+    assert app.contains("pub layer Live: clotweb.Pages needs { app.Db, std.sys.Random, clotweb.SessionOptions, std.sys.Clock } {")
+    // A layer can give sessions that travel in another way.
+    let (_q, own) = both("#[layer(\"/api\")]\nfn bearer(req: Request, next: Next<Sessions>) -> Response needs { clotweb.SessionOptions } fails { Error } { next.run(req)? }\n#[route(GET \"/api/me\")]\nfn me() -> str needs { Sessions } { \"\" }\n")
+    assert own.contains("pub layer Live: clotweb.Pages needs { clotweb.SessionOptions } {") && !own.contains("clotweb.Sessions.Of")
+}
+test "what is shown after the page is sent can't use cookies" {
+    let slow = "#[component]\nfn slow() -> View needs { Cookies } { view! { x } }\n"
+    explained([
+        ("$slow#[page(\"/\")]\nfn home() -> View needs { Cookies } { view! { suspense(fallback: view! { .. }, slow()) } }\n", "`slow` needs `Cookies`, but it's rendered after the page is sent"),
+        ("$slow#[component]\nfn other() -> View fails { Error } { view! { x } }\n#[page(\"/\")]\nfn home() -> View needs { Cookies } { view! { error_boundary(fallback: |e| view! { slow() }, suspense(fallback: view! { .. }, other())) } }\n", "it may be shown after the page is sent"),
+        ("#[rpc]\npub layer Api: rpc.App needs { Sessions } {}\n", "other programs"),
+    ])
+    // A fallback in a page that uses cookies itself doesn't take them along.
+    let (page, app) = both("#[component]\nfn other() -> View fails { Error } { view! { x } }\n#[page(\"/\")]\nfn home() -> View needs { Cookies, Log } { view! { error_boundary(fallback: |e| view! { (Log.last()) }, suspense(fallback: view! { .. }, other())) } }\n")
+    assert page.contains("move e: clotweb.Error) needs { Log } fails")
+    assert app.contains("needs { app.Log, std.sys.Random } {")
+}
+test "a late fallback leaves out what a layer gives, unless it uses it" {
+    let gate = "#[layer(\"/in\")]\nfn gate(req: Request, next: Next<User>) -> Response fails { Error } { provide { User.Is(1) } { next.run(req)? } }\n#[component]\nfn slow() -> View fails { Error } { view! { x } }\n"
+    let page = "#[page(\"/in\")]\nfn a() -> View needs { User, Log } { view! { (User.name()) error_boundary(fallback: |e| view! { FALLBACK }, suspense(fallback: view! { .. }, slow())) } }\n"
+    let (made, app) = both("$gate${page.replace("FALLBACK", "(e.message)")}")
+    assert made.contains("move e: clotweb.Error) needs { Log } fails") && app.contains("pub layer Live: clotweb.Pages needs { app.Log } {")
+    explained([("$gate${page.replace("FALLBACK", "(User.name())")}", "this fallback uses `User`, which a layer gives")])
+    // The app may give one too, for a component that is also used outside the layer.
+    let (kept, _a) = both("$gate#[component]\nfn c() -> View needs { User } { view! { error_boundary(fallback: |e| view! { (User.name()) }, suspense(fallback: view! { .. }, slow())) } }\n")
+    assert kept.contains("move e: clotweb.Error) needs { User } fails")
+    let (doubt, _b) = both("$gate#[component]\nfn c() -> View needs { User } { view! { error_boundary(fallback: |e| view! { (helper(1)) }, suspense(fallback: view! { .. }, slow())) } }\nfn helper(n: u64) -> str needs { User } { User.name() }\n")
+    assert doubt.contains("move e: clotweb.Error) needs { User } fails")
+}
+test "what an attribute derives goes in the struct's own `@derive`" {
+    let (above, _a) = both("#[query_params]\n@derive(openapi.JsonSchema)\nstruct Q { page: Option<u32> }\n")
+    assert above.contains("\n\n@derive(http.Query, openapi.JsonSchema)\nstruct Q {")
+    let (below, _b) = both("@derive(Eq)\n#[record]\nstruct R { n: u32 }\n")
+    assert below.contains("@derive(Eq, clotweb.Js)\n\nstruct R {")
+    let (alone, _c) = both("#[query_params]\nstruct Q { page: Option<u32> }\n")
+    assert alone.contains("@derive(http.Query)\nstruct Q {")
+}

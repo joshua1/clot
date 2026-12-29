@@ -1,0 +1,28 @@
+namespace sqltodo
+
+priv fn list() -> str needs { clotweb.Pages, std.sys.Stdio } { clotweb.ask(http.TestReq.get("/")).body_text() ?? "" }
+/// Sends a form, and gives where the answer leads.
+priv fn sent(path: str, form: str) -> str needs { clotweb.Pages, std.sys.Stdio } {
+    let res = clotweb.ask(http.TestReq.post(path).header("Content-Type", "application/x-www-form-urlencoded").body_text(form))
+    if res.header("Location") is .Some(to) { to.to_owned() } else { "status ${res.status}" }
+}
+
+// Each test has a database of its own, in memory.
+test "todos are added, ticked and deleted" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()), sqltodo.clotapp.Live } {
+        assert list().contains("All done!")
+        assert sent("/todos", "title=+Buy+milk+") == "/" && sent("/todos", "title=++") == "/"
+        assert list().contains("Buy milk") && !list().contains("<s>") && list().split("<li").len() == 2
+        assert sent("/todos/1/toggle", "") == "/" && list().contains("<s>Buy milk</s>")
+        assert sent("/todos/1/toggle", "") == "/" && !list().contains("<s>")
+        assert sent("/todos/1/delete", "") == "/" && list().contains("All done!")
+        assert sent("/todos/x/delete", "") == "status 400"
+    }
+}
+test "a title is a value, never SQL or HTML" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()), sqltodo.clotapp.Live } {
+        assert sent("/todos", "title=%27%29%3B+DROP+TABLE+todos%3B--+%3Cb%3E") == "/"
+        assert list().contains("DROP TABLE todos;-- &lt;b&gt;")
+        assert sql"SELECT title FROM todos".scalar<str>()? == "'); DROP TABLE todos;-- <b>"
+    }
+}

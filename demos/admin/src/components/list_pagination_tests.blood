@@ -1,0 +1,22 @@
+namespace admin.components
+
+test "a page shows its share of the items" {
+    let page = ListPage.of(45, 20, 2)
+    assert (page.first(), page.last(), page.items()) == (21, 40, 20)
+    let last = ListPage.of(45, 20, 3)
+    assert (last.first(), last.last(), last.items()) == (41, 45, 5)
+}
+test "a page that isn't there gives the nearest one" {
+    assert ListPage.of(45, 20, 0).number == 1 && ListPage.of(45, 20, 9).number == 3
+}
+test "an empty list has one empty page" {
+    let page = ListPage.of(0, 20, 4)
+    assert (page.number, page.pages(), page.items()) == (1, 1, 0)
+}
+test "both ends and the neighbors are always there" {
+    let page = ListPage.of(200, 20, 5)
+    assert page.window() == [.Some(1), .None, .Some(4), .Some(5), .Some(6), .None, .Some(10)]
+}
+test "a single page is never left out" {
+    assert ListPage.of(200, 20, 4).window().slice(0, 4) == [.Some(1), .Some(2), .Some(3), .Some(4)]
+}

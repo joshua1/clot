@@ -1,0 +1,13 @@
+namespace sessiondemo.login
+
+@derive(http.Query)
+struct LoginForm { name: str }
+
+#[route(POST)]
+fn login(Form(form): Form<LoginForm>) needs { Sessions, sessiondemo.Database } fails { Error } {
+    // A real app would check who this is before it starts a session.
+    let session = Sessions.start()?
+    sessiondemo.Database.create(session, sessiondemo.User { name: form.name })
+
+    fail see_other(href!(sessiondemo.page))
+}

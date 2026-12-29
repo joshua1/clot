@@ -1,0 +1,36 @@
+namespace NAME
+
+//? database
+/// The changes that made the database what it is, in order. Never edit one that has run: add the next below it.
+pub fn migrations() -> Vec<sql.Migration> { [
+    //? example
+    sql.Migration { version: 1, name: "todos", up: "CREATE TABLE todos(id INTEGER PRIMARY KEY, title TEXT NOT NULL, done BOOLEAN NOT NULL)" },
+    //? end
+] }
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks,
+        // Let visitors keep a `live!`, an event stream or a WebSocket open, thousands at once.
+        clotweb.Stacks.Small, clotweb.Topics.Memory,
+        sql.sqlite.Open("data.db", readers: 4),
+        NAME.clotapp.Live,
+    } {
+        // Brings the tables up to date. The file is made the first time.
+        sql.migrate(migrations())?
+        clotweb.start(3000)?
+    }
+}
+//? else
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks,
+        // Let visitors keep a `live!`, an event stream or a WebSocket open, thousands at once.
+        clotweb.Stacks.Small, clotweb.Topics.Memory,
+        //? example
+        NAME.Todos.InMemory,
+        //? end
+        NAME.clotapp.Live,
+    } { clotweb.start(3000)? }
+}
+//? end

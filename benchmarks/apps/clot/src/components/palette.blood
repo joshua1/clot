@@ -1,0 +1,28 @@
+namespace harbor
+
+/// The background of a product's tile.
+fn Color.tile(c: Color) -> str {
+    match c {
+        .Charcoal => "bg-stone-200"
+        .Sand => "bg-amber-100"
+        .Sage => "bg-green-100"
+        .Navy => "bg-blue-100"
+        .Terracotta => "bg-orange-100"
+        .Ochre => "bg-yellow-100"
+        .Plum => "bg-purple-100"
+        .Sky => "bg-sky-100"
+    }
+}
+/// The fill of a product's shape and of its color swatch.
+fn Color.accent(c: Color) -> str {
+    match c {
+        .Charcoal => "bg-stone-700"
+        .Sand => "bg-amber-300"
+        .Sage => "bg-green-700/70"
+        .Navy => "bg-blue-900"
+        .Terracotta => "bg-orange-700"
+        .Ochre => "bg-yellow-600"
+        .Plum => "bg-purple-800"
+        .Sky => "bg-sky-500"
+    }
+}

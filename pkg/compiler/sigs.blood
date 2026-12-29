@@ -1,0 +1,580 @@
+namespace clotc
+
+// What an app declares: its components, pages and layouts, read before anything is compiled, so a
+// component can be used in one file and written in another.
+
+/// A `.clot` file.
+pub struct Source { pub path: str, pub text: str }
+
+priv enum Role {
+    Component, Page(str), Layout(str)
+    /// A component the browser can ask for again, at an address of its own.
+    Shard(str)
+    /// A function the browser can call, at an address of its own.
+    Procedure(str)
+    /// A blood-rpc constant that a page calls.
+    Rpc(str)
+}
+
+@derive(Copy, Eq)
+priv enum ParamKind {
+    Value, Content, Expr, Attributes
+    /// What a layer goes around.
+    Next
+    /// A shard's parameter. The browser computes it and sends it when it asks for the shard again.
+    Sent
+}
+
+priv struct Param {
+    priv name: str
+    priv ty: str
+    priv kind: ParamKind
+    /// `#[default]` is an empty text here, `#[default(x)]` is `x`.
+    priv default: Option<str>
+    priv mutable: bool
+    priv at: u64
+    /// For a shard, the type as other files write it.
+    priv full_ty: str = ""
+    /// `Json` in `Json(user): Json<User>`.
+    priv wrapper: str = ""
+    priv moved: bool = false
+    /// A function that makes the parameter's type of what is given, as Topcoat's `#[into]` does.
+    priv into: str = ""
+    /// What `#[path_param(error = ...)]` says.
+    priv error: Option<str> = .None
+    /// Content shown inside an `error_boundary`. It keeps its failure in the output instead of failing,
+    /// because Blood can't catch what a function it doesn't know fails with.
+    priv guarded: bool = false
+}
+
+priv struct Sig {
+    priv name: str
+    /// The name other files call it by.
+    priv full: str
+    priv role: Role
+    priv params: Vec<Param>
+    priv needs: str
+    priv fails: str
+    /// It holds a signal or an element id, itself or through a component it uses.
+    priv stateful: bool
+    priv calls: Vec<str>
+    /// What a procedure returns, or nothing.
+    priv returns: str = ""
+    /// Where in a procedure's own parameters its `Request` goes. It isn't among [[Sig.params]], as the
+    /// browser doesn't send it.
+    priv req_at: Option<u64> = .None
+    /// For each parameter that holds content, the calls it's written inside of.
+    priv inside: Vec<Vec<str>> = []
+    /// A page that answers every method: `not_found!()`.
+    priv any: bool = false
+    /// The file it's in, and where.
+    priv file: u64 = 0
+    priv at: u64 = 0
+    /// What a page or layout says in `with(...)`.
+    priv meta: Option<Described> = .None
+    /// It has a `live!`, and is called through `entry`.
+    priv live: bool = false
+    priv entry: str = ""
+    /// The values a page or layout gives in its other `with(...)`s, and the types that have to be given to it.
+    priv gives: Vec<Given> = []
+    priv wants: Vec<str> = []
+}
+
+/// Everything the files of an app declare.
+priv struct App {
+    priv sigs: Vec<Sig>
+    /// The `#[default]` variant of each enum.
+    priv defaults: Vec<(str, str)>
+    priv extras: Extras
+    /// The icon sets that go by their own name.
+    priv modules: Vec<str> = []
+    priv known: Known = Known {}
+    priv routes: Vec<Route> = []
+    priv queries: Vec<Query> = []
+    priv layers: Vec<Around> = []
+    priv ops: Vec<Op> = []
+    /// The `messages!` of the app.
+    priv sets: Vec<Set> = []
+    /// The types of `Context<...>`, what rewrites hand on, and the functions with `#[memoize]`.
+    priv held: Vec<Held> = []
+    priv handed: Vec<HandedOn> = []
+    priv kept: Vec<Kept> = []
+    /// The functions without an attribute. Once every file is read, only those that keep state: see [[find_keepers]].
+    priv keepers: Vec<Plain> = []
+    /// The number of the file being read, and its address under `module_router!()`.
+    priv file: u64 = 0
+    priv here: Option<str> = .None
+}
+
+/// An icon the views use, by its Iconify name, such as `lucide:check`.
+pub struct IconData { pub name: str, pub view_box: str, pub body: str }
+
+/// What the views use besides their own text. [[wanted]] says which.
+pub struct Extras {
+    pub icons: Vec<IconData> = []
+    pub assets: Vec<Asset> = []
+    /// What [[Wanted.inside]] asks for: paths, and what is there.
+    pub inside: Vec<(str, Vec<u8>)> = []
+    /// What [[Wanted.messages]] asks for.
+    pub messages: Vec<Messages> = []
+    /// The Fontsource families the views name.
+    pub families: Vec<Family> = []
+    /// What couldn't be found, by its key, and why. The compiler reports it where the views name it.
+    pub missing: Vec<(str, str)> = []
+    /// Where the files are served from, when that isn't the app itself.
+    pub host: Option<str> = .None
+}
+
+/// The path of the stylesheet Tailwind makes, for `stylesheet!()`.
+pub const STYLES: str = "styles.css"
+
+
+/// Where the parts of a function are in its file.
+priv struct Head {
+    priv public: bool
+    priv name: str
+    priv params: Vec<Param>
+    priv returns: str
+    priv needs: str
+    priv fails: str
+    priv body: u64
+    priv end: u64
+}
+
+/// Reads one `#[name]` or `#[name(args)]` at `i`: its name, its arguments and the offset after it.
+priv fn attribute(b: [u8], i: u64) -> (str, str, u64) fails { Bad } {
+    let end = skip_group(b, i + 1)?
+    let from = skip_blank(b, i + 2)
+    let e = word_end(b, from)
+    let k = skip_blank(b, e)
+    let args = if at(b, k) == '(' { let (f, t) = trimmed(b, k + 1, skip_group(b, k)? - 1); text_of(b, f, t) } else { "" }
+    (text_of(b, from, e), args, end)
+}
+
+priv fn kind_of(ty: str) -> ParamKind {
+    if ty.starts_with("Child") || ty.starts_with("Slot") || ty == "impl View" { .Content }
+    else if ty.starts_with("Expr<") { .Expr }
+    else if ty == "Attributes" { .Attributes }
+    else if ty == "Next" || ty.starts_with("Next<") { .Next }
+    else { .Value }
+}
+
+/// Reads a function from its `pub` or `fn`.
+priv fn head(b: [u8], from: u64) -> Head fails { Bad } {
+    let i = from
+    let public = is_the_word(b, i, "pub")
+    if public { i = skip_blank(b, i + 3) }
+    if is_the_word(b, i, "async") { fail Bad { at: i, message: "Blood has no `async`: leave it out, and a page still streams" } }
+    if !is_the_word(b, i, "fn") { fail Bad { at: i, message: "this attribute belongs on a function" } }
+    i = skip_blank(b, i + 2)
+    let e = word_end(b, i)
+    let name = text_of(b, i, e)
+    if at(b, e) != '(' { fail Bad { at: e, message: "I expected the parameters of `$name` here" } }
+    let close = skip_group(b, e)? - 1
+    let params: Vec<Param> = []
+    let k = skip_blank(b, e + 1)
+    while k < close {
+        let p = Param { name: "", ty: "", kind: .Value, default: .None, mutable: false, at: k }
+        while at(b, k) == '#' && at(b, k + 1) == '[' {
+            let (word, args, end) = attribute(b, k)?
+            if word == "default" { p.default = .Some(args) }
+            else if word == "path_param" { p.error = .Some(setting(settings(args, ["error"], k)?, "error")) }
+            else if word != "into" { fail Bad { at: k, message: "`#[$word]` doesn't go on a parameter; `#[default]`, `#[into]` and `#[path_param]` do" } }
+            k = skip_blank(b, end)
+        }
+        if is_the_word(b, k, "mut") { p.mutable = true; k = skip_blank(b, k + 3) }
+        if is_the_word(b, k, "move") { p.moved = true; k = skip_blank(b, k + 4) }
+        p.at = k
+        let n = word_end(b, k)
+        // `datastar.Signals(counter)`, from another package.
+        while at(b, n) == '.' && is_word_start(at(b, n + 1)) { n = word_end(b, n + 1) }
+        p.name = text_of(b, k, n)
+        k = skip_blank(b, n)
+        if at(b, k) == '(' {
+            p.wrapper = p.name
+            let end = skip_group(b, k)?
+            let (f, u) = trimmed(b, k + 1, end - 1)
+            // What comes out of a wrapper can be changed as it is.
+            if is_the_word(b, f, "mut") { f = skip_blank(b, f + 3) }
+            p.name = text_of(b, f, u)
+            k = skip_blank(b, end)
+        }
+        if at(b, k) != ':' { fail Bad { at: k, message: "write this parameter as `name: Type`" } }
+        let t = k + 1
+        let depth: u64 = 0
+        k = t
+        while k < close && (b[k] != ',' || depth > 0) {
+            if b[k] == '<' { depth += 1 } else if b[k] == '>' && b[k - 1] != '-' && depth > 0 { depth -= 1 }
+            k = if b[k] == '(' || b[k] == '[' || b[k] == '{' { skip_group(b, k)? } else { k + 1 }
+        }
+        let (f, u) = trimmed(b, t, k)
+        p.ty = text_of(b, f, u).replace("<'_>", "")
+        p.kind = kind_of(p.ty)
+        // Topcoat passes a request context to everything; Blood's services make that unnecessary.
+        if p.ty != "&Cx" { params.push(p) }
+        k = skip_blank(b, k + 1)
+    }
+    let (needs, fails, returns) = ("", "", "")
+    k = skip_blank(b, close + 1)
+    if has(b, k, "->") {
+        let t = k + 2
+        while k < b.len() && b[k] != '{' && !is_the_word(b, k, "needs") && !is_the_word(b, k, "fails") { k += 1 }
+        let (f, u) = trimmed(b, t, k)
+        returns = text_of(b, f, u)
+    }
+    while k < b.len() && b[k] != '{' {
+        let w = word_end(b, k)
+        let word = text_of(b, k, w)
+        if word == "needs" || word == "fails" {
+            let o = skip_blank(b, w)
+            let end = if at(b, o) == '{' { skip_group(b, o)? } else { word_end(b, o) }
+            let (f, t) = if at(b, o) == '{' { trimmed(b, o + 1, end - 1) } else { (o, end) }
+            if word == "needs" { needs = typed(text_of(b, f, t)) } else { fails = text_of(b, f, t) }
+            k = skip_blank(b, end)
+        } else { k = skip_blank(b, if w > k { w } else { k + 1 }) }
+    }
+    if k >= b.len() { fail Bad { at: from, message: "`$name` has no body" } }
+    Head { public, name, params, returns, needs, fails, body: k, end: skip_group(b, k)? }
+}
+
+/// The namespace a file starts with.
+priv fn namespace_of(b: [u8]) -> str {
+    let i = skip_blank(b, 0)
+    if !is_the_word(b, i, "namespace") { return "app" }
+    let k = skip_blank(b, i + 9)
+    let e = k
+    while is_word(at(b, e)) || at(b, e) == '.' { e += 1 }
+    text_of(b, k, e)
+}
+
+/// Adds what one file declares to `app`.
+priv fn read_file(mut app: App, b: [u8]) fails { Bad } {
+    let space = namespace_of(b)
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < b.len() {
+        if at(b, i) == '#' && at(b, i + 1) == '[' {
+            let (word, args, end) = attribute(b, i)?
+            if word == "route" || word == "layer" || word == "page" || word == "layout" {
+                if operation_in(b, i, end)? is .Some((from, to)) { app.ops.push(Op { owner: "$space.${head(b, skip_blank(b, end))?.name}", from, to }) }
+            }
+            if word == "record" { app.known.records.push(shape(b, end, space)?) }
+            if word == "procedure" {
+                let h = head(b, skip_blank(b, end))?
+                let path = if args.is_empty() { "/_clot/procedures/${hash_text("$space.${h.name}")}" } else { let (p, _e) = literal(args, 0)?; p }
+                if !is_plain_path(path) { fail Bad { at: i, message: "a procedure's address must be a plain path, such as `#[procedure(\"/api/double\")]`" } }
+                for p in h.params { if p.kind != .Value { fail Bad { at: p.at, message: "the browser sends a procedure's arguments, so `${p.name}` can only be plain data" } } }
+                let sent: Vec<Param> = []
+                let req_at: Option<u64> = .None
+                for j in 0..h.params.len() { if is_request(h.params[j].ty) { req_at = .Some(j) } else { sent.push(h.params[j].clone()) } }
+                app.known.procedures.push(Sig {
+                    name: h.name.clone(), full: "$space.${h.name}", role: .Procedure(path), params: sent, req_at, needs: h.needs.clone(), fails: h.fails.clone(),
+                    stateful: false, calls: [], returns: h.returns.clone(),
+                })
+                i = h.end
+                continue
+            }
+            if word == "memoize" {
+                let h = head(b, skip_blank(b, end))?
+                app.kept.push(read_kept(b, h, space, i)?)
+                i = h.end
+                continue
+            }
+            if word == "query_params" {
+                // Reading it as a record finds its name and explains what else it may not be.
+                let s = shape(b, end, space)?
+                let error = setting(settings(args, ["error"], i)?, "error")
+                app.queries.push(Query { full: s.full, error: if error.is_empty() || error == "bad_request" { "" } else { elsewhere(error_value(error, ""), space)? } })
+            }
+            if word == "route" {
+                let h = head(b, skip_blank(b, end))?
+                let (methods, path, extra, protocols) = route_head(args, space, app.here, i)?
+                check_params(h.params, path, true)?
+                let keeps = keeps_of(h.params, methods, protocols, i)?
+                app.routes.push(Route {
+                    methods, path, extra, keeps, file: app.file, at: i,
+                    sig: Sig { name: h.name.clone(), full: "$space.${h.name}", role: .Component, params: h.params.clone(), needs: h.needs.clone(), fails: h.fails.clone(), stateful: false, calls: calls_in(b, h.body, h.end) },
+                })
+                i = h.end
+                continue
+            }
+            if word == "layer" {
+                let path = own_address(app.here, page_head(b, i, word)?.0, word, i)?
+                if !path.starts_with("/") { fail Bad { at: i, message: "a layer's address starts with `/`, such as `#[layer(\"/admin\")]`" } }
+                app.layers.push(read_layer(b, skip_blank(b, end), space, path, app.file, i)?)
+            }
+            if word == "rpc" {
+                let s = layer(b, skip_blank(b, end), space)?
+                let given = settings(args, ["observer", "origins"], i)?
+                let observer = setting(given, "observer")
+                if !observer.is_empty() { app.known.serving.observer = elsewhere(observer, space)? }
+                app.known.serving.origins = elsewhere(setting(given, "origins"), space)?
+                if app.known.rpc is .Some(other) { fail Bad { at: i, message: "`${other.full}` already has `#[rpc]`. One layer can answer everything: call the others' routes from it" } }
+                app.known.rpc = .Some(s)
+            }
+            if word == "component" || word == "page" || word == "layout" || word == "shard" {
+                let h = head(b, skip_blank(b, end))?
+                let (given, withs): (str, Vec<(u64, u64)>) = if word == "page" || word == "layout" { page_head(b, i, word)? } else { (args.clone(), []) }
+                let (meta, gives): (Option<Described>, Vec<Given>) = (.None, [])
+                for (f, t) in withs {
+                    let what = described(b, f, t, h.params)?
+                    let ty = ends_in(b, f, t)? ?? "Metadata"
+                    if known_name(ty) != "clotweb.Metadata" && ty != "clotweb.Metadata" { gives.push(Given { ty: full_need(space, ty), what }); continue }
+                    if meta.is_some() { fail Bad { at: f, message: "write one `with(Metadata...)`, with everything in it" } }
+                    meta = .Some(what)
+                }
+                let path = own_address(app.here, given, word, i)?
+                if word == "page" || word == "layout" { check_params(h.params, path, false)? }
+                else { for p in h.params { if !p.wrapper.is_empty() { fail Bad { at: p.at, message: "only an `#[route]` can take a body, so write `${p.name}: Type` here" } } } }
+                if word == "shard" {
+                    path = if args.is_empty() { "/_clot/shards/${hash_text("$space.${h.name}")}" } else { path }
+                    if !is_plain_path(path) { fail Bad { at: i, message: "a shard's address must be a plain path, such as `#[shard(\"/search/results\")]`" } }
+                    for p in mut h.params {
+                        if is_request(p.ty) { continue }
+                        if p.kind != .Value { fail Bad { at: p.at, message: "the browser sends a shard's arguments, so `${p.name}` can only be plain data or a `Signal`" } }
+                        p.kind = .Sent
+                        p.full_ty = elsewhere(p.ty, space)?
+                    }
+                }
+                app.sigs.push(Sig {
+                    name: h.name.clone(), full: "$space.${h.name}", params: h.params.clone(), needs: h.needs.clone(), fails: h.fails.clone(),
+                    role: match word { "component" => .Component, "page" => .Page(path), "shard" => .Shard(path), _ => .Layout(path) },
+                    stateful: false, calls: calls_in(b, h.body, h.end), file: app.file, at: i,
+                    meta, gives,
+                    inside: h.params.map { p => if p.kind == .Content { written_inside(b, h.body, h.end, p.name) } else { [] } },
+                })
+                i = h.end
+                continue
+            }
+            i = end
+            continue
+        }
+        if is_the_word(b, i, "not_found") && at(b, i + 9) == '!' {
+            let open = skip_blank(b, i + 10)
+            let end = skip_group(b, open)?
+            let from = skip_blank(b, open + 1)
+            let prefix = if at(b, from) == '"' { let (p, _e) = literal(b, from)?; placed(app.here, p, i)? } else { app.here.clone() ?? "/" }
+            if !prefix.starts_with("/") { fail Bad { at: i, message: "write the address to cover, such as `not_found!(\"/admin\")`" } }
+            app.sigs.push(Sig {
+                name: "clot_missing", full: "clotweb.clot_missing", role: .Page("${if prefix == "/" { "" } else { prefix }}/{*clot_rest}"), params: [], needs: "",
+                fails: "clotweb.Error", stateful: false, calls: [], any: true, file: app.file, at: i,
+            })
+            i = end
+            continue
+        }
+        if is_word_start(b[i]) { not_taken(b, i)? }
+        if depth == 0 && is_the_word(b, i, "fn") {
+            // A method, such as `fn Cart.total(c: Cart)`, isn't one of these.
+            let h: Option<Head> = try head(b, i)
+            if h is .Some(h) { app.keepers.push(Plain { full: "$space.${h.name}", space: space.clone(), returns: h.returns.clone(), calls: names_called(b, h.body, h.end)? }) }
+        }
+        if is_the_word(b, i, "enum") {
+            let n = skip_blank(b, i + 4)
+            let e = word_end(b, n)
+            let open = skip_blank(b, e)
+            if at(b, open) == '{' {
+                let end = skip_group(b, open)?
+                let k = open + 1
+                while k < end {
+                    if has(b, k, "#[default]") {
+                        let v = skip_blank(b, k + 10)
+                        app.defaults.push((text_of(b, n, e), text_of(b, v, word_end(b, v))))
+                    }
+                    k = skip_token(b, k)?
+                }
+                i = end
+                continue
+            }
+        }
+        if b[i] == '{' { depth += 1 } else if b[i] == '}' && depth > 0 { depth -= 1 }
+        i = skip_token(b, i)?
+    }
+}
+
+/// The layer after an `#[rpc]`, from its `pub`.
+priv fn layer(b: [u8], from: u64, space: str) -> Sig fails { Bad } {
+    let i = if is_the_word(b, from, "pub") { skip_blank(b, from + 3) } else { from }
+    if !is_the_word(b, i, "layer") { fail Bad { at: i, message: "`#[rpc]` goes on a layer, such as `pub layer Api: rpc.App`" } }
+    let n = skip_blank(b, i + 5)
+    let e = n
+    while is_word(at(b, e)) || at(b, e) == '.' { e += 1 }
+    if at(b, skip_blank(b, e)) != ':' { fail Bad { at: e, message: "a layer with `#[rpc]` can't take values: a new one is made for each call" } }
+    let needs = ""
+    let k = e
+    while k < b.len() && b[k] != '{' {
+        if is_the_word(b, k, "needs") {
+            let open = skip_blank(b, k + 5)
+            let end = skip_group(b, open)?
+            let (f, t) = trimmed(b, open + 1, end - 1)
+            needs = typed(text_of(b, f, t))
+            break
+        }
+        k += 1
+    }
+    let name = text_of(b, n, e)
+    Sig { name: name.clone(), full: "$space.$name", role: .Component, params: [], needs, fails: "", stateful: false, calls: [] }
+}
+
+/// The struct after a `#[record]`.
+priv fn shape(b: [u8], from: u64, space: str) -> Shape fails { Bad } {
+    let i = skip_blank(b, from)
+    // Other attributes, such as `@derive(Eq)`.
+    while at(b, i) == '@' {
+        i += 1
+        while is_word(at(b, i)) || at(b, i) == '.' { i += 1 }
+        i = skip_blank(b, if at(b, i) == '(' { skip_group(b, i)? } else { i })
+    }
+    if is_the_word(b, i, "pub") { i = skip_blank(b, i + 3) }
+    if !is_the_word(b, i, "struct") { fail Bad { at: i, message: "`#[record]` goes on a struct" } }
+    let n = skip_blank(b, i + 6)
+    let e = word_end(b, n)
+    let open = skip_blank(b, e)
+    if at(b, open) != '{' { fail Bad { at: open, message: "a record has named fields and no type parameters" } }
+    let close = skip_group(b, open)? - 1
+    let fields: Vec<(str, str)> = []
+    let k = skip_blank(b, open + 1)
+    while k < close {
+        for word in ["pub", "priv"] { if is_the_word(b, k, word) { k = skip_blank(b, k + word.len()) } }
+        let w = word_end(b, k)
+        let t = skip_blank(b, w)
+        if w == k || at(b, t) != ':' { fail Bad { at: k, message: "write this field as `name: Type`" } }
+        t += 1
+        let u = t
+        while u < close && b[u] != ',' && b[u] != '\n' && b[u] != '=' { u = if b[u] == '(' { skip_group(b, u)? } else { u + 1 } }
+        let (from_ty, to_ty) = trimmed(b, t, u)
+        fields.push((text_of(b, k, w), text_of(b, from_ty, to_ty)))
+        // A default value.
+        while u < close && b[u] != ',' && b[u] != '\n' { u = skip_token(b, u)? }
+        k = skip_blank(b, if at(b, u) == ',' { u + 1 } else { u })
+    }
+    Shape { full: "$space.${text_of(b, n, e)}", fields }
+}
+
+/// Can this address go in a page as it is?
+priv fn is_plain_path(path: str) -> bool {
+    let raw: [u8] = path
+    if raw.is_empty() || raw[0] != '/' { return false }
+    for c in raw { if !is_word(c) && c != '/' && c != '-' && c != '.' { return false } }
+    !path.contains("--")
+}
+
+/// The names whose value is read with `.get()` or `.read()` between two offsets. What `$$(...)`
+/// reads doesn't count: the browser keeps that up to date by itself.
+priv fn read_here(b: [u8], from: u64, to: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let i = from
+    while i < to {
+        if has(b, i, "//") && (i == from || is_space(b[i - 1])) { i = line_end(b, i); continue }
+        if has(b, i, "$$(") || (has(b, i, "expr!(") && !is_word(b[i - 1])) {
+            let open = if b[i] == '$' { i + 1 } else { i + 5 }
+            let end = try skip_group(b, open)
+            i = if end is .Ok(e) { e } else { open }
+            continue
+        }
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        if (has(b, e, ".get()") || has(b, e, ".read()")) && b[i - 1] != '.' {
+            let w = text_of(b, i, e)
+            if !found.contains(w) { found.push(w) }
+        }
+        i = e
+    }
+    found
+}
+
+/// The names of the calls that `name` is written inside of, anywhere between two offsets.
+priv fn written_inside(b: [u8], from: u64, to: u64, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let around: Vec<str> = []
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == '"' { i = skip_string(b, i) catch { Bad { .. } => i + 1 }; continue }
+        if c == '(' {
+            let f = i
+            while f > from && is_word(b[f - 1]) { f -= 1 }
+            around.push(text_of(b, f, i))
+        }
+        if c == ')' { let _ = around.pop() ?? "" }
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        if text_of(b, i, e) == name && at(b, i - 1) != '.' && at(b, skip_blank(b, e)) != ':' { also(mut found, around) }
+        i = e
+    }
+    found
+}
+
+/// Marks the content that is shown inside an `error_boundary`, also through other components.
+priv fn mark_guarded(mut app: App) {
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..app.sigs.len() {
+            for j in 0..app.sigs[i].inside.len() {
+                if app.sigs[i].params[j].guarded { continue }
+                let calls = app.sigs[i].inside[j].clone()
+                let into = calls.contains("error_boundary") || for s in app.sigs { if calls.contains(s.name) && has_guarded(s) { break true } } else { false }
+                if into { app.sigs[i].params[j].guarded = true; changed = true }
+            }
+        }
+    }
+}
+priv fn has_guarded(s: Sig) -> bool { for p in s.params { if p.guarded { return true } } ; false }
+
+/// Every name followed by `(` between two offsets.
+priv fn calls_in(b: [u8], from: u64, to: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let i = from
+    while i < to {
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        if at(b, e) == '(' { let w = text_of(b, i, e); if !found.contains(w) { found.push(w) } }
+        if is_live(b, i) { also(mut found, [LIVE.clone()]) }
+        // `metadata.tags()` too.
+        if is_the_word(b, i, "metadata") && (has(b, e, ".tag") || has(b, e, "::tag")) { also(mut found, ["metadata"]) }
+        i = e
+    }
+    found
+}
+
+/// Marks every component that keeps state, following the components it uses.
+priv fn mark_stateful(mut app: App) {
+    for s in mut app.sigs { s.stateful = s.live || s.role is .Shard(_) || s.calls.contains("signal") || s.calls.contains("element_id") }
+    if !app.keepers.is_empty() { for i in 0..app.sigs.len() { if calls_keeper(app, app.sigs[i]) { app.sigs[i].stateful = true } } }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..app.sigs.len() {
+            if app.sigs[i].stateful { continue }
+            let uses = for s in app.sigs { if s.stateful && app.sigs[i].calls.contains(s.name) { break true } } else { false }
+            if uses { app.sigs[i].stateful = true; changed = true }
+        }
+    }
+}
+
+/// The component a call in the namespace `space` names: one of its own, or of a namespace around it, before
+/// a name that only one component in the app has.
+priv fn find_sig(app: App, space: str, given: str, at: u64) -> u64 fails { Bad } {
+    // `topcoat::font::link` is `font.link` here.
+    let path = if given.starts_with("topcoat.") { given["topcoat.".len()..given.len()].clone() } else { given.clone() }
+    let around = space.clone()
+    while !around.is_empty() {
+        for i in 0..app.sigs.len() { if app.sigs[i].full == "$around.$path" { return i } }
+        let dot: Option<u64> = try around.rfind(".")
+        around = if dot is .Some(d) { around[0..d].clone() } else { "" }
+    }
+    let last = path.clone()
+    let dot: Option<u64> = try path.rfind(".")
+    if dot is .Some(d) { last = path[d + 1..path.len()].clone() }
+    let found: Vec<u64> = []
+    for i in 0..app.sigs.len() {
+        let s = app.sigs[i]
+        if s.full == path { return i }
+        if s.name == path || (s.name == last && s.full.ends_with(".$path")) { found.push(i) }
+    }
+    if found.len() == 1 { return found[0] }
+    if found.is_empty() {
+        fail Bad { at, message: "there is no component called `$path`. If this is text, put it in quotes" }
+    }
+    fail Bad { at, message: "more than one component is called `$path`: write `${app.sigs[found[0]].full}` or `${app.sigs[found[1]].full}`" }
+}

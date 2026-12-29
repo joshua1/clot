@@ -1,0 +1,25 @@
+namespace maildemo.sent
+
+#[page]
+fn sent() -> View needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = maildemo.outbox()?
+
+    view! {
+        <h1>"Outbox"</h1>
+
+        <p>
+            "The mail was written to "
+            <code>(maildemo.OUTBOX)</code>
+            ". Open one of these files in a mail client to read it as the \
+             recipient would."
+        </p>
+
+        <ul>
+            for file in files {
+                <li>(file)</li>
+            }
+        </ul>
+
+        <a href=(href!(maildemo.home))>"Send another"</a>
+    }
+}

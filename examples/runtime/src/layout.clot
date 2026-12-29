@@ -1,0 +1,41 @@
+namespace runtimedemo
+
+#[page("/")]
+fn home() -> View fails { Error } { fail redirect(href!(counter_page)) }
+
+#[layout]
+fn layout(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>
+                dev.script()
+
+                // Load the browser runtime to enable the interactive examples.
+                runtime.script()
+            </head>
+            <body>
+                // These links update the page without a full reload.
+                // Hovering or focusing a link starts loading its page early.
+                <nav>
+                    link(href: href!(counter_page), "counter")
+                    " | "
+                    link(href: href!(show_page), "show")
+                    " | "
+                    link(href: href!(sort_page), "sort")
+                    " | "
+                    link(href: href!(procedure_page), "procedure")
+                    " | "
+                    link(href: href!(shard_page), "shard")
+                    " | "
+                    link(href: href!(record_page), "record")
+                </nav>
+
+                <hr>
+                <br>
+
+                (slot)
+            </body>
+        </html>
+    }
+}

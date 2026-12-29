@@ -1,0 +1,46 @@
+namespace sessiondemo
+
+module_router!()
+
+#[layout]
+fn root(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>
+                <title>"Sessions"</title>
+                dev.script()
+            </head>
+            <body>(slot)</body>
+        </html>
+    }
+}
+
+#[page]
+fn page() -> View needs { Sessions, Database } fails { Error } {
+    view! {
+        if let .Some(user) = current_user()? {
+            <div>
+                "currently logged in as: "
+                (user.name)
+            </div>
+
+            <form method="POST" action=(href!(logout.logout))>
+                <button>"log out"</button>
+            </form>
+        } else {
+            <div>"currently not logged in"</div>
+
+            <form method="POST" action=(href!(login.login))>
+                <input name="name" placeholder="Username" required="true">
+                <button>"log in"</button>
+            </form>
+        }
+    }
+}
+
+// The session itself only has the token's hash. Who that is comes from the database.
+fn current_user() -> Option<User> needs { Sessions, Database } fails { Error } {
+    let hash = Sessions.token_hash()? ?? return .None
+    Database.read(hash)
+}

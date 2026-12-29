@@ -1,0 +1,49 @@
+namespace errordemo
+
+#[page("/")]
+fn home() -> View {
+    view! {
+        <h1>"Error handling"</h1>
+        <ul>
+            <li><a href=(href!(post, post_id: 1))>"An existing post"</a></li>
+            <li><a href=(href!(post, post_id: 7))>"A missing post (404)"</a></li>
+            <li><a href=(href!(admin))>"The admin area (403)"</a></li>
+            <li><a href=(href!(rewrite_page))>"A page rewrite"</a></li>
+            // No route serves this URL.
+            <li><a href="/no/such/page">"An unrouted URL (404)"</a></li>
+        </ul>
+    }
+}
+
+// An error boundary around the slot replaces a page that fails with a branded error page.
+#[layout]
+fn root_layout(slot: Slot) -> View fails { Error } {
+    view! {
+        <html>
+            <body>
+                error_boundary(
+                    fallback: |error| {
+                        let heading = match error.status.code {
+                            404 => "Page not found"
+                            403 => "Access denied"
+                            // Any other error is passed on, to be answered as it is.
+                            _ => fail error
+                        }
+
+                        view! {
+                            (error.status)
+                            <h1>(heading)</h1>
+                        }
+                    },
+                    (slot)
+                )
+                <p><a href=(href!(home))>"Home"</a></p>
+            </body>
+        </html>
+    }
+}
+
+// A URL matching no route is normally answered with a bare 404 that skips the
+// layouts. This catch-all page fails with a not_found() instead, so the layout
+// brands it like any other error.
+not_found!()

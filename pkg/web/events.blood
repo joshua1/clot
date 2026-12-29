@@ -1,0 +1,121 @@
+namespace clotweb
+
+// Server-sent events: an API route that keeps sending, for a browser's `EventSource`. The names and what goes
+// over the line are Topcoat's.
+
+/// One event. Nothing in it is required: `SseEvent.new().event("tick").data("42").id("42")`.
+pub struct SseEvent { priv comment: Option<str> = .None, priv kind: Option<str> = .None, priv data: Option<str> = .None, priv id: Option<str> = .None, priv retry_ms: Option<u64> = .None, priv wrong: Option<str> = .None }
+pub fn SseEvent.new() -> SseEvent { SseEvent {} }
+/// What the browser gets as `event.data`. Several lines are fine.
+pub fn SseEvent.data(move e: SseEvent, text: str) -> SseEvent { e.data = .Some(text.clone()); e }
+/// The value as JSON.
+pub fn SseEvent.json_data<T: std.Json>(move e: SseEvent, value: T) -> SseEvent { e.data = .Some(std.json.encode(value)); e }
+/// The name to listen for in the browser. Without one it's `message`.
+pub fn SseEvent.event(move e: SseEvent, name: str) -> SseEvent { e.kind = .Some(name.clone()); e }
+/// A browser that lost the connection says the last one it got when it comes back: see [[last_event_id]].
+pub fn SseEvent.id(move e: SseEvent, id: str) -> SseEvent { e.id = .Some(id.clone()); e }
+/// How long the browser waits before it comes back.
+pub fn SseEvent.retry(move e: SseEvent, after: std.time.Duration) -> SseEvent { e.retry_ms = .Some(std.num.max(after.ns, 0).to_u64() / 1_000_000); e }
+/// Text that browsers ignore.
+pub fn SseEvent.comment(move e: SseEvent, text: str) -> SseEvent { e.comment = .Some(text.clone()); e }
+/// An event that can't be sent, and why. Sending it fails, for code that makes events out of something else.
+pub fn SseEvent.refused(why: str) -> SseEvent { SseEvent { wrong: .Some(why.clone()) } }
+
+priv fn field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_byte('\n')
+}
+/// A field for each line of `value`, as a line can't hold a line break. The browser puts them together again.
+priv fn fields(mut out: std.bytes.Bytes, name: str, value: str) {
+    for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n") { field(mut out, name, line) }
+}
+/// Writes an event, or says why that can't be done.
+priv fn write_event(e: SseEvent, mut out: std.bytes.Bytes) -> Option<str> {
+    if e.wrong is .Some(why) { return .Some(why.clone()) }
+    if (e.kind ?? "").contains("\n") || (e.kind ?? "").contains("\r") { return .Some("invalid server-sent event: the event type contains a line break") }
+    let raw: [u8] = e.id ?? ""
+    for c in raw { if c == '\n' || c == '\r' || c == 0 { return .Some("invalid server-sent event: the event id contains a line break or null character") } }
+    if e.comment is .Some(text) { fields(mut out, "", text) }
+    if e.kind is .Some(kind) { field(mut out, "event", kind) }
+    if e.data is .Some(data) { fields(mut out, "data", data) }
+    if e.id is .Some(id) { field(mut out, "id", id) }
+    if e.retry_ms is .Some(ms) { field(mut out, "retry", "$ms") }
+    out.push_byte('\n')
+    .None
+}
+
+/// Sends something while there are no events, as whatever is in between may close a quiet connection: an empty
+/// comment after 15 seconds, unless it's told otherwise.
+pub struct KeepAlive { priv every_ns: u64 = 15_000_000_000, priv event: SseEvent = SseEvent { comment: .Some("") } }
+pub fn KeepAlive.new() -> KeepAlive { KeepAlive {} }
+pub fn KeepAlive.interval(move k: KeepAlive, every: std.time.Duration) -> KeepAlive { k.every_ns = std.num.max(every.ns, 1_000_000).to_u64(); k }
+/// Sends this comment.
+pub fn KeepAlive.text(move k: KeepAlive, text: str) -> KeepAlive { k.event(SseEvent.new().comment(text)) }
+pub fn KeepAlive.event(move k: KeepAlive, move event: SseEvent) -> KeepAlive { k.event = event; k }
+
+/// The id of the last event a browser got before it lost the connection.
+pub fn last_event_id(req: http.Request) -> Option<str> { req.header("last-event-id") }
+
+/// What a route asks for to stream events: `fn ticks(sse: Sse) -> http.Response`. It isn't streaming before
+/// [[Sse.stream]], so a route can still answer with something else.
+pub struct Sse { priv run: Option<RunId>, priv keep: Option<KeepAlive> = .None }
+pub fn Sse.here() -> Sse needs { Streams } { Sse { run: Streams.here() } }
+pub fn Sse.keep_alive(move s: Sse, move k: KeepAlive) -> Sse { s.keep = .Some(k); s }
+
+/// Runs `body`, which sends events for as long as it goes on and someone listens. What a layer around the route
+/// adds to the answer comes too late: its head is sent before the first event.
+pub fn Sse.stream(move s: Sse, body: (mut Events) -> () fails E) -> http.Response needs { Streams } fails E {
+    let beat: Option<Beat> = .None
+    if s.keep is .Some(k) {
+        let text = std.bytes.Bytes.new()
+        if write_event(k.event, mut text) is .Some(why) { if s.run is .Some(id) { Streams.blame(id, why) } } else { beat = .Some(Beat { text, every: k.every_ns }) }
+    }
+    let r = event_stream()
+    let e = Events { run: s.run }
+    if s.run is .Some(id) { Streams.began(id, .Answered { answer: .Reply(r.clone()), beat, streams: true }) } else { Streams.trial("") }
+    body(mut e)?
+    r
+}
+
+priv fn event_stream() -> http.Response { http.Response.empty(200).with_content_type("text/event-stream").with_header("Cache-Control", "no-cache") }
+
+/// Events that are all known at once, and nothing after them.
+impl IntoResponse for Vec<SseEvent> {
+    fn into_response(move v: Self) -> http.Response {
+        let all = std.bytes.Bytes.new()
+        for e in v { if write_event(e, mut all) is .Some(why) { return respond(broken(why)) } }
+        let r = event_stream()
+        r.body = .Text(all.into_str_lossy())
+        r
+    }
+}
+impl IntoResponse for SseEvent { fn into_response(move v: Self) -> http.Response { let all: Vec<SseEvent> = [v]; respond(move all) } }
+
+/// Where a stream's events go.
+pub struct Events { priv run: Option<RunId>, priv count: u64 = 0 }
+/// How many events a stream has to send in an app's own tests before it ends.
+priv const TRIAL_EVENTS: u64 = 64
+/// Why a stream or a WebSocket's own code stops when nobody is there any more. It isn't reported.
+priv const LEFT: u16 = 499
+priv fn left() -> Error { refused(LEFT, "nobody is there any more") }
+
+/// Sends `event` once the one before is on its way. Fails when nobody listens any more, which ends the stream if
+/// it's passed on with `?`.
+pub fn Events.send(mut e: Events, event: SseEvent) needs { Streams } fails { Error } {
+    let o = Out.value()
+    let wrong = write_event(event, mut o.buf)
+    e.count += 1
+    if wrong is .Some(why) { fail broken(why) }
+    let .Some(id) = e.run else {
+        if e.count > TRIAL_EVENTS { fail left() }
+        Streams.trial(o.into_text())
+        return
+    }
+    if !Streams.show(id, move o, true) { fail left() }
+}
+/// Waits. Fails when nobody listens any more.
+pub fn Events.pause(_e: Events, d: std.time.Duration) needs { Streams } fails { Error } { if !pause(d) { fail left() } }
+/// Waits until something is published on what `s` follows. Fails when nobody listens any more.
+pub fn Events.wait_for(_e: Events, mut s: Subscription) needs { Streams, Topics } fails { Error } { if !wait_for(mut s) { fail left() } }

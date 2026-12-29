@@ -1,0 +1,5 @@
+namespace errordemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, errordemo.clotapp.Live } { clotweb.start(4750)? }
+}

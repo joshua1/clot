@@ -1,0 +1,9 @@
+/// Topcoat's `font` example: a font the app serves itself, and one from a CDN.
+Package {
+    name: "fontdemo"
+    entry: "fontdemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

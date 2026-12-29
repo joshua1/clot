@@ -1,0 +1,40 @@
+namespace htmx
+
+// What htmx says about a request. The names are Topcoat's.
+
+pub const HX_REQUEST: str = "hx-request"
+pub const HX_BOOSTED: str = "hx-boosted"
+pub const HX_CURRENT_URL: str = "hx-current-url"
+pub const HX_HISTORY_RESTORE_REQUEST: str = "hx-history-restore-request"
+pub const HX_PROMPT: str = "hx-prompt"
+pub const HX_TARGET: str = "hx-target"
+pub const HX_TRIGGER_NAME: str = "hx-trigger-name"
+/// Both what a request says its element was, and the events that an answer sets off.
+pub const HX_TRIGGER: str = "hx-trigger"
+pub const HX_LOCATION: str = "hx-location"
+pub const HX_PUSH_URL: str = "hx-push-url"
+pub const HX_REDIRECT: str = "hx-redirect"
+pub const HX_REFRESH: str = "hx-refresh"
+pub const HX_REPLACE_URL: str = "hx-replace-url"
+pub const HX_RESWAP: str = "hx-reswap"
+pub const HX_RETARGET: str = "hx-retarget"
+pub const HX_RESELECT: str = "hx-reselect"
+pub const HX_TRIGGER_AFTER_SETTLE: str = "hx-trigger-after-settle"
+pub const HX_TRIGGER_AFTER_SWAP: str = "hx-trigger-after-swap"
+
+/// Is this a request that htmx made? A layout can then leave out the document around the page.
+pub fn hx_request(req: http.Request) -> bool { req.header(HX_REQUEST) == .Some("true") }
+/// Did it come from a link or form under `hx-boost`?
+pub fn hx_boosted(req: http.Request) -> bool { req.header(HX_BOOSTED) == .Some("true") }
+/// Does htmx want back a page that is no longer in its history cache? It needs the whole document then.
+pub fn hx_history_restore_request(req: http.Request) -> bool { req.header(HX_HISTORY_RESTORE_REQUEST) == .Some("true") }
+/// The address the browser shows.
+pub fn hx_current_url(req: http.Request) -> Option<str> { req.header(HX_CURRENT_URL) }
+/// What the visitor typed in an `hx-prompt`.
+pub fn hx_prompt(req: http.Request) -> Option<str> { req.header(HX_PROMPT) }
+/// The `id` of the element that the answer is for.
+pub fn hx_target(req: http.Request) -> Option<str> { req.header(HX_TARGET) }
+/// The `id` of the element that made the request.
+pub fn hx_trigger(req: http.Request) -> Option<str> { req.header(HX_TRIGGER) }
+/// The `name` of the element that made the request.
+pub fn hx_trigger_name(req: http.Request) -> Option<str> { req.header(HX_TRIGGER_NAME) }

@@ -1,0 +1,24 @@
+namespace clotweb
+
+/// A font of the app: what CSS calls it, and the stylesheet with its `@font-face` rules. `font!` and
+/// `fontsource_font!` make one when the app is built.
+pub struct Font {
+    pub name: str
+    /// The address of the stylesheet.
+    pub href: str
+    /// The tags that load the font files early, ready to write.
+    pub preload: str
+}
+/// The name of the font for `font-family` in CSS.
+pub fn Font.family(f: Font) -> str { f.name.clone() }
+impl Attr for Font { fn attr(v: Self, mut o: Out, open: str) { Attr.attr(v.href, mut o, open) } }
+
+/// `font.link(font: INTER)`: loads a font. Put it in the page's `<head>`. With `preload` the browser starts on
+/// the font files right away, rather than when it finds text that needs them.
+pub fn font_link(mut o: Out, font: Font, preload: bool) {
+    if preload { o.raw(font.preload) }
+    o.raw("<link rel=\"stylesheet\"")
+    o.open_tag()
+    Attr.attr(font.href, mut o, " href=\"")
+    o.raw(">")
+}

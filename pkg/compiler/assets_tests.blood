@@ -1,0 +1,115 @@
+namespace clotc
+
+priv fn where_is(source: str, path: str) -> str { resolved(source, path, 0) catch { Bad { message, .. } => "! $message" } }
+
+test "an asset's path starts where Topcoat's does" {
+    assert where_is("pages/about.clot", "assets/a.png") == "assets/a.png"
+    assert where_is("pages/about.clot", "./a.png") == "src/pages/a.png"
+    assert where_is("pages/about.clot", "../a.png") == "src/a.png"
+    assert where_is("pages/about.clot", "./img/../a.png") == "src/pages/a.png"
+    assert where_is("app.clot", "../a.png") == "a.png"
+    assert where_is("app.clot", "/srv/a.png") == "/srv/a.png"
+    assert where_is("pages/about.clot", "{mod}/a.png") == "src/pages/about/a.png"
+    assert where_is("app.clot", "{mod}/a.png") == "src/app/a.png"
+    assert where_is("app.clot", "https://example.com/a/../b.png") == "https://example.com/a/../b.png"
+    for bad in ["{mod}x/a.png", "./{mod}/a.png", "assets/{mod}/a.png", "{mod}/{mod}/a.png", "{mod}/{out_dir}/a.png"] { assert where_is("app.clot", bad).contains("must be the whole first part") }
+    assert where_is("app.clot", "{out_dir}/a.png").contains("no build script")
+    assert where_is("app.clot", "").starts_with("!")
+}
+
+priv fn ask_in(text: str) -> AssetAsk fails { Bad } { asset_ask(text, 0, "app.clot")? }
+priv fn wrong_in(text: str) -> str { try { let _ = ask_in(text)?; "fine" } catch { Bad { message, .. } => message } }
+
+test "the options of an asset" {
+    let sum = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let ask = ask_in("(\"./a.png\", rename: \"logo\",\n    extension: \"svg\", checksum: \"$sum\", content_type: \"image/x\",)")?
+    assert ask == AssetAsk { path: "src/a.png", rename: .Some("logo"), extension: .Some("svg"), checksum: .Some(sum.clone()), content_type: .Some("image/x") }
+    assert ask_in("(\"a.png\",)")? == AssetAsk { path: "a.png" }
+    assert ask.key() != ask_in("(\"./a.png\", rename: \"logo\")")?.key()
+    assert wrong_in("(LOGO)").contains("as text")
+    assert wrong_in("(\"a.png\", size: \"3\")").contains("no option `size`")
+    assert wrong_in("(\"a.png\", rename)").contains("write this as")
+    assert wrong_in("(\"a.png\", rename: NAME)").contains("write this as")
+    assert wrong_in("(\"a.png\", rename: \"a\", rename: \"b\")").contains("twice")
+    for bad in ["md5:0", "sha256:abc", "sha256:E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"] { assert wrong_in("(\"a.png\", checksum: \"$bad\")").contains("64 lowercase") }
+}
+
+priv fn name_of(ask: AssetAsk) -> str { try { bring(ask, std.bytes.of_str("x"))?.name } catch { Unlike { why } => why } }
+
+test "a file is named by its content" {
+    // SHA-256 of `x`.
+    let hash = "2d711642b726b044"
+    assert name_of(AssetAsk { path: "src/ferris.png" }) == "ferris-$hash.png"
+    assert name_of(AssetAsk { path: "a.tar.gz" }) == "a.tar-$hash.gz"
+    assert name_of(AssetAsk { path: "LICENSE" }) == "LICENSE.$hash"
+    assert name_of(AssetAsk { path: ".htaccess" }) == ".htaccess.$hash"
+    assert name_of(AssetAsk { path: "a.png", rename: .Some("") }) == "$hash.png"
+    assert name_of(AssetAsk { path: "a.png", rename: .Some(""), extension: .Some("") }) == hash
+    assert name_of(AssetAsk { path: "a", rename: .Some("b"), extension: .Some("woff2") }) == "b-$hash.woff2"
+    assert name_of(AssetAsk { path: "https://x.org/npm/d@1.0/data.js?min=1#top" }) == "data-$hash.js"
+    assert name_of(AssetAsk { path: "https://x.org/" }) == "asset.$hash"
+    assert name_of(AssetAsk { path: "a.png", checksum: .Some("sha256:0000000000000000000000000000000000000000000000000000000000000000") }).contains("isn't the file")
+    assert bring(AssetAsk { path: "a.css" }, [])?.content_type == "text/css; charset=utf-8"
+    assert bring(AssetAsk { path: "a.woff2" }, [])?.content_type == "font/woff2"
+    assert bring(AssetAsk { path: "a.png", content_type: .Some("image/x") }, [])?.content_type == "image/x"
+    assert bring(AssetAsk { path: "a.nothing" }, [])?.content_type == "application/octet-stream"
+}
+
+/// Compiles `src` as an app's only file, with its files, icons and fonts, and returns the page and the files.
+priv fn with_extras(src: str, extras: Extras) -> (str, str) {
+    match compile([Source { path: "app.clot", text: "namespace app\n$src" }], extras.clone()) {
+        .Ok(files) => (files[0].text.clone(), if files.len() > 2 { files[2].text.clone() } else { "" })
+        .Err(problems) => ("${problems[0].line}:${problems[0].column} ${problems[0].message}", "")
+    }
+}
+
+test "a file goes in the program, or stays on another host" {
+    let extras = Extras { assets: [bring(AssetAsk { path: "src/a.png" }, [137, 0, 1, 255])?, bring(AssetAsk { path: "src/b.svg" }, std.bytes.of_str("<svg>é</svg>"))?] }
+    let src = "const LOGO: Asset = asset!(\"./a.png\")\n#[page(\"/\")]\nfn home() -> View { view! { <img src=(LOGO)><img src=(asset!(\"./b.svg\"))> } }\n"
+    let (page, files) = with_extras(src, extras)
+    assert page.contains("const LOGO: str = \"/_clot/files/a-") && page.contains(".png\"")
+    assert files.contains("priv const FILE_0: str = \"iQAB/w==\"") && files.contains("priv const FILE_1: str = \"<svg>é</svg>\"")
+    extras.host = .Some("https://cdn.example.com/assets/")
+    let (page, files) = with_extras(src, extras)
+    assert page.contains("const LOGO: str = \"https://cdn.example.com/assets/a-") && files.is_empty()
+    // What is missing is reported where it's named, with why.
+    let (page, _f) = with_extras(src, Extras { missing: [("asset src/a.png", "there is no file src/a.png")] })
+    assert page == "2:21 there is no file src/a.png" || page == "2:28 there is no file src/a.png"
+}
+
+test "a file goes in the code, and nobody is served it" {
+    let src = "const LOGO: Vec<u8> = include_bytes!(\"a.png\")\nconst WORDS: str = include_str!(\"./words.txt\")\n#[page(\"/\")]\nfn home() -> View { view! { (WORDS) } }\n"
+    assert wanted([Source { path: "app/home.clot", text: src.clone() }]).inside == ["src/app/a.png", "src/app/words.txt"]
+    assert wanted([Source { path: "app.clot", text: src.clone() }]).assets.is_empty()
+    let extras = Extras { inside: [("src/a.png", [137, 0, 65, 34, 92, 10, 255]), ("src/words.txt", std.bytes.of_str("Say \"$\"\n"))] }
+    let (page, files) = with_extras(src, extras)
+    assert page.contains("const LOGO: Vec<u8> = b\"\\x89\\x00A\\\"\\\\\\x0a\\xff\"\n")
+    assert page.contains("const WORDS: str = \"Say \\\"$$$$\\\"\\n\"\n") && files.is_empty()
+    let (page, _f) = with_extras("const A: str = include_str!(\"a.png\")\n#[page(\"/\")]\nfn home() -> View { view! { (A) } }\n", Extras { inside: [("src/a.png", [137, 0])] })
+    assert page == "2:29 `src/a.png` isn't text. `include_bytes!` takes any file"
+    let (page, _f) = with_extras("const A: str = include_str!(\"a.txt\")\n#[page(\"/\")]\nfn home() -> View { view! { (A) } }\n", Extras { missing: [("inside src/a.txt", "there is no file src/a.txt")] })
+    assert page == "2:29 there is no file src/a.txt"
+}
+
+test "icons by name, by set and one by one" {
+    let icon = IconData { name: "feather:trash-2", view_box: "0 0 24 24", body: "<path/>" }
+    let extras = Extras { icons: [icon] }
+    let src = "iconify.include!(\"feather\")\n#[page(\"/\")]\nfn home() -> View { view! { icon(data: feather.TRASH_2) icon(data: feather::TRASH_2, size: 48) } }\n"
+    let w = wanted([Source { path: "app.clot", text: src.clone() }])
+    assert w.sets == [("feather", ["TRASH_2"])] && w.icons.is_empty()
+    let (page, _f) = with_extras(src, extras)
+    assert page.contains("clotweb.icon(mut clot_o, clotweb.IconData { view_box: \"0 0 24 24\", body: \"<path/>\" }, clotweb.Length.em(1.0), \"\"")
+    assert page.contains("clotweb.length(48i64)") && !page.contains("include")
+    // Its own constants, for the icons that are used.
+    let src = "iconify::include!(pub \"feather:*\")\nconst OWN: u64 = 1\n#[page(\"/\")]\nfn home() -> View { view! { icon(data: TRASH_2) (OWN) \"NOT THIS\" } }\n"
+    assert wanted([Source { path: "app.clot", text: src.clone() }]).sets == [("feather", ["TRASH_2"])]
+    let (page, _f) = with_extras(src, extras)
+    assert page.contains("pub const TRASH_2: clotweb.IconData = clotweb.IconData {") && page.contains("clotweb.icon(mut clot_o, TRASH_2,")
+    let src = "iconify.include!(\"feather:trash-2\")\n#[page(\"/\")]\nfn home() -> View { view! { icon(data: TRASH_2) } }\n"
+    assert wanted([Source { path: "app.clot", text: src.clone() }]).icons == ["feather:trash-2"]
+    let (page, _f) = with_extras(src, extras)
+    assert page.contains("priv const TRASH_2: clotweb.IconData")
+    let (page, _f) = with_extras("iconify.include!(\"feather\")\n#[page(\"/\")]\nfn home() -> View { view! { icon(data: feather.TARGIT) } }\n", extras)
+    assert page.contains("the icon set `feather` has no `TARGIT`")
+    assert icon_constant("2fa") == "_2FA" && icon_constant("trash-2") == "TRASH_2"
+}

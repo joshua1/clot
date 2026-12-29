@@ -1,0 +1,45 @@
+namespace clotrpc
+
+// Calls from other programs. blood-rpc's own HTTP layer answers them, made anew for each request on one
+// of clot's workers. It can't be shared between threads, but nothing in it outlives a request.
+
+/// blood-rpc's addresses, in the order of the numbers it gives them, which start at 1. With `cors`,
+/// browsers on other websites can ask first whether they may call.
+///
+/// An API that isn't sound is refused here, before the server starts.
+pub fn routes(cors: bool) -> Vec<clotweb.Endpoint> needs { rpc.App } fails { http.RouteConflict } {
+    let _ = rpc.contract() catch { e => fail .InvalidPattern { index: 0, path: "/rpc", reason: e.message } }
+    let all: Vec<clotweb.Endpoint> = [
+        clotweb.Endpoint { method: .Post, pattern: "/rpc/{name}" },
+        clotweb.Endpoint { method: .Post, pattern: "/rpc" },
+        clotweb.Endpoint { method: .Get, pattern: "/rpc/{name}" },
+        clotweb.Endpoint { method: .Get, pattern: "/openapi.json" },
+    ]
+    if cors { for path in ["/rpc/{name}", "/rpc", "/openapi.json"] { all.push(clotweb.Endpoint { method: .Options, pattern: path.clone() }) } }
+    all
+}
+
+/// Lets the `rpc.Http` in scope answer a request for one of [[routes]], in full. blood-rpc has every
+/// item of a stream before it sends the first, so there is nothing to wait for later.
+pub fn serve(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome needs { http.Exchange } {
+    let id = meta.route_id + 1
+    req.route_id = id
+    if req.method() is .Options {
+        // To blood-rpc this is an address without the method, unless it's a browser asking.
+        req.match_status = 405
+        req.allow = match id { 5 => "GET, HEAD, POST", 6 => "POST", _ => "GET, HEAD" }
+    }
+    let seen = http.RequestMeta { route_id: id, ..meta }
+    match http.Exchange.handle(seen, mut req, body) {
+        .Pull { head, flight } => {
+            let out = std.bytes.Bytes.new()
+            while http.Exchange.pull(seen, flight, mut out) is .More {}
+            let answer = http.Response.bytes(head.status, std.bytes.Bytes.into_vec(move out)).with_content_type(head.content_type() ?? "text/event-stream")
+            for name in ["Cache-Control", "Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Vary"] {
+                if head.header(name) is .Some(v) { answer = answer.with_header(name, v) }
+            }
+            .Reply(answer)
+        }
+        other => other
+    }
+}

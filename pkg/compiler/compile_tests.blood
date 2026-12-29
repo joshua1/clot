@@ -1,0 +1,213 @@
+namespace clotc
+
+/// Compiles one component and returns its body, without the function around it.
+priv fn body_of(view: str) -> str {
+    let src = "namespace app\n#[component]\nfn card(title: str, #[default] tone: str, #[default] child: Child) { view! { (child) } }\n#[component]\nfn home(name: str) { let count = signal(0); view! {$view} }\n"
+    match compile([Source { path: "home.clot", text: src }]) {
+        .Ok(files) => {
+            let text = files[0].text.clone()
+            let from = (text.find("signal(") ?? 0) + 7
+            let at = (text.find_from("; ", from) ?? from) + 2
+            let body = text[at..text.len()].trim()
+            body[0..body.len() - 1].trim()
+        }
+        .Err(problems) => "${problems[0].line}:${problems[0].column} ${problems[0].message}"
+    }
+}
+
+test "static HTML becomes one write" {
+    assert body_of(" <p>hello world</p> ") == "clot_o.raw(\"<p>hello world</p>\");"
+    assert body_of("\n  <!DOCTYPE html>\n  <ul class=\"a b\">\n    <li>\"one\"</li>\n    <br>\n  </ul>\n").contains("clot_o.raw(\"<!DOCTYPE html><ul class=\\\"a b\\\"><li>one</li><br></ul>\")")
+}
+test "bare text keeps the spaces HTML would" {
+    assert body_of("<p>Hello (name), it's <b>you</b> :)</p>") ==
+        "clot_o.raw(\"<p>Hello \"); clotweb.node(mut clot_o, name); clot_o.raw(\", it's <b>you</b> :)</p>\");"
+    assert body_of("<p>\n  Click\n  <a>here</a>\n  now\n</p>").contains("<p>Click <a>here</a> now</p>")
+    assert body_of("<p>if you know &amp; \"x\" & y</p>").contains("<p>if you know &amp; \\\"x\\\" &amp; y</p>")
+}
+test "control flow, bindings and components" {
+    let out = body_of("for x in [1, 2] { let y = x + 1; <i>(y)</i> } if name == \"a\" { yes } else { \"no\" }")
+    assert out.contains("for x in [1, 2] { let y = x + 1; clot_o.raw(\"<i>\"); clotweb.node(mut clot_o, y); clot_o.raw(\"</i>\"); }")
+    assert out.contains("if name == \"a\" { clot_o.raw(\"yes\"); } else { clot_o.raw(\"no\"); }")
+    let call = body_of("card(title: \"T\", <b>in</b>)")
+    assert call.contains("app.card(mut clot_o, \"T\", \"\", { mut clot_o => clot_o.raw(\"<b>in</b>\"); });")
+}
+test "attributes are written in place" {
+    assert body_of("<input type=\"text\" disabled value=(name)>") ==
+        "clot_o.raw(\"<input type=\\\"text\\\" disabled=\\\"\\\"\"); clotweb.attr(mut clot_o, \" value=\\\"\", name); clot_o.raw(\">\");"
+    let cls = body_of("<a class=(class!(\"x y\", \"on\" if name == \"b\", name))></a>")
+    assert cls.contains("clot_o.raw(\"<a class=\\\"x y\"); if name == \"b\" { clot_o.raw(\" on\"); }; clot_o.class_more(name); clot_o.raw(\"\\\"></a>\");")
+}
+test "reactive parts match Topcoat's markers" {
+    let out = body_of("<button @click=$(|_e| count.increment())>+</button> $(count.get())")
+    assert out.contains(" data-topcoat-on:click=\\\"(__local0) => \"); clotweb.js(mut clot_o, count); clotweb.check({ _e => count.increment() }); clot_o.raw(\".increment()\\\">+</button><!--")
+    assert out.contains("clotweb.js(mut clot_o, count); ")
+    assert out.contains("<!--::topcoat::expr::start(")
+    assert out.contains(".get()\\\")-->\"); clotweb.node(mut clot_o, count.get()); clot_o.raw(\"<!--::topcoat::expr::end-->\")")
+}
+test "generated code stays on its source line" {
+    let src = "namespace app\n\n#[page(\"/\")]\nfn home() {\n    let a = 1i64\n    view! {\n        <p>\n            (a)\n        </p>\n    }\n}\n// last\n"
+    let files = compile([Source { path: "a.clot", text: src }]).ok() ?? []
+    let lines = files[0].text.split("\n")
+    assert lines[3].contains("pub fn home") || lines[3].contains("fn home(")
+    assert lines[4].contains("let a = 1i64")
+    assert lines[7].contains("clotweb.node(mut clot_o, a)")
+    assert lines[11] == "// last"
+}
+test "mistakes are explained where they are" {
+    for (view, want) in [
+        ("<p>a</b>", "should close `<p>`"), ("<p>a", "never closed"), ("crad(title: \"x\")", "no component called `crad`"), ("card()", "needs `title`"),
+        ("card(titel: \"x\")", "has no parameter `titel`"), ("<p>one item(s)</p>", "looks like a component"), ("for x in [1] { let s = signal(0); }", "needs a key"),
+    ] {
+        let got = body_of(view)
+        if !got.contains(want) { dbg(got.clone()) }
+        assert got.contains(want)
+    }
+}
+
+test "a documented component keeps its comment, and a deferred one its types" {
+    let src = "namespace app\n\nstruct Post { id: u64 }\n/// Shows a post.\n#[component]\nfn post(p: Post) -> View needs { Posts, std.sys.Clock } { view! { x } }\n#[page(\"/\")]\nfn home() { view! { suspense(fallback: \"..\", post(p: Post { id: 1 })) } }\n"
+    let files = compile([Source { path: "a.clot", text: src }]).ok() ?? []
+    assert files[0].text.contains("/// Shows a post.\n///\nfn post(")
+    assert files[0].text.contains("pub p: Post }")
+    assert files[1].text.contains("needs { app.Posts, std.sys.Clock }")
+    assert files[1].text.contains("std.json.decode<app.ClotArgs")
+}
+test "a default means the same in another file" {
+    let ui = "namespace app.ui\npub enum Side { Top, Icon }\n/// Shows a tip.\n#[component]\npub fn tip(\n    /// Which side.\n    #[default(Side.Top)] side: Side,\n    #[default(Length.em(1.0))] size: Length,\n    #[default(Vec.new())] rows: Vec<str>,\n    #[default(\"Side.Top\")] label: str,\n) -> View { view! { x } }\n"
+    let page = "namespace app\n#[page(\"/\")]\nfn home() { view! { ui.tip() } }\n"
+    let files = compile([Source { path: "ui.clot", text: ui }, Source { path: "home.clot", text: page }]).ok() ?? []
+    assert files[0].text.contains("pub enum Side { Top, Icon }")
+    assert files[0].text.contains("size: clotweb.Length")
+    assert files[1].text.contains("app.ui.tip(mut clot_o, app.ui.Side.Top, clotweb.Length.em(1.0), Vec.new(), \"Side.Top\")")
+}
+test "icons, files and the stylesheet come from the caller" {
+    let src = "namespace app\n#[page(\"/\")]\nfn home() { view! { <img src=(asset!(\"./a.svg\"))> icon(data: iconify_icon!(\"lucide:x\")) } }\n"
+    let sources: Vec<Source> = [Source { path: "home.clot", text: src }]
+    let w = wanted(sources)
+    assert w.icons == ["lucide:x"]
+    assert w.assets == [AssetAsk { path: "src/a.svg" }]
+    let extras = Extras {
+        icons: [IconData { name: "lucide:x", view_box: "0 0 24 24", body: "<path d=\"M0\"/>" }],
+        assets: [Asset { key: w.assets[0].key(), name: "a.1.svg", content_type: "image/svg+xml", data: std.bytes.of_str("<svg/>") }]
+    }
+    let files = compile(sources, move extras).ok() ?? []
+    assert files[0].text.contains("/_clot/files/a.1.svg")
+    assert files[0].text.contains("0 0 24 24")
+    assert files[1].text.contains("image/svg+xml")
+}
+test "an attribute given again replaces the first" {
+    // Nothing can repeat here, so nothing is added.
+    assert body_of("<a id=\"x\" :title=$(name)>y</a>").contains("clot_o.raw(\"<a id=\\\"x\\\"\"); clotweb.attr(mut clot_o, \" title=\\\"\", name)")
+    let out = body_of("<a id=\"x\" (rest) title=\"t\">y</a>")
+    assert out.starts_with("clot_o.raw(\"<a\"); clot_o.open_tag(); clot_o.raw(\" id=\\\"x\\\"\"); clotweb.spread(mut clot_o, rest); clot_o.drop(\"title\"); ")
+    // Only one branch runs, so neither replaces the other.
+    assert !body_of("<a if name == \"a\" { id=\"x\" } else { id=\"y\" }>y</a>").contains(".drop(")
+    assert body_of("<a id=\"z\" if name == \"a\" { id=\"x\" }>y</a>").contains("clot_o.drop(\"id\"); ")
+    assert body_of("<a id=\"x\" id=\"y\">z</a>").contains("`id` is here twice")
+}
+/// Compiles one file and returns it and the app's file.
+priv fn files_of(src: str) -> (str, str) {
+    match compile([Source { path: "a.clot", text: "namespace app\n$src" }]) {
+        .Ok(files) => (files[0].text.clone(), files[1].text.clone())
+        .Err(problems) => ("${problems[0].line}:${problems[0].column} ${problems[0].message}", "")
+    }
+}
+test "a shard is marked with what the browser needs to ask for it again" {
+    let shard = "#[shard]\nfn rows(find: str, #[default(3)] most: u64, open: Signal<bool>) -> View fails { Broken } { view! { x } }\n"
+    let (page, app) = files_of("$shard#[page(\"/\")]\nfn home() -> View { let q = signal(\"\"); let open = signal(false); view! { rows(find: $$(q.get()), open: $$(open)) } }\n")
+    assert page.contains("let clot_most: u64 = 3; let clot_s = clot_o.enter(")
+    assert page.contains("let clot_d = clotweb.open_shard(mut clot_o, \"/_clot/shards/")
+    assert page.contains("clot_o.raw(\"\\\"\"); clotweb.js(mut clot_o, q); clot_o.raw(\".get()\"); clot_o.raw(\"\\\", \\\"\"); clotweb.js(mut clot_o, clot_most); clot_o.raw(\"\\\", \\\"\"); clotweb.js(mut clot_o, open); clot_o.raw(\"\\\"])-->\"); ")
+    assert page.contains("app.rows(mut clot_o, q.get(), clot_most, open)?; clotweb.close_shard(mut clot_o, move clot_d); clot_o.leave(clot_s); ")
+    assert page.contains("let open: clotweb.Signal<bool> = clotweb.argument(clot_sent, 2)?")
+    assert app.contains("app.clot_shard") && app.contains("clotweb.Unfit { .. } => .Refused")
+    // Reading a signal in `$$(...)` doesn't bring the server into it.
+    assert !page.contains("clotweb.depends(")
+}
+test "what a component reads on the server, its page or shard follows" {
+    let (page, _app) = files_of("#[component]\nfn a(n: Signal<i64>, m: Signal<i64>) -> View {\n    let k = signal(1)\n    let j = signal(2)\n    let x = (n.get() + k.get()) * j.get_untracked()\n    view! { (x) $$(m.get()) }\n}\n")
+    assert page.contains("{ clotweb.depends(mut clot_o, n); ")
+    assert page.contains("\n    clotweb.depends(mut clot_o, k); let j = ")
+    assert page.split("clotweb.depends(").len() == 3
+    let (inside, _b) = files_of("#[component]\nfn a() -> View { view! { <i> let k = signal(1); (k.get()) </i> } }\n")
+    assert inside.contains("1i64); clotweb.depends(mut clot_o, k); ")
+}
+test "shards and signals used wrongly are explained" {
+    for (src, want) in [
+        ("#[shard]\nfn rows(child: Child) -> View { view! { x } }\n", "can only be plain data or a `Signal`"),
+        ("#[shard(\"rows\")]\nfn rows() -> View { view! { x } }\n", "must be a plain path"),
+        ("#[shard]\nfn rows() -> View { view! { x } }\n#[component]\nfn a() -> View { view! { suspense(fallback: \"..\", rows()) } }\n", "put the `suspense` inside it"),
+        ("#[shard]\nfn rows() -> View { view! { x } }\n#[component]\nfn a() -> View { view! { for x in [1, 2] { rows() } } }\n", "needs a key"),
+        ("fn total(n: Signal<i64>) -> i64 { n.get() * 2 }\n", "Read it in the component"),
+    ] {
+        let (got, _app) = files_of(src)
+        if !got.contains(want) { dbg(got.clone()) }
+        assert got.contains(want)
+    }
+}
+
+test "a procedure stays a plain function, with an address, a check and an answer" {
+    let (page, app) = files_of("/// Doubles.\n#[procedure]\nfn double(value: u64) -> u64 fails { Odd } { value * 2 }\n#[page(\"/\")]\nfn home() -> View { let n = signal(1u64); view! { <b @click=$$(async |_e| n.set(double(n.get()).await))></b> } }\n#[procedure(\"/api/save\")]\nfn save(text: str) needs { Store } {}\n")
+    assert page.contains("fn double(value: u64) -> u64 fails { Odd } { value * 2 }")
+    assert page.contains("pub fn clot_ask_double(_value: u64) -> u64 { clotweb.unanswered() }")
+    assert page.contains("pub fn clot_ask_save(_text: str) -> () { clotweb.unanswered() }")
+    assert page.contains("let value: u64 = clotweb.argument(clot_sent, 0)?\n    clotweb.give(mut clot_o, double(value)?)")
+    assert page.contains("&quot;path&quot;:&quot;/_clot/procedures/")
+    assert app.contains("clotweb.Route { pattern: \"/api/save\", id: 1 }")
+    assert app.contains("0 => try { app.clot_procedure0(mut clot_o, args)? } catch { clotweb.Unfit { .. } => fail clotweb.Unfit {}, _ => fail clotweb.broken(\"app.Odd\") }")
+    assert app.contains("needs { app.Store }")
+}
+test "a blood-rpc constant is answered by the layer with `#[rpc]`" {
+    let api = "#[rpc]\npub layer Api: rpc.App needs { Todos, std.sys.Clock } { fn routes() {} }\n"
+    let (page, app) = files_of("$api#[page(\"/\")]\nfn home() -> View { view! { <b @click=$$(async |_e| { rpc.call(LIST).await; rpc.call(ADD, New { title: Title(\"x\") }).await; rpc.call(LIST).await; })></b> } }\n")
+    assert page.contains("clotrpc.call(LIST, rpc.Empty {}); clotrpc.call(ADD, New { title: Title(\"x\") });")
+    assert page.contains("needs { app.Todos, std.sys.Clock, std.sys.Stdio } fails { clotweb.Unfit } {\n    provide { app.Api, rpc.Observer.Stderr } { clotrpc.answer(mut clot_o, ADD, clot_sent, clot_req)? }")
+    // The list is called twice and answered in one place.
+    assert app.split("clotweb.Route { pattern: \"/_clot/rpc/").len() == 3
+    assert app.contains("fn procedure(id: u64, args: clotweb.Sent, req: http.Request, mut clot_o: clotweb.Out, _l: view clotweb.Lines)")
+}
+test "records become derives, and mistakes with calls are explained" {
+    let (page, _app) = files_of("/// An order.\n#[record]\n@derive(Eq)\npub struct Order { pub item: str, pub count: u32 = 1 }\n")
+    assert page.contains("/// An order.\n///\n@derive(clotweb.Js, Eq)\npub struct Order")
+    for (src, want) in [
+        ("#[record]\nenum A { B }\n", "goes on a struct"),
+        ("#[rpc]\nfn a() {}\n", "goes on a layer"),
+        ("#[rpc]\nlayer A: rpc.App {}\n#[rpc]\nlayer B: rpc.App {}\n", "already has"),
+        ("#[procedure(\"/a/{id}\")]\nfn a() {}\n", "plain path"),
+        ("#[procedure]\nfn a(child: Child) {}\n", "plain data"),
+        ("#[page(\"/\")]\nfn a() -> View { view! { <b @click=$$(async |_e| rpc.call(LIST).await)></b> } }\n", "put `#[rpc]`"),
+        ("#[page(\"/\")]\nfn a() -> View { view! { $$(Title(\"x\")) } }\n", "event handler"),
+    ] {
+        let (got, _none) = files_of(src)
+        assert got.contains(want)
+    }
+}
+
+test "a component can be written as one of Blood's html strings" {
+    let (page, _app) = files_of("#[page(\"/{name}\")]\nfn a(name: str) -> View {\n    let big = html\"<b>$$name</b>\"\n    html\"\"\"\n        <h1 class=\"x\">$${f(\"y\")}</h1>$$big\n        \"\"\"\n}\n")
+    assert page.contains("let big = html\"<b>$$name</b>\"\n")
+    assert page.contains("clotweb.node(mut clot_o, html\"\"\"\n        <h1 class=\"x\">$${f(\"y\")}</h1>$$big\n        \"\"\")\n }")
+    let (strict, _b) = files_of("#[component]\nfn a(yes: bool) -> View fails { html.Error } { if yes { html.strict\"<b>\"? } else { view! { <i>x</i> } } }\n")
+    assert strict.contains("{ clotweb.node(mut clot_o, html.strict\"<b>\"?) }")
+}
+test "attributes that hold addresses are written with care" {
+    assert body_of("<a href=(name) title=(name)></a>").contains("clotweb.address(mut clot_o, \" href=\\\"\", name); clotweb.attr(mut clot_o, \" title=\\\"\", name)")
+}
+test "a suspense may be written over several lines" {
+    let (page, _app) = files_of("#[component]\nfn late(n: u64) -> View { view! { (n) } }\n#[component]\nfn none() -> View { view! { x } }\n#[page(\"/\")]\nfn a() -> View {\n    view! {\n        suspense(\n            fallback: view! { <p>wait</p> },\n            none()\n        )\n        suspense(fallback: \"..\", late(\n            n: 3,\n        ))\n    }\n}\n")
+    assert page.split("clotweb.suspense(").len() == 3
+}
+test "a component can end in what it provides" {
+    let (page, _app) = both("#[component]\nfn hello() -> View { provide { std.sys.Random.Live } { view! { <b>\"x\"</b> } } }\n#[page(\"/\")]\nfn home() -> View { view! { hello() } }\n")
+    assert page.contains("provide { std.sys.Random.Live } { clot_o.raw(\"<b>x</b>\");  }")
+}
+test "a class of only literals is a `Class` where a function gives one" {
+    let (page, _app) = both("const LOOK: str = class!(\"a\", \"b\")\nfn look(on: bool) -> Class needs { Db } { if on { class!(\"c\") } else { class!(\"d\", \"e\") } }\nfn name() -> str { class!(\"f\") }\n#[page(\"/\")]\nfn home() -> View { view! { <p class=(class!(\"g\"))></p> } }\n")
+    assert page.contains("const LOOK: str = \"a b\"") && page.contains("fn name() -> str { \"f\" }")
+    assert page.contains("if on { { let clot_l = clotweb.Class.new(); clot_l.add(\"c\"); clot_l } } else { { let clot_l = clotweb.Class.new(); ")
+}
+test "code in a text is compiled too" {
+    let (page, _app) = both("#[component]\nfn hello(x: Option<u64>) -> View fails { Error } { let s = \"a \\\"$$x $$$${1} $${x ?? fail not_found()} b $${len(\"c\")}\"; view! { (s) } }\n#[page(\"/\")]\nfn home() -> View fails { Error } { view! { hello(x: .None) } }\n")
+    assert page.contains("let s = \"a \\\"$$x $$$${1} $${x ?? fail clotweb.not_found()} b $${len(\"c\")}\"")
+}

@@ -1,0 +1,73 @@
+namespace clotweb
+
+// Compressing answers with gzip, for browsers that take it. One that is sent in parts, such as a page with a
+// `suspense`, is compressed part by part: see [[Packing]]. Event streams go as they are.
+
+/// How hard to try. More takes more time for an answer that is a little smaller.
+@derive(Copy, std.Eq, std.Show)
+pub enum CompressionLevel { Fastest, Balanced, Best }
+priv fn CompressionLevel.number(l: CompressionLevel) -> u8 { match l { .Fastest => 1, .Balanced => 4, .Best => 9 } }
+
+/// Which answers are compressed. An answer goes as it is when the browser doesn't take gzip, when it is short,
+/// when it already has a `Content-Encoding`, and when its type is one that is compressed already, like a photo.
+@derive(Copy)
+pub struct Compression {
+    pub gzip: bool = true
+    /// The fastest makes a page of 32 KB into 5.7 KB in a twentieth of a millisecond. [[CompressionLevel.Balanced]]
+    /// takes six times as long and saves half a kilobyte more.
+    pub level: CompressionLevel = .Fastest
+    /// Answers with fewer bytes go as they are.
+    pub min_size: u64 = 256
+}
+priv fn level_of(c: Compression) -> u8 { c.level.number() }
+/// Compresses nothing, for an app behind a proxy or CDN that does.
+pub fn Compression.disable() -> Compression { Compression { gzip: false } }
+
+/// Whether an `Accept-Encoding` takes gzip.
+priv fn takes_gzip(accepts: str) -> bool {
+    let any = false
+    for one in accepts.split(",") {
+        let parts = one.split(";")
+        let name = parts[0].trim()
+        let refused = false
+        for p in parts { if p.trim().starts_with("q=") { refused = (std.num.parse_f64(p.trim().replace("q=", "")) ?? 0.0) <= 0.0 } }
+        if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") { return !refused }
+        if name == "*" { any = !refused }
+    }
+    any
+}
+/// Types that are compressed already, or have to arrive piece by piece.
+priv fn is_dense(content_type: str) -> bool {
+    let t = std.text.ascii_lower_str(content_type)
+    if t.starts_with("image/") { return !t.starts_with("image/svg") }
+    for start in ["audio/", "video/", "font/woff", "text/event-stream", "application/grpc", "application/zip", "application/gzip", "application/x-gzip", "application/pdf"] {
+        if t.starts_with(start) { return true }
+    }
+    false
+}
+priv fn is_packable(r: http.Response, c: Compression) -> bool {
+    c.gzip && r.body.as_bytes().len() >= c.min_size && r.status != 206 && !is_dense(r.content_type) && r.header("Content-Encoding").is_none()
+}
+/// `r` compressed, when it's worth it and the browser takes it. `Vary` tells caches that this depends on who asks.
+priv fn packed(move r: http.Response, takes: bool, c: Compression) -> http.Response {
+    if !is_packable(r, c) { return r }
+    let all = r.with_added_header("Vary", "Accept-Encoding")
+    if !takes { return all }
+    let small = std.compress.gzip.compress_level(all.body.as_bytes(), c.level.number())
+    if small.len() >= all.body.as_bytes().len() { return all }
+    all.body = http.Body.Bytes(move small)
+    all.with_header("Content-Encoding", "gzip")
+}
+/// The same for the file `name`. Its address changes when its content does, so it's compressed once, and better.
+priv fn packed_file(l: view Lines, name: str, move r: http.Response, takes: bool, c: Compression) -> http.Response {
+    if !takes || !is_packable(r, c) { return packed(move r, false, c) }
+    let kept = l.board.with { mut b => b.packed.lookup(name) }
+    let small = if kept is .Some(data) { data } else {
+        let data = std.compress.gzip.compress_level(r.body.as_bytes(), 6)
+        l.board.with { mut b => b.packed.insert(name.clone(), data.clone()) }
+        data
+    }
+    let all = r.with_added_header("Vary", "Accept-Encoding").with_header("Content-Encoding", "gzip")
+    all.body = http.Body.Bytes(move small)
+    all
+}

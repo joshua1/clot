@@ -1,0 +1,47 @@
+namespace routerless
+
+// What the views need, wherever they are used.
+pub service Site { fn title() -> str; }
+pub layer Site.Titled(title: str): Site { fn title() -> str { title.clone() } }
+
+pub service Reader { fn name() -> str; }
+pub layer Reader.Named(name: str): Reader { fn name() -> str { name.clone() } }
+
+/// The whole document as text. Outside a page or component, `view!` is a value.
+pub fn render() -> str needs { Site, Reader } {
+    let page = view! {
+        document(
+            greeting()
+            <p>"Rendered to a string, without a server."</p>
+        )
+    }
+    page.html
+}
+
+#[component]
+fn document(child: Child) -> View needs { Site } {
+    view! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+                <meta charset="utf-8">
+                <title>(Site.title())</title>
+            </head>
+            <body>
+                <h1>(Site.title())</h1>
+                <main>(child)</main>
+            </body>
+        </html>
+    }
+}
+
+#[component]
+fn greeting() -> View needs { Reader } {
+    view! {
+        <p>
+            "Hello, "
+            (Reader.name())
+            "!"
+        </p>
+    }
+}

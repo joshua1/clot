@@ -1,0 +1,39 @@
+namespace clotc
+
+test "a file's components, pages and enum defaults are read" {
+    let app = App { sigs: [], defaults: [], extras: Extras {} }
+    read_file(mut app, "namespace shop\n@derive(Copy, Eq)\npub enum Tone { #[default] Plain, Loud }\n#[component]\npub fn card(title: str, #[default] tone: Tone, #[default] mut attrs: Attributes, child: Child<'_>) -> View needs { Db } fails { Down } { view! { counter() } }\n#[component] fn counter() { let n = signal(0i64) }\n#[page(\"/shop\")]\nfn home() { view! { card(title: \"x\") } }\n")?
+    mark_stateful(mut app)
+    let card = app.sigs[0]
+    assert card.full == "shop.card" && card.needs == "Db" && card.fails == "Down"
+    assert card.params.len() == 4 && card.params[1].default is .Some(d) && d == ""
+    assert card.params[2].mutable && card.params[2].kind == .Attributes && card.params[3].kind == .Content
+    let (tone, first) = app.defaults[0]
+    assert tone == "Tone" && first == "Plain"
+    // The page keeps state because its card uses a counter.
+    assert app.sigs[1].stateful && card.stateful && app.sigs[2].stateful
+    assert app.sigs[2].role is .Page(p) && p == "/shop"
+}
+priv fn row_page(address: str) -> str { "#[page(\"$address\")]\nfn page() -> View { view! { row() } }\n" }
+test "a component of the same file or of a namespace around it comes first" {
+    let row = "#[component]\nfn row() -> View { view! { x } }\n"
+    let .Ok(files) = compile([
+        Source { path: "a.clot", text: "namespace app.a\n$row${row_page("/a")}" },
+        Source { path: "b.clot", text: "namespace app.b\n$row${row_page("/b")}" },
+        Source { path: "in.clot", text: "namespace app.b.deep\n${row_page("/b/deep")}" },
+    ]) else {
+        assert false
+        return
+    }
+    assert files[0].text.contains("app.a.row(") && !files[0].text.contains("app.b.row(")
+    assert files[1].text.contains("app.b.row(") && files[2].text.contains("app.b.row(")
+    // Anywhere else, the call has to say which one it means.
+    match compile([
+        Source { path: "a.clot", text: "namespace app.a\n$row" },
+        Source { path: "b.clot", text: "namespace app.b\n$row" },
+        Source { path: "c.clot", text: "namespace app.c\n${row_page("/c")}" },
+    ]) {
+        .Ok(_) => assert false,
+        .Err(problems) => assert problems[0].message == "more than one component is called `row`: write `app.a.row` or `app.b.row`",
+    }
+}

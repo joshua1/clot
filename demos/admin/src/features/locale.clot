@@ -1,0 +1,19 @@
+// The app's language comes from a cookie, or else from the browser's languages.
+namespace admin
+
+/// The languages the app is translated into. The first one is for whoever wants another.
+pub fn locales() -> Vec<l10n.Locale> { [locale!("en"), locale!("de")] }
+
+/// The language chosen with [`choose_locale`], or else the one that fits the browser's languages best.
+pub fn preferred_locale(req: Request) -> l10n.Locale needs { Cookies } {
+    let wanted: Vec<l10n.Locale> = []
+    let chosen = try locale_store().parse()
+    if chosen is .Ok(.Some(chosen)) { wanted.push(chosen.read().to_owned()) }
+    for locale in l10n.accept_language(req) { wanted.push(locale.clone()) }
+    l10n.negotiate(wanted, locales()) ?? locale!("en")
+}
+
+/// Remembers `locale` as this browser's language.
+pub fn choose_locale(locale: l10n.Locale) needs { Cookies } { let _ = locale_store().set(locale.clone()).commit() }
+
+fn locale_store() -> clotweb.UnparsedCookieStore<l10n.Locale> { clotweb.cookie_store<l10n.Locale>(yearlong_cookies(), "locale") }

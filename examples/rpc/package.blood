@@ -1,0 +1,15 @@
+/// Pages and typed procedures, from one server and one store.
+Package {
+    name: "tododemo"
+    entry: "tododemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "clotrpc", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep {
+            name: "rpc"
+            source: .Git { url: "https://github.com/kulterryan/blood-rpc.git", tag: "v0.2.0", path: "rpc" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

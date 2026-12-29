@@ -1,0 +1,462 @@
+namespace clotweb
+
+// API routes: what a request gives a function, and how what the function returns becomes an answer.
+// The rules and the texts of the errors are Topcoat's.
+
+/// A method and an address the app answers. Its place in the list is the number it's known by.
+pub struct Endpoint {
+    pub method: http.Method
+    pub pattern: str
+    pub origins: OriginPolicy = OriginPolicy {}
+    pub limit: BodyLimit = BodyLimit {}
+    /// The page at the same address. The browser script asks for it again with POST.
+    pub page: Option<u64> = .None
+    pub keeps: Keeps = .Nothing
+}
+/// What an API route may keep open once it has answered.
+pub enum Keeps {
+    Nothing, Events
+    /// A WebSocket. The first of these subprotocols that the browser asks for too is chosen.
+    Socket { protocols: Vec<str> }
+}
+
+/// The largest request body a route takes. A larger one is refused before it's read.
+@derive(Copy)
+pub struct BodyLimit { priv bytes: u64 = 2_097_152 }
+pub fn BodyLimit.max(bytes: u64) -> BodyLimit { BodyLimit { bytes } }
+
+/// Which websites a visitor's browser may send requests from. Only the app's own, unless a route
+/// says otherwise: a page elsewhere could otherwise act in a visitor's name.
+pub struct OriginPolicy { priv trusted: Vec<str> = [], priv off: bool = false }
+/// Also takes requests from these, such as `https://shop.example`.
+pub fn OriginPolicy.trust_origins(origins: Vec<str>) -> OriginPolicy { OriginPolicy { trusted: origins.clone() } }
+/// Takes requests from anywhere. Only for a route that doesn't rely on cookies, such as a webhook
+/// that checks a signature.
+pub fn OriginPolicy.dangerous_disable() -> OriginPolicy { OriginPolicy { off: true } }
+
+/// May this request come in? Reading is always fine. A browser says itself where a request is from,
+/// and a program that isn't a browser sends neither header.
+pub fn OriginPolicy.allows(policy: OriginPolicy, req: http.Request) -> bool { req.method() is .Get | .Head | .Options || policy.trusts(req) }
+/// Does it come from a website that may ask for more than reading?
+pub fn OriginPolicy.trusts(policy: OriginPolicy, req: http.Request) -> bool {
+    if policy.off { return true }
+    let origin = req.header("origin")
+    if origin is .Some(from) { for t in policy.trusted { if t.eq_ignore_ascii_case(from) { return true } } }
+    if req.header("sec-fetch-site") is .Some(site) { return site == "same-origin" || site == "none" }
+    let from = origin ?? return true
+    let at = from.find("://") catch { std.NotFound { .. } => return false }
+    from[at + 3..from.len()].eq_ignore_ascii_case(req.header("host") ?? "")
+}
+
+/// The status of an answer, such as `StatusCode.CREATED`.
+@derive(Copy, Eq, Show)
+pub struct StatusCode { pub code: u16 }
+pub const clotweb.StatusCode.CONTINUE: StatusCode = StatusCode { code: 100 }
+pub const clotweb.StatusCode.SWITCHING_PROTOCOLS: StatusCode = StatusCode { code: 101 }
+pub const clotweb.StatusCode.OK: StatusCode = StatusCode { code: 200 }
+pub const clotweb.StatusCode.CREATED: StatusCode = StatusCode { code: 201 }
+pub const clotweb.StatusCode.ACCEPTED: StatusCode = StatusCode { code: 202 }
+pub const clotweb.StatusCode.NON_AUTHORITATIVE_INFORMATION: StatusCode = StatusCode { code: 203 }
+pub const clotweb.StatusCode.NO_CONTENT: StatusCode = StatusCode { code: 204 }
+pub const clotweb.StatusCode.RESET_CONTENT: StatusCode = StatusCode { code: 205 }
+pub const clotweb.StatusCode.PARTIAL_CONTENT: StatusCode = StatusCode { code: 206 }
+pub const clotweb.StatusCode.MULTIPLE_CHOICES: StatusCode = StatusCode { code: 300 }
+pub const clotweb.StatusCode.MOVED_PERMANENTLY: StatusCode = StatusCode { code: 301 }
+pub const clotweb.StatusCode.FOUND: StatusCode = StatusCode { code: 302 }
+pub const clotweb.StatusCode.SEE_OTHER: StatusCode = StatusCode { code: 303 }
+pub const clotweb.StatusCode.NOT_MODIFIED: StatusCode = StatusCode { code: 304 }
+pub const clotweb.StatusCode.TEMPORARY_REDIRECT: StatusCode = StatusCode { code: 307 }
+pub const clotweb.StatusCode.PERMANENT_REDIRECT: StatusCode = StatusCode { code: 308 }
+pub const clotweb.StatusCode.BAD_REQUEST: StatusCode = StatusCode { code: 400 }
+pub const clotweb.StatusCode.UNAUTHORIZED: StatusCode = StatusCode { code: 401 }
+pub const clotweb.StatusCode.PAYMENT_REQUIRED: StatusCode = StatusCode { code: 402 }
+pub const clotweb.StatusCode.FORBIDDEN: StatusCode = StatusCode { code: 403 }
+pub const clotweb.StatusCode.NOT_FOUND: StatusCode = StatusCode { code: 404 }
+pub const clotweb.StatusCode.METHOD_NOT_ALLOWED: StatusCode = StatusCode { code: 405 }
+pub const clotweb.StatusCode.NOT_ACCEPTABLE: StatusCode = StatusCode { code: 406 }
+pub const clotweb.StatusCode.REQUEST_TIMEOUT: StatusCode = StatusCode { code: 408 }
+pub const clotweb.StatusCode.CONFLICT: StatusCode = StatusCode { code: 409 }
+pub const clotweb.StatusCode.GONE: StatusCode = StatusCode { code: 410 }
+pub const clotweb.StatusCode.LENGTH_REQUIRED: StatusCode = StatusCode { code: 411 }
+pub const clotweb.StatusCode.PRECONDITION_FAILED: StatusCode = StatusCode { code: 412 }
+pub const clotweb.StatusCode.PAYLOAD_TOO_LARGE: StatusCode = StatusCode { code: 413 }
+pub const clotweb.StatusCode.URI_TOO_LONG: StatusCode = StatusCode { code: 414 }
+pub const clotweb.StatusCode.UNSUPPORTED_MEDIA_TYPE: StatusCode = StatusCode { code: 415 }
+pub const clotweb.StatusCode.RANGE_NOT_SATISFIABLE: StatusCode = StatusCode { code: 416 }
+pub const clotweb.StatusCode.EXPECTATION_FAILED: StatusCode = StatusCode { code: 417 }
+pub const clotweb.StatusCode.IM_A_TEAPOT: StatusCode = StatusCode { code: 418 }
+pub const clotweb.StatusCode.UNPROCESSABLE_ENTITY: StatusCode = StatusCode { code: 422 }
+pub const clotweb.StatusCode.LOCKED: StatusCode = StatusCode { code: 423 }
+pub const clotweb.StatusCode.TOO_EARLY: StatusCode = StatusCode { code: 425 }
+pub const clotweb.StatusCode.UPGRADE_REQUIRED: StatusCode = StatusCode { code: 426 }
+pub const clotweb.StatusCode.PRECONDITION_REQUIRED: StatusCode = StatusCode { code: 428 }
+pub const clotweb.StatusCode.TOO_MANY_REQUESTS: StatusCode = StatusCode { code: 429 }
+pub const clotweb.StatusCode.UNAVAILABLE_FOR_LEGAL_REASONS: StatusCode = StatusCode { code: 451 }
+pub const clotweb.StatusCode.INTERNAL_SERVER_ERROR: StatusCode = StatusCode { code: 500 }
+pub const clotweb.StatusCode.NOT_IMPLEMENTED: StatusCode = StatusCode { code: 501 }
+pub const clotweb.StatusCode.BAD_GATEWAY: StatusCode = StatusCode { code: 502 }
+pub const clotweb.StatusCode.SERVICE_UNAVAILABLE: StatusCode = StatusCode { code: 503 }
+pub const clotweb.StatusCode.GATEWAY_TIMEOUT: StatusCode = StatusCode { code: 504 }
+pub const clotweb.StatusCode.HTTP_VERSION_NOT_SUPPORTED: StatusCode = StatusCode { code: 505 }
+
+/// Why a request doesn't get what it asked for. Fail with one: `fail not_found()`.
+@derive(Eq, Show)
+pub struct Error { pub status: StatusCode, pub message: str, pub headers: Vec<(str, str)> = [] }
+
+priv fn refused(code: u16, message: str) -> Error { Error { status: StatusCode { code }, message: message.clone() } }
+pub fn bad_request(description: str) -> Error { refused(400, "bad request: $description") }
+/// Also says which value of the request is wrong.
+pub fn bad_request_at(path: str, description: str) -> Error { refused(400, "bad request: $description (at `$path`)") }
+pub fn unauthorized() -> Error { refused(401, "unauthorized") }
+pub fn forbidden() -> Error { refused(403, "forbidden") }
+pub fn not_found() -> Error { refused(404, "not found") }
+/// `methods` are the ones that would work, such as `"GET, HEAD"`.
+pub fn method_not_allowed(methods: str) -> Error { Error { headers: [("Allow", methods.clone())], ..refused(405, "") } }
+pub fn content_too_large() -> Error { refused(413, "content too large") }
+pub fn too_many_requests(retry_after_secs: u64) -> Error { Error { headers: [("Retry-After", "$retry_after_secs")], ..refused(429, "too many requests") } }
+pub fn internal_server_error() -> Error { refused(500, "internal server error") }
+/// The same, with why for the terminal: `fail clotweb.broken("the disk is full")`. A visitor is told no more
+/// than that something went wrong.
+pub fn broken(why: str) -> Error {
+    let line = std.bytes.Bytes.with_capacity(why.len())
+    let raw: [u8] = why
+    for c in raw { line.push_byte(if c < ' ' { ' ' } else { c }) }
+    Error { headers: [(WHY_MARK, line.into_str_lossy())], ..internal_server_error() }
+}
+/// Goes from an [[Error]] to the server in its headers, and never out.
+priv const WHY_MARK: str = "X-Clot-Why"
+/// Why something failed, as [[broken]] says it: `: the disk is full`.
+priv fn why_of(headers: Vec<(str, str)>) -> str {
+    for (name, value) in headers { if name == WHY_MARK { return ": $value" } }
+    ""
+}
+/// The same for an answer, which it's taken out of.
+priv fn take_why(mut r: http.Response) -> str {
+    if !r.headers.contains(WHY_MARK) { return "" }
+    let (why, kept) = ("", "")
+    for line in r.headers.split("\r\n") {
+        if line.starts_with(WHY_MARK) { why = ": ${line[WHY_MARK.len() + 1..line.len()].trim()}" } else if !line.is_empty() { kept.push(line); kept.push("\r\n") }
+    }
+    r.headers = kept
+    why
+}
+pub fn service_unavailable(retry_after_secs: u64) -> Error { Error { headers: [("Retry-After", "$retry_after_secs")], ..refused(503, "service unavailable") } }
+/// Sends the browser on, with the same method and body.
+pub fn redirect<T: Address>(uri: T) -> Error { moved(307, T.text(uri)) }
+pub fn redirect_permanent<T: Address>(uri: T) -> Error { moved(308, T.text(uri)) }
+/// Sends the browser on with a GET, as after a form.
+pub fn see_other<T: Address>(uri: T) -> Error { moved(303, T.text(uri)) }
+
+/// Control characters and letters outside ASCII are written as `%XX`.
+priv fn moved(code: u16, uri: str) -> Error {
+    let to = std.bytes.Bytes.with_capacity(uri.len())
+    let raw: [u8] = uri
+    for c in raw { if c < ' ' || c >= 127 { to.push_byte('%'); to.push_hex(c.to_u64(), 2, .Upper) } else { to.push_byte(c) } }
+    Error { headers: [("Location", to.into_str_lossy())], ..refused(code, "") }
+}
+
+/// What a function can take from a request, besides the values in its address. Write one of your own to
+/// check a signature first, for example.
+pub trait FromRequest { fn from_request(req: http.Request) -> Self fails { Error } }
+pub fn taken<T: FromRequest>(req: http.Request) -> T fails { Error } { T.from_request(req)? }
+
+/// What a function can answer with. Write one of your own for another kind of file, for example.
+pub trait IntoResponse { fn into_response(move v: Self) -> http.Response }
+pub fn respond<T: IntoResponse>(move v: T) -> http.Response { T.into_response(move v) }
+
+/// A JSON body, read or written.
+pub struct Json<T> { pub value: T }
+/// The fields of a form: from the address for GET, and from the body otherwise.
+pub struct Form<T> { pub value: T }
+/// A form as it was sent.
+pub struct RawForm { pub value: Vec<u8> }
+/// HTML as it is. `view!` is the safe way to write some.
+pub struct Html { pub value: str }
+
+/// The type of a request's body, without parameters such as `charset`.
+priv fn media_type(req: http.Request) -> str { std.text.ascii_lower_str((req.header("content-type") ?? "").split(";")[0].trim()) }
+
+impl<T: std.Json> FromRequest for Json<T> {
+    fn from_request(req: http.Request) -> Self fails { Error } {
+        let kind = media_type(req)
+        if kind != "application/json" && !(kind.starts_with("application/") && kind.ends_with("+json")) {
+            fail bad_request("expected request with `Content-Type: application/json`")
+        }
+        Json { value: json_value<T>(req.body_bytes())? }
+    }
+}
+/// The value in a JSON text that a visitor sent, for a [[FromRequest]] of your own. Fails with an [[Error]] that says
+/// what is wrong with it.
+pub fn json_value<T: std.Json>(text: [u8]) -> T fails { Error } {
+    let body = std.text.from_utf8_slice(text) catch { std.Malformed { .. } => fail bad_request("invalid JSON syntax: it isn't UTF-8") }
+    // Whether it's JSON at all is another mistake than JSON that doesn't fit.
+    let whole = std.json.Cursor.new(text)
+    try { whole.skip_value()? } catch { bad => fail bad_request("invalid JSON syntax: ${told(bad, text)}") }
+    if !whole.at_end() { fail bad_request("invalid JSON syntax: something follows the value") }
+    std.json.decode<T>(body) catch { bad => fail misfit(bad, text) }
+}
+priv fn misfit(bad: std.json.Bad, text: [u8]) -> Error {
+    if bad.found is .Missing { return bad_request_at(".", "invalid JSON value: missing field `${bad.field ?? "?"}`") }
+    if bad.expected == "a unique field" { return bad_request_at(".", "invalid JSON value: duplicate field `${bad.field ?? "?"}`") }
+    bad_request_at(bad.field ?? ".", "invalid JSON value: ${told(bad, text)}")
+}
+/// What is wrong in a JSON text, and where, for whoever sent it.
+priv fn told(bad: std.json.Bad, text: [u8]) -> str {
+    let found = match bad.found {
+        .Open => "an object", .Close => "`}`", .OpenList => "a list", .CloseList => "`]`", .Comma => "`,`", .Colon => "`:`", .Str => "a string", .Number => "a number"
+        .True | .False => "a boolean", .Null => "null", .End => "the end", .Missing => "nothing", .Other => "something that isn't JSON"
+    }
+    let place = bad.location(text)
+    let wanted = if bad.expected == "str" { "a string" } else { bad.expected.clone() }
+    "expected $wanted, found $found at line ${place.line} column ${place.column}"
+}
+impl<T: http.Query> FromRequest for Form<T> {
+    fn from_request(req: http.Request) -> Self fails { Error } {
+        let RawForm { value } = taken<RawForm>(req)?
+        Form { value: from_fields<T>(value) catch { e => fail field_error(e, "form") } }
+    }
+}
+impl FromRequest for RawForm {
+    fn from_request(req: http.Request) -> Self fails { Error } {
+        if req.method() is .Get | .Head { return RawForm { value: req.query().to_vec() } }
+        if media_type(req) != "application/x-www-form-urlencoded" { fail bad_request("expected request with `Content-Type: application/x-www-form-urlencoded`") }
+        RawForm { value: req.body_bytes().to_vec() }
+    }
+}
+/// The request a page was first asked for with, for a `Form` that comes from its query.
+pub fn as_get(req: http.Request) -> http.Request { let first = req.clone(); first.head.method = .Get; first }
+impl FromRequest for Vec<u8> { fn from_request(req: http.Request) -> Self fails { Error } { req.body_bytes().to_vec() } }
+impl FromRequest for std.bytes.Bytes {
+    fn from_request(req: http.Request) -> Self fails { Error } {
+        let all = std.bytes.Bytes.with_capacity(req.body_bytes().len())
+        all.push_bytes(req.body_bytes())
+        all
+    }
+}
+impl FromRequest for str {
+    fn from_request(req: http.Request) -> Self fails { Error } {
+        std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => fail bad_request("request body is not valid UTF-8") }
+    }
+}
+/// What a function can take as an `Option`: nothing when the request doesn't bring it, while one that is wrong is still
+/// a mistake.
+pub trait OptionalFromRequest { fn from_request(req: http.Request) -> Option<Self> fails { Error } }
+impl<T: OptionalFromRequest> FromRequest for Option<T> { fn from_request(req: http.Request) -> Self fails { Error } { T.from_request(req)? } }
+impl<T: std.Json> OptionalFromRequest for Json<T> {
+    fn from_request(req: http.Request) -> Option<Self> fails { Error } { if req.header("content-type") is .None { .None } else { .Some(taken<Json<T>>(req)?) } }
+}
+impl<T: http.Query> OptionalFromRequest for Form<T> {
+    fn from_request(req: http.Request) -> Option<Self> fails { Error } {
+        let none = if req.method() is .Get | .Head { req.head.target.len == req.head.path_len } else { req.header("content-type") is .None }
+        if none { .None } else { .Some(taken<Form<T>>(req)?) }
+    }
+}
+
+/// The struct in a list of fields such as `q=tea&page=2`. An empty value counts as no value, except
+/// where the struct can't do without one.
+priv fn from_fields<T: http.Query>(raw: [u8]) -> T fails { http.QueryError } {
+    let all: Vec<(str, str)> = []
+    let from: u64 = 0
+    while from < raw.len() {
+        let to = std.bytes.find_byte(raw, from, raw.len(), '&')
+        let eq = std.bytes.find_byte(raw, from, to, '=')
+        if to > from { all.push((decoded(raw[from..eq], true), decoded(raw[std.num.min(eq + 1, to)..to], true))) }
+        from = to + 1
+    }
+    let needed: Vec<str> = []
+    loop {
+        let pairs: Vec<(str, str)> = []
+        for p in all { if !p.1.is_empty() || needed.contains(p.0) { pairs.push(p.clone()) } }
+        let made: Result<T, http.QueryError> = try T.from_query_pairs(pairs)
+        match made {
+            .Ok(v) => { return v }
+            .Err(e) => {
+                let again = if e is .MissingField { name } { if needed.contains(name) { false } else { needed.push(name.clone()); pairs.len() < all.len() } } else { false }
+                if !again { fail e }
+            }
+        }
+    }
+}
+
+/// Undoes `%XX`, and in a form also `+`. What isn't a proper escape stays as it is.
+priv fn decoded(raw: [u8], form: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '%' && raw.len() - i > 2 {
+            if hex(raw[i + 1]) is .Some(hi) { if hex(raw[i + 2]) is .Some(lo) { out.push_byte(hi * 16 + lo); i += 3; continue } }
+        }
+        out.push_byte(if form && c == '+' { ' ' } else { c })
+        i += 1
+    }
+    out.into_str_lossy()
+}
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+
+priv fn field_error(e: http.QueryError, what: str) -> Error {
+    match e {
+        .MissingField { name } => bad_request_at(".", "invalid $what value: missing field `$name`")
+        .DuplicateField { name } => bad_request_at(".", "invalid $what value: duplicate field `$name`")
+        .InvalidField { name, detail } => bad_request_at(name, "invalid $what value: $detail")
+        .MalformedQuery { .. } => bad_request("invalid $what value: ${e.describe()}")
+    }
+}
+
+/// The struct with `#[query_params]` in a request's address.
+pub fn query_value<T: http.Query>(req: http.Request) -> T fails { Error } { from_fields<T>(req.query()) catch { e => fail field_error(e, "query") } }
+
+/// The value of `name` in the address, as in `?name=value`, for a [[FromRequest]] of your own.
+pub fn query_text(req: http.Request, name: str) -> Option<str> {
+    let raw = req.query()
+    let from: u64 = 0
+    while from < raw.len() {
+        let to = std.bytes.find_byte(raw, from, raw.len(), '&')
+        let eq = std.bytes.find_byte(raw, from, to, '=')
+        if decoded(raw[from..eq], true) == name { return .Some(decoded(raw[std.num.min(eq + 1, to)..to], true)) }
+        from = to + 1
+    }
+    .None
+}
+
+/// Part `i` of the address, as it was sent.
+priv fn sent_part(req: http.Request, i: u64) -> [u8] from { req } {
+    let at = req.params[i]
+    req.rx.view_range(at.off.to_u64(), at.off.to_u64() + at.len.to_u64())
+}
+/// Part `i` of the address, or nothing when it doesn't fit its type.
+pub fn path_value<T: http.ParamValue>(req: http.Request, i: u64) -> Option<T> { (try T.from_param(decoded(sent_part(req, i), false))).ok() }
+/// The same for an `f64`, which `pkg/http` doesn't read from an address.
+pub fn path_number(req: http.Request, i: u64) -> Option<f64> { (try std.num.parse_f64(decoded(sent_part(req, i), false))).ok() }
+/// The pieces of a part that takes the rest of the address: `a` and `b c` in `/docs/a/b%20c`.
+pub fn path_rest(req: http.Request, i: u64) -> Vec<str> {
+    let raw = sent_part(req, i)
+    let pieces: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let to = std.bytes.find_byte(raw, from, raw.len(), '/')
+        pieces.push(decoded(raw[from..to], false))
+        if to == raw.len() { break }
+        from = to + 1
+    }
+    pieces
+}
+
+/// Without its `charset`, a browser may show letters such as `é` as something else.
+priv fn plain(code: u16, move text: str) -> http.Response { http.Response.text(code, move text).with_content_type("text/plain; charset=utf-8") }
+
+impl IntoResponse for http.Response { fn into_response(move v: Self) -> http.Response { v } }
+impl IntoResponse for () { fn into_response(move _v: Self) -> http.Response { http.Response.empty(200) } }
+impl IntoResponse for StatusCode { fn into_response(move v: Self) -> http.Response { http.Response.empty(v.code) } }
+impl IntoResponse for str { fn into_response(move v: Self) -> http.Response { plain(200, move v) } }
+impl IntoResponse for Vec<u8> { fn into_response(move v: Self) -> http.Response { http.Response.bytes(200, v).with_content_type("application/octet-stream") } }
+impl IntoResponse for std.bytes.Bytes { fn into_response(move v: Self) -> http.Response { respond(std.bytes.Bytes.into_vec(move v)) } }
+impl IntoResponse for Html { fn into_response(move v: Self) -> http.Response { http.Response.text(200, v.value).with_content_type(HTML_TYPE) } }
+/// The compiler refuses a route whose view has a `suspense`: a route's answer is sent whole.
+impl IntoResponse for View {
+    fn into_response(move v: Self) -> http.Response {
+        let View { html, status, headers, .. } = move v
+        with_headers(http.Response.text(if status == 0 { 200 } else { status }, html).with_content_type(HTML_TYPE), headers).with_added_header("Vary", "Accept")
+    }
+}
+impl IntoResponse for html.Html { fn into_response(move v: Self) -> http.Response { http.Response.text(200, v.as_str().to_owned()).with_content_type(HTML_TYPE) } }
+impl<T: std.Json> IntoResponse for Json<T> { fn into_response(move v: Self) -> http.Response { http.Response.text(200, std.json.encode(v.value)).with_content_type("application/json") } }
+impl<T: http.Query> IntoResponse for Form<T> {
+    fn into_response(move v: Self) -> http.Response { http.Response.text(200, http.format_query(v.value).replace("%20", "+")).with_content_type("application/x-www-form-urlencoded") }
+}
+impl IntoResponse for Error {
+    fn into_response(move v: Self) -> http.Response {
+        let Error { status, message, headers } = move v
+        let r = if message.is_empty() { http.Response.empty(status.code) } else { plain(status.code, move message) }
+        with_headers(move r, headers)
+    }
+}
+/// What can stand in front of an answer, as in `(StatusCode.CREATED, [("Location", "/3")], "made")`: it changes
+/// the status or the headers. Write one of your own for headers that belong together, with [[set_header]].
+pub trait IntoResponseParts { fn into_response_parts(move v: Self, mut r: http.Response) fails { Error } }
+
+impl IntoResponseParts for StatusCode { fn into_response_parts(move v: Self, mut r: http.Response) fails { Error } { r.status = v.code } }
+impl IntoResponseParts for Vec<(str, str)> {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { Error } { for (name, value) in v { set_header(mut r, name, value)? } }
+}
+impl IntoResponseParts for () { fn into_response_parts(move _v: Self, mut _r: http.Response) fails { Error } {} }
+impl<P: IntoResponseParts> IntoResponseParts for Option<P> {
+    fn into_response_parts(move v: Self, mut r: http.Response) fails { Error } { if move v is .Some(p) { P.into_response_parts(move p, mut r)? } }
+}
+
+/// Sets a header of an answer. It replaces the one of the same name, but there can be several cookies. Fails when a
+/// header can't hold the value, such as one with a line break.
+pub fn set_header(mut r: http.Response, name: str, value: str) fails { Error } {
+    let raw: [u8] = value
+    for c in raw { if (c < ' ' && c != '\t') || c == 127 { fail broken("the header `$name` can't hold a line break or another control character") } }
+    r = with_headers(std.mem.replace(mut r, http.Response.empty(200)), [(name.clone(), value.clone())])
+}
+/// JSON as a header can hold it: letters outside ASCII are written as `\u00e9`.
+pub fn header_json(json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    for c in json.chars() {
+        if c < 127 { out.push_byte(c.to_u8()); continue }
+        let units: Vec<u32> = if c < 0x10000 { [c] } else { [0xD800 + ((c - 0x10000) >> 10), 0xDC00 + ((c - 0x10000) & 0x3FF)] }
+        for u in units { out.push_str("\\u"); out.push_hex(u.to_u64(), 4, .Lower) }
+    }
+    out.into_str_lossy()
+}
+
+// What comes before the last one is applied in order. The first that can't be is what is answered instead.
+impl<A: IntoResponseParts, T: IntoResponse> IntoResponse for (A, T) {
+    fn into_response(move v: Self) -> http.Response {
+        let (a, rest) = move v
+        let r = respond(move rest)
+        try { A.into_response_parts(move a, mut r)?; r } catch { e => respond(e) }
+    }
+}
+impl<A: IntoResponseParts, B: IntoResponseParts, T: IntoResponse> IntoResponse for (A, B, T) {
+    fn into_response(move v: Self) -> http.Response {
+        let (a, b, rest) = move v
+        let r = respond(move rest)
+        try { A.into_response_parts(move a, mut r)?; B.into_response_parts(move b, mut r)?; r } catch { e => respond(e) }
+    }
+}
+impl<A: IntoResponseParts, B: IntoResponseParts, C: IntoResponseParts, T: IntoResponse> IntoResponse for (A, B, C, T) {
+    fn into_response(move v: Self) -> http.Response {
+        let (a, b, c, rest) = move v
+        let r = respond(move rest)
+        try { A.into_response_parts(move a, mut r)?; B.into_response_parts(move b, mut r)?; C.into_response_parts(move c, mut r)?; r } catch { e => respond(e) }
+    }
+}
+impl<A: IntoResponseParts, B: IntoResponseParts, C: IntoResponseParts, D: IntoResponseParts, T: IntoResponse> IntoResponse for (A, B, C, D, T) {
+    fn into_response(move v: Self) -> http.Response {
+        let (a, b, c, d, rest) = move v
+        let r = respond(move rest)
+        try { A.into_response_parts(move a, mut r)?; B.into_response_parts(move b, mut r)?; C.into_response_parts(move c, mut r)?; D.into_response_parts(move d, mut r)?; r } catch { e => respond(e) }
+    }
+}
+impl<A: IntoResponseParts, B: IntoResponseParts, C: IntoResponseParts, D: IntoResponseParts, E: IntoResponseParts, T: IntoResponse> IntoResponse for (A, B, C, D, E, T) {
+    fn into_response(move v: Self) -> http.Response {
+        let (a, b, c, d, e, rest) = move v
+        let r = respond(move rest)
+        try { A.into_response_parts(move a, mut r)?; B.into_response_parts(move b, mut r)?; C.into_response_parts(move c, mut r)?; D.into_response_parts(move d, mut r)?; E.into_response_parts(move e, mut r)?; r } catch { e => respond(e) }
+    }
+}
+impl<A: IntoResponseParts, B: IntoResponseParts, C: IntoResponseParts, D: IntoResponseParts, E: IntoResponseParts, F: IntoResponseParts, T: IntoResponse> IntoResponse for (A, B, C, D, E, F, T) {
+    fn into_response(move v: Self) -> http.Response {
+        let (a, b, c, d, e, f, rest) = move v
+        let r = respond(move rest)
+        try { A.into_response_parts(move a, mut r)?; B.into_response_parts(move b, mut r)?; C.into_response_parts(move c, mut r)?; D.into_response_parts(move d, mut r)?; E.into_response_parts(move e, mut r)?; F.into_response_parts(move f, mut r)?; r } catch { e => respond(e) }
+    }
+}
+impl<A: IntoResponseParts, B: IntoResponseParts, C: IntoResponseParts, D: IntoResponseParts, E: IntoResponseParts, F: IntoResponseParts, G: IntoResponseParts, T: IntoResponse> IntoResponse for (A, B, C, D, E, F, G, T) {
+    fn into_response(move v: Self) -> http.Response {
+        let (a, b, c, d, e, f, g, rest) = move v
+        let r = respond(move rest)
+        try { A.into_response_parts(move a, mut r)?; B.into_response_parts(move b, mut r)?; C.into_response_parts(move c, mut r)?; D.into_response_parts(move d, mut r)?; E.into_response_parts(move e, mut r)?; F.into_response_parts(move f, mut r)?; G.into_response_parts(move g, mut r)?; r } catch { e => respond(e) }
+    }
+}
+
+/// A header replaces the one of the same name, but there can be several cookies.
+priv fn with_headers(move r: http.Response, headers: Vec<(str, str)>) -> http.Response {
+    for (name, value) in headers { r = if name.eq_ignore_ascii_case("set-cookie") { r.with_added_header(name, value) } else { r.with_header(name, value) } }
+    r
+}

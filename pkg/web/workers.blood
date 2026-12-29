@@ -1,0 +1,215 @@
+namespace clotweb
+
+// The threads that answer requests, and their queue. `http.WorkerPool` only runs what uses services that
+// any thread may share, whichever layer they have, and the service of a database isn't one of those. A
+// thread forked where the app's own layers are in scope is checked against just those.
+
+/// A request on its way to a worker: one the connection thread waits for, or one that a page asks for over its
+/// own connection.
+priv linear enum Work {
+    Page { job: http.OffloadJob<http.Outcome>, meta: http.RequestMeta, req: http.Request, body: http.CompletedBody }
+    Ask { way: Way, req: http.Request }
+}
+
+/// What the connection thread shares with the workers. `owner` is the server that hands requests in.
+priv struct LaneState { priv owner: Option<u64>, priv queue: Option<http.OffloadQueue<http.Outcome>>, priv wake: Option<http.OffloadWake>, priv closed: bool }
+
+/// Requests that wait for a worker. `max_in_flight` counts those being answered too, until the connection
+/// thread has taken the answer.
+priv struct Lane { priv work: std.sync.Channel<Work>, priv state: std.sync.Mutex<LaneState>, priv options: http.OffloadOptions }
+
+priv fn new_lane(max_in_flight: u64) -> Lane {
+    Lane {
+        work: std.sync.Channel.new<Work>(std.num.max(max_in_flight, 1)), options: http.OffloadOptions { max_in_flight },
+        state: std.sync.Mutex.new(LaneState { owner: .None, queue: .None, wake: .None, closed: false }),
+    }
+}
+
+/// Wakes, locks and queues of `pkg/http` have to be let go outside the lock, so these take them out first.
+priv fn let_go(move queue: Option<http.OffloadQueue<http.Outcome>>, move wake: Option<http.OffloadWake>, signal: bool) {
+    match move queue { .Some(q) => q.release(), .None => {} }
+    match move wake { .Some(w) => { if signal { w.signal() }; w.release() }, .None => {} }
+}
+priv fn give_up(move w: Work) {
+    match move w {
+        .Page { job, meta: _, req, body: _ } => {
+            let mine = req
+            wipe(mut mine)
+            job.cancel()
+        }
+        .Ask { way: _, req } => {
+            let mine = req
+            wipe(mut mine)
+        }
+    }
+}
+/// Gives up the requests no worker has started.
+priv fn Lane.drop_waiting(l: Lane) {
+    loop {
+        match l.work.try_recv() {
+            .Ok(w) => give_up(move w)
+            .Err(_) => break
+        }
+    }
+}
+/// A request may hold a password, so its bytes don't stay around, as with `pkg/http`'s own workers.
+priv fn wipe(mut req: http.Request) { if req.rx.cap() > 0 { req.rx.zeroize() } }
+
+priv fn Lane.claim(l: Lane, reactor: u64, move wake: http.OffloadWake) -> bool {
+    let kept = wake.share()
+    let made: Option<http.OffloadQueue<http.Outcome>> = .Some(http.OffloadQueue.with_wake<http.Outcome>(l.options, move wake))
+    let woken: Option<http.OffloadWake> = .Some(kept)
+    let ok = l.state.with { mut s =>
+        if s.closed || (s.owner.is_some() && s.owner != .Some(reactor)) { false } else {
+            if s.owner.is_none() {
+                s.owner = .Some(reactor)
+                std.mem.swap(mut s.queue, mut made)
+                std.mem.swap(mut s.wake, mut woken)
+            }
+            true
+        }
+    }
+    let_go(move made, move woken, false)
+    ok
+}
+priv fn Lane.unclaim(l: Lane, reactor: u64) {
+    let queue: Option<http.OffloadQueue<http.Outcome>> = .None
+    let wake: Option<http.OffloadWake> = .None
+    let mine = l.state.with { mut s =>
+        if s.owner != .Some(reactor) { false } else {
+            s.owner = .None
+            std.mem.swap(mut s.queue, mut queue)
+            std.mem.swap(mut s.wake, mut wake)
+            true
+        }
+    }
+    if mine { l.drop_waiting() }
+    let_go(move queue, move wake, false)
+}
+/// Takes a request in, or gives it back when there are too many.
+priv fn Lane.submit(l: Lane, reactor: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+    let full = http.Overloaded { in_flight: l.options.max_in_flight, max_in_flight: l.options.max_in_flight, retry_after_secs: l.options.retry_after_secs }
+    let taken: Result<http.OffloadJob<http.Outcome>, http.Overloaded> = l.state.with { mut s =>
+        if s.closed || s.owner != .Some(reactor) { .Err(full) } else {
+            match s.queue { .Some(q) => try q.try_submit(conn), .None => .Err(full) }
+        }
+    }
+    match move taken {
+        .Err(why) => .Err((why, req))
+        .Ok(job) => match l.work.try_send(Work.Page { job, meta, req, body }) {
+            .Ok(_) => .Ok(())
+            .Err(e) => {
+                let back = match move e { .Full { item } => item, .Closed { item } => item }
+                match move back {
+                    .Page { job, meta: _, req, body: _ } => {
+                        job.cancel()
+                        .Err((full, req))
+                    }
+                    .Ask { way: _, req } => .Err((full, req))
+                }
+            }
+        }
+    }
+}
+/// Has a worker answer what a page asks for over its connection. `false` when too many wait already.
+priv fn ask_for(l: Lane, way: Way, move req: http.Request) -> bool {
+    match l.work.try_send(Work.Ask { way, req }) {
+        .Ok(_) => true
+        .Err(e) => {
+            let back = match move e { .Full { item } => item, .Closed { item } => item }
+            give_up(move back)
+            false
+        }
+    }
+}
+priv fn Lane.drain(l: Lane, reactor: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+    l.state.with { mut s =>
+        if s.owner != .Some(reactor) { 0u64 } else { match s.queue { .Some(q) => q.drain_into(mut out), .None => 0u64 } }
+    }
+}
+priv fn Lane.is_closed(l: Lane) -> bool { l.state.with { mut s => s.closed } }
+priv fn Lane.in_flight(l: Lane) -> u64 { l.state.with { mut s => match s.queue { .Some(q) => q.in_flight(), .None => 0u64 } } }
+/// Ends the workers once they are done with what they have. The connection thread is woken, to close what
+/// it still waits for.
+priv fn close_lane(l: Lane) {
+    let queue: Option<http.OffloadQueue<http.Outcome>> = .None
+    let wake: Option<http.OffloadWake> = .None
+    l.state.with { mut s =>
+        s.closed = true
+        s.owner = .None
+        std.mem.swap(mut s.queue, mut queue)
+        std.mem.swap(mut s.wake, mut wake)
+    }
+    l.work.close()
+    l.drop_waiting()
+    let_go(move queue, move wake, true)
+}
+priv fn release_lane(move l: Lane) {
+    close_lane(l)
+    let Lane { work, state, options: _ } = move l
+    work.close_drain(|move w: Work| { give_up(move w) })
+    let LaneState { owner: _, queue, wake, closed: _ } = std.sync.Mutex.into_inner(move state)
+    let_go(move queue, move wake, false)
+}
+
+/// Answers requests from `l` until it closes.
+priv fn work(l: Lane, t: Table, open: view Lines) needs { Pages, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        match try l.work.recv() {
+            .Err(_) => return
+            .Ok(w) => {
+                match move w {
+                    .Page { job, meta, req, body } => {
+                        let mine = req
+                        let w = wish_of(mine, meta.route_id)
+                        let out = parted(if meta.route_id >= ROUTE_MOUNTS { mounted(meta, mut mine, body) } else { answer(meta, mine, t, open, Way { flight: reply_of(meta) }) }, w, t.compression, open, reply_of(meta))
+                        wipe(mut mine)
+                        open.has_answered(reply_of(meta))
+                        // It fails when the server has gone, and then nobody waits for it.
+                        let _ = job.complete(out)
+                    }
+                    .Ask { way, req } => {
+                        let mine = req
+                        answer_ask(mine, t, open, way)
+                        wipe(mut mine)
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn workers(l: Lane, t: Table, open: view Lines, count: u64) needs { Pages, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.with_capacity<std.tasks.Task<(), std.tasks.NoError>>(count)
+        for _i in 0..count { tasks.push(fork { work(l, t, open) }) }
+        for one in move tasks { std.tasks.Task.join_ok(move one) }
+    }
+}
+
+/// Two lanes as one: mounts have their own threads and their own queue. The connection thread asks whether they
+/// are active right after it has checked the head of a request, and answers that request itself when they aren't.
+priv layer Lanes(pages: Lane, mounts: Lane, l: view Lines): http.WorkerLane {
+    fn is_active() -> bool { !l.is_door() }
+    fn is_closed() -> bool { pages.is_closed() }
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    fn claim_reactor(reactor: u64, move wake: http.OffloadWake) -> bool {
+        let other = wake.share()
+        if !pages.claim(reactor, move wake) { other.release(); return false }
+        if mounts.claim(reactor, move other) { return true }
+        pages.unclaim(reactor)
+        false
+    }
+    fn release_reactor(reactor: u64) {
+        pages.unclaim(reactor)
+        mounts.unclaim(reactor)
+    }
+    fn try_submit(reactor: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if meta.route_id >= ROUTE_MOUNTS { return mounts.submit(reactor, conn, meta, move req, move body) }
+        l.expects(reply_of(meta))
+        let taken = pages.submit(reactor, conn, meta, move req, move body)
+        if taken is .Err(_) { l.has_answered(reply_of(meta)) }
+        taken
+    }
+    fn drain_into(reactor: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { pages.drain(reactor, mut out) + mounts.drain(reactor, mut out) }
+    fn in_flight() -> u64 { pages.in_flight() + mounts.in_flight() }
+}

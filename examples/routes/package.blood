@@ -1,0 +1,9 @@
+/// Topcoat's `request-response` and `path-query-params` examples, in one app.
+Package {
+    name: "routesdemo"
+    entry: "routesdemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

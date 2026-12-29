@@ -1,0 +1,5 @@
+namespace suspensedemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, suspensedemo.clotapp.Live } { clotweb.start(4770)? }
+}

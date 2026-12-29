@@ -1,0 +1,14 @@
+namespace openapidemo
+
+module_router!()
+
+// Serves the OpenAPI document. The route has no `Operation` and sits outside
+// the documented `/api` layer, so the document does not list it.
+#[route(GET "./openapi.json")]
+fn spec() -> openapi.Document fails { Error } {
+    openapi.OpenApi.new("Users API", "1.0.0")
+        .description("A small API for managing users.")
+        .tag("users", "Create, list, and look up users.")
+        .security_scheme("token", openapi.SecurityScheme.bearer())
+        .generate(openapi.router())?
+}

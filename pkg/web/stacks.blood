@@ -1,0 +1,66 @@
+namespace clotweb
+
+// Where code waits. A `live!`, an event stream or a WebSocket spends nearly all of its time waiting, and a public
+// chat has thousands of them. Blood has no `async`, and lets a program have about 250 threads. So each of them
+// runs on a small stack of its own, which is put aside when it waits. The thread does something else until there
+// is news, and then goes on with that code where it was: its variables are still there, and nothing is run again.
+
+/// How code that waits is run. An app with a `live!`, an event stream or a WebSocket provides [[Stacks.Small]]
+/// where it starts. Its tests can do with [[Stacks.Threads]].
+pub shareable service Stacks {
+    /// Can more code wait than there are threads for it?
+    fn is_many() -> bool;
+    /// Runs `job` for `who` until it ends or waits. With `stack`, code that waited there goes on instead. Returns
+    /// [[STACK_DONE]], [[STACK_NONE]], or the stack it waits on now. One thread has to do this from one place.
+    fn run(stack: u64, who: u64, job: () -> ()) -> u64;
+    /// Whose stack this is, or 0.
+    fn who() -> u64;
+    /// Puts this code aside until [[Stacks.run]] goes on with it. `false` when that can't be done here.
+    fn put_aside() -> bool;
+}
+/// The code has ended.
+priv const STACK_DONE: u64 = 1
+/// There is no memory for another stack, so nothing was run.
+priv const STACK_NONE: u64 = 2
+
+/// The C functions of stacks.c. Provide [[Stacks.Small]], which includes them.
+pub shareable extern service StackSwitch {
+    fn aim(next: u64, who: u64) = "clot_stack_aim"
+    fn who() -> u64 = "clot_stack_who"
+    /// Returns 0 on another stack, and then once more on this one with what became of that.
+    fn enter() -> u64 = "clot_stack_enter"
+    fn park() -> u64 = "clot_stack_park"
+    fn leave() = "clot_stack_leave"
+    fn more_files() = "clot_more_files"
+}
+pub layer Stacks.Switched: Stacks needs { StackSwitch } {
+    fn is_many() -> bool { StackSwitch.more_files(); true }
+    fn run(stack: u64, who: u64, job: () -> ()) -> u64 {
+        StackSwitch.aim(stack, who)
+        on_stack(job)
+    }
+    fn who() -> u64 { StackSwitch.who() }
+    fn put_aside() -> bool { StackSwitch.park() == 0 }
+}
+/// This has to stay as small as it is: it's the one place that a thread leaves and comes back to.
+@inline(never)
+priv fn on_stack(job: () -> ()) -> u64 needs { StackSwitch } {
+    let is = StackSwitch.enter()
+    if is != 0 { return is }
+    job()
+    StackSwitch.leave()
+    STACK_DONE
+}
+/// A small stack for each, so thousands can wait. It uses a little C, on arm64 and x86-64.
+pub bundle clotweb.Stacks.Small = { StackSwitch, Stacks.Switched }
+
+/// A thread for each, without any C. Only as many as there are threads can be open: about 90.
+pub layer Stacks.Threads: Stacks {
+    fn is_many() -> bool { false }
+    fn run(_stack: u64, _who: u64, job: () -> ()) -> u64 {
+        job()
+        STACK_DONE
+    }
+    fn who() -> u64 { 0 }
+    fn put_aside() -> bool { false }
+}

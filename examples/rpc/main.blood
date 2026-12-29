@@ -1,0 +1,7 @@
+namespace tododemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tododemo.Todos.Memory } {
+        provide { tododemo.clotapp.Live } { clotweb.start(4730)? }
+    }
+}

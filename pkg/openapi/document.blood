@@ -1,0 +1,292 @@
+namespace openapi
+
+// The document: what `openapi.OpenApi.new("Users API", "1.0.0").generate(openapi.router())` makes of an app's routes.
+
+/// A route as clot's compiler lists it: what it says about itself, then what the layouts and layers around it say, the
+/// innermost first. No methods means that it answers any.
+pub struct Route { pub methods: Vec<str>, pub path: str, pub operations: Vec<Operation> }
+
+/// A way for clients to authenticate. Give it a name with [[OpenApi.security_scheme]], then ask for it with
+/// [[Operation.security]].
+pub struct SecurityScheme { priv kind: str, priv about: str = "", priv name: str = "", priv place: str = "", priv scheme: str = "", priv format: str = "" }
+/// `Authorization: Bearer TOKEN`.
+pub fn SecurityScheme.bearer() -> SecurityScheme { SecurityScheme { kind: "http", scheme: "bearer" } }
+/// A name and password, as browsers ask for them.
+pub fn SecurityScheme.basic() -> SecurityScheme { SecurityScheme { kind: "http", scheme: "basic" } }
+pub fn SecurityScheme.api_key_header(name: str) -> SecurityScheme { SecurityScheme { kind: "apiKey", place: "header", name: name.clone() } }
+pub fn SecurityScheme.api_key_query(name: str) -> SecurityScheme { SecurityScheme { kind: "apiKey", place: "query", name: name.clone() } }
+pub fn SecurityScheme.api_key_cookie(name: str) -> SecurityScheme { SecurityScheme { kind: "apiKey", place: "cookie", name: name.clone() } }
+/// How clients get and use what they authenticate with.
+pub fn SecurityScheme.description(move s: SecurityScheme, text: str) -> SecurityScheme { s.about = text.clone(); s }
+/// What a bearer token looks like, such as `JWT`. It's only a hint for people.
+pub fn SecurityScheme.bearer_format(move s: SecurityScheme, format: str) -> SecurityScheme { s.format = format.clone(); s }
+priv fn SecurityScheme.value(s: SecurityScheme) -> std.json.Value {
+    let o = Schema.of_type(s.kind)
+    for (key, value) in [("description", s.about.clone()), ("name", s.name.clone()), ("in", s.place.clone()), ("scheme", s.scheme.clone()), ("bearerFormat", s.format.clone())] {
+        if !value.is_empty() { o.set(key, text(value)) }
+    }
+    o.value()
+}
+
+/// What a document says about the API as a whole.
+pub struct OpenApi {
+    priv title: str
+    priv version: str
+    priv about: str = ""
+    priv servers: Vec<str> = []
+    priv tags: Vec<(str, str)> = []
+    priv schemes: Vec<(str, SecurityScheme)> = []
+    priv outer: Option<Operation> = .None
+}
+/// `version` is that of the API, such as `1.0.0`.
+pub fn OpenApi.new(title: str, version: str) -> OpenApi { OpenApi { title: title.clone(), version: version.clone() } }
+pub fn OpenApi.description(move a: OpenApi, text: str) -> OpenApi { a.about = text.clone(); a }
+/// An address that the API is at, such as `https://api.example.com`.
+pub fn OpenApi.server(move a: OpenApi, url: str) -> OpenApi { a.servers.push(url.clone()); a }
+/// Describes a group of routes. Tools list the groups in this order.
+pub fn OpenApi.tag(move a: OpenApi, name: str, text: str) -> OpenApi { a.tags.push((name.clone(), text.clone())); a }
+/// Names a way to authenticate.
+pub fn OpenApi.security_scheme(move a: OpenApi, name: str, scheme: SecurityScheme) -> OpenApi { a.schemes.push((name.clone(), scheme.clone())); a }
+
+/// What every route says, so that every route is in the document.
+pub fn OpenApi.with(move a: OpenApi, o: Operation) -> OpenApi { a.outer = .Some(o.clone()); a }
+
+/// Why there's no document: the routes contradict each other or the settings.
+priv struct Wrong { priv why: str }
+
+/// The document of the routes that have an [[Operation]], or are inside a layer or layout with one. It fails, and says in
+/// the server's log why, when a route describes a path parameter it doesn't have, asks for a way to authenticate that has
+/// no description, has the operation ID of another route, or has a query type that isn't a struct.
+pub fn OpenApi.generate(a: OpenApi, routes: Vec<Route>) -> Document fails { clotweb.Error } {
+    document_of(a, routes) catch { Wrong { why } => fail clotweb.broken("there is no OpenAPI document: $why") }
+}
+
+/// An OpenAPI document. A route can answer with it, and `to_json_pretty` suits a file.
+pub struct Document { priv whole: std.json.Value }
+pub fn Document.to_json(d: Document) -> str { std.json.encode(d.whole) }
+pub fn Document.to_json_pretty(d: Document) -> str { std.json.format_pretty(d.to_json()) ?? d.to_json() }
+impl clotweb.IntoResponse for Document {
+    fn into_response(move d: Document) -> http.Response { clotweb.respond(clotweb.Json { value: d.whole }) }
+}
+
+/// The methods that a document can describe, in the order it lists them.
+priv fn describable() -> Vec<str> { ["get", "put", "post", "delete", "options", "head", "patch", "trace"] }
+
+priv struct Listed { priv path: str, priv method: str, priv operation: std.json.Value }
+/// A document while it's being made.
+priv struct Making {
+    priv done: Vec<Listed> = []
+    /// The types that are listed by themselves, and what they're called.
+    priv defs: Vec<Definition> = []
+    priv names: Vec<str> = []
+    /// The operation IDs, each with the route that has it.
+    priv ids: Vec<(str, str)> = []
+}
+
+priv fn document_of(a: OpenApi, routes: Vec<Route>) -> Document fails { Wrong } {
+    let m = Making {}
+    // A route for certain methods goes before one for any method, which gets what's left.
+    for any_method in [false, true] {
+        for r in routes {
+            if r.methods.is_empty() != any_method { continue }
+            let levels = r.operations.clone()
+            if a.outer is .Some(o) { levels.push(o.clone()) }
+            let .Some(o) = combined(levels) else { continue }
+            if o.out ?? false { continue }
+            m.add(a, r, o)?
+        }
+    }
+    let info = Schema.any()
+    info.set("title", text(a.title))
+    if !a.about.is_empty() { info.set("description", text(a.about)) }
+    info.set("version", text(a.version))
+    let whole = Schema.any()
+    whole.set("openapi", text("3.1.0"))
+    whole.set("info", info.value())
+    if !a.servers.is_empty() { whole.set("servers", list(a.servers.map { url => object([("url", text(url))]) })) }
+    if !a.tags.is_empty() { whole.set("tags", list(a.tags.map { t => object([("name", text(t.0)), ("description", text(t.1))]) })) }
+    let paths = Schema.any()
+    let all: Vec<str> = []
+    for l in m.done { if !all.contains(l.path) { all.push(l.path.clone()) } }
+    all.sort()
+    for path in all {
+        let item = Schema.any()
+        for method in describable() { for l in m.done { if l.path == path && l.method == method { item.set(method, l.operation) } } }
+        paths.set(path, item.value())
+    }
+    whole.set("paths", object(paths.members))
+    let components = Schema.any()
+    if !m.defs.is_empty() {
+        let order: Vec<u64> = []
+        for i in 0..m.defs.len() { order.push(i) }
+        let names = m.names.clone()
+        order.sort_by { a, b => names[a].cmp(names[b]) }
+        let schemas = Schema.any()
+        for i in order { schemas.set(m.names[i], m.renamed(m.defs[i].schema.value())) }
+        components.set("schemas", schemas.value())
+    }
+    if !a.schemes.is_empty() {
+        let schemes = Schema.any()
+        for (name, s) in a.schemes { schemes.set(name, s.value()) }
+        components.set("securitySchemes", schemes.value())
+    }
+    if !components.members.is_empty() { whole.set("components", components.value()) }
+    Document { whole: whole.value() }
+}
+
+priv fn Making.add(mut m: Making, a: OpenApi, r: Route, o: Operation) fails { Wrong } {
+    // The rest of a path is written like any other part of it.
+    let path = r.path.replace("{*", "{")
+    let made: Option<std.json.Value> = .None
+    let any_method = r.methods.is_empty()
+    for method in if any_method { describable() } else { r.methods.map { x => std.text.ascii_lower_str(x) } } {
+        if !describable().contains(method) { continue }
+        if any_method && m.done.any({ l => l.path == path && l.method == method }) { continue }
+        if o.id is .Some(id) {
+            let here = "${std.text.ascii_upper_str(method.clone())} $path"
+            for (other, first) in m.ids.clone() { if other == id { fail Wrong { why: "the operation ID `$id` is used by both `$first` and `$here`" } } }
+            m.ids.push((id.clone(), here))
+        }
+        let operation = match made { .Some(v) => v.clone(), .None => m.operation(a, path, o)? }
+        made = .Some(operation.clone())
+        m.done.push(Listed { path: path.clone(), method: method.clone(), operation })
+    }
+}
+
+priv fn Making.operation(mut m: Making, a: OpenApi, path: str, o: Operation) -> std.json.Value fails { Wrong } {
+    let v = Schema.any()
+    if !o.tags.is_empty() { v.set("tags", texts(o.tags)) }
+    if o.title is .Some(t) { v.set("summary", text(t)) }
+    if o.about is .Some(t) { v.set("description", text(t)) }
+    if o.id is .Some(t) { v.set("operationId", text(t)) }
+    let parameters = m.parameters(path, o)?
+    if !parameters.is_empty() { v.set("parameters", list(parameters)) }
+    if o.body is .Some(c) {
+        let body = Schema.any()
+        if c.required { body.set("required", .Bool { value: true }) }
+        body.set("content", m.content(c))
+        v.set("requestBody", body.value())
+    }
+    if !o.responses.is_empty() {
+        let responses = Schema.any()
+        for r in o.responses {
+            let one = Schema.any()
+            one.set("description", text(r.about))
+            if r.content is .Some(c) { one.set("content", m.content(c)) }
+            responses.set("${r.status}", one.value())
+        }
+        v.set("responses", responses.value())
+    }
+    if o.old ?? false { v.set("deprecated", .Bool { value: true }) }
+    if o.schemes is .Some(schemes) {
+        let all: Vec<std.json.Value> = []
+        for s in schemes {
+            if !a.schemes.any({ x => x.0 == s }) { fail Wrong { why: "the operation at `$path` requires the security scheme `$s`, which is not registered" } }
+            all.push(object([(s.clone(), list([]))]))
+        }
+        v.set("security", list(all))
+    }
+    v.value()
+}
+priv fn Making.content(mut m: Making, c: ContentType) -> std.json.Value { object([(c.media.clone(), object([("schema", m.schema(c.body))]))]) }
+
+/// First the parameters of the path, then the others that the operation describes, then the fields of its query structs.
+priv fn Making.parameters(mut m: Making, path: str, o: Operation) -> Vec<std.json.Value> fails { Wrong } {
+    let all: Vec<std.json.Value> = []
+    let of_path: Vec<str> = []
+    for part in path.split("/") {
+        if !part.starts_with("{") || !part.ends_with("}") { continue }
+        let name = part[1..part.len() - 1].clone()
+        of_path.push(name.clone())
+        let own = Parameter.path(name)
+        for p in o.parameters { if p.same_as(own) { own = p.clone() } }
+        all.push(m.parameter(own.required(true)))
+    }
+    let in_query: Vec<str> = []
+    for p in o.parameters {
+        if p.place is .Path {
+            if of_path.contains(p.name) { continue }
+            fail Wrong { why: "the operation at `$path` describes the path parameter `${p.name}`, which its path does not have" }
+        }
+        if p.place is .Query { in_query.push(p.name.clone()) }
+        all.push(m.parameter(p))
+    }
+    for q in o.queries {
+        let schema = q.body.schema
+        let is_object = if schema.get("type") is .Some(.Str { value }) { value == "object" } else { false }
+        if !is_object { fail Wrong { why: "`${q.name}` cannot be documented as query parameters, because it is not a struct with named fields" } }
+        let required: Vec<str> = []
+        for r in items_of(schema.get("required") ?? .Null) { if r is .Str { value } { required.push(value.clone()) } }
+        for (name, v) in members_of(schema.get("properties") ?? .Null) {
+            // One that the operation describes itself wins.
+            if in_query.contains(name) { continue }
+            in_query.push(name.clone())
+            let field = Schema { members: members_of(v) }
+            let about = if field.take("description") is .Some(.Str { value }) { value.clone() } else { "" }
+            let needed = required.contains(name)
+            if !needed { field = without_null(field) }
+            all.push(m.parameter(Parameter { place: .Query, name: name.clone(), about, needed, body: .Some(Described { schema: field, defs: q.body.defs.clone() }) }))
+        }
+    }
+    all
+}
+priv fn Making.parameter(mut m: Making, p: Parameter) -> std.json.Value {
+    let v = Schema.any()
+    v.set("name", text(p.name))
+    v.set("in", text(place_word(p.place)))
+    if !p.about.is_empty() { v.set("description", text(p.about)) }
+    if p.needed { v.set("required", .Bool { value: true }) }
+    v.set("schema", match p.body { .Some(d) => m.schema(d), .None => Schema.of_type("string").value() })
+    v.value()
+}
+/// A request leaves out a value, it doesn't send `null`.
+priv fn without_null(move s: Schema) -> Schema {
+    if s.get("type") is .Some(.List { .. }) {
+        let kinds = items_of(s.get("type") ?? .Null).filter { k => if k is .Str { value } { value != "null" } else { true } }
+        s.set("type", if kinds.len() == 1 { kinds[0].clone() } else { list(kinds) })
+    }
+    if s.get("anyOf") is .Some(either) {
+        let others = items_of(either).filter { x => !(Schema { members: members_of(x) }.get("type") is .Some(.Str { value }) && value == "null") }
+        if others.len() == 1 {
+            let _ = s.take("anyOf")
+            for (k, v) in members_of(others[0]) { s.set(k, v) }
+        } else { s.set("anyOf", list(others)) }
+    }
+    s
+}
+
+/// A schema with the document's names in its references. The types it refers to are added to the document.
+priv fn Making.schema(mut m: Making, d: Described) -> std.json.Value {
+    for def in d.defs {
+        if m.defs.any({ x => x.id == def.id }) { continue }
+        let short = short_name(def.id)
+        let name = short.clone()
+        let n: u64 = 2
+        while m.names.contains(name) { name = "$short$n"; n += 1 }
+        m.names.push(name)
+        m.defs.push(def.clone())
+    }
+    m.renamed(d.schema.value())
+}
+/// `app.users.Page<app.users.User>` is `Page`.
+priv fn short_name(id: str) -> str {
+    let end = id.find("<") ?? id.len()
+    let parts = id[0..end].clone().split(".")
+    parts[parts.len() - 1].clone()
+}
+priv fn Making.renamed(m: Making, v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { .. } => {
+            let all = Schema.any()
+            for (k, x) in members_of(v) {
+                if k == "$$ref" && x is .Str { value } && value.starts_with(PLACE) {
+                    let id = value[PLACE.len()..].clone()
+                    for i in 0..m.defs.len() { if m.defs[i].id == id { all.set(k, text("$PLACE${m.names[i]}")) } }
+                } else { all.set(k, m.renamed(x)) }
+            }
+            object(all.members)
+        }
+        .List { .. } => list(items_of(v).map { x => m.renamed(x) })
+        _ => v.clone()
+    }
+}

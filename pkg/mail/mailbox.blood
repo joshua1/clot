@@ -1,0 +1,149 @@
+namespace mail
+
+/// Why a mail can't be made or sent. A route that has this in its `fails` is answered with a 500, and the server's
+/// terminal says what it was.
+@derive(Eq)
+pub enum Error {
+    /// The mail has no `from`.
+    MissingFrom
+    /// The mail has nobody in `to`, `cc` or `bcc`.
+    MissingRecipients
+    /// The mail has neither HTML nor text.
+    MissingBody
+    /// An inline attachment is for the HTML, and the mail has none.
+    InlineWithoutHtml
+    /// The view has parts that come later, as `suspense` and `live!` do. A mail is sent whole.
+    Streams
+    InvalidContentType { content_type: str }
+    InvalidHeaderName { name: str }
+    InvalidAddress { why: str }
+    /// The transport's settings can't be right.
+    InvalidSettings { why: str }
+    /// The transport didn't take the mail. `later` says that trying again later can help.
+    NotSent { why: str, later: bool }
+}
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        out.push(match e {
+            .MissingFrom => "the mail has no `from`"
+            .MissingRecipients => "the mail has no recipients"
+            .MissingBody => "the mail has no body"
+            .InlineWithoutHtml => "the mail has an inline attachment but no HTML to show it"
+            .Streams => "the mail's view has parts that come later, and a mail is sent whole"
+            .InvalidContentType { content_type } => "`$content_type` isn't a content type"
+            .InvalidHeaderName { name } => "`$name` can't be the name of a header"
+            .InvalidAddress { why } => "invalid address: $why"
+            .InvalidSettings { why } => "invalid settings: $why"
+            .NotSent { why, .. } => "the mail wasn't sent: $why"
+        })
+    }
+}
+
+/// An address, and the name it's shown with: `mail.Mailbox.named("Ada Lovelace", "ada@example.com")?`.
+@derive(Eq)
+pub struct Mailbox { priv shown: str, priv email: str }
+/// An address without a name.
+pub fn Mailbox.new(address: str) -> Mailbox fails { Error } { check_address(address)?; Mailbox { shown: "", email: address.clone() } }
+pub fn Mailbox.named(name: str, address: str) -> Mailbox fails { Error } { check_address(address)?; Mailbox { shown: name.clone(), email: address.clone() } }
+/// Reads `ada@example.com` or `Ada Lovelace <ada@example.com>`.
+pub fn Mailbox.parse(text: str) -> Mailbox fails { Error } {
+    let whole = text.trim().clone()
+    let open: Option<u64> = try whole.rfind("<")
+    let .Some(i) = open else { return Mailbox.new(whole)? }
+    if !whole.ends_with(">") { fail .InvalidAddress { why: "`$whole` has a `<` that isn't closed" } }
+    let name = whole[0..i].trim().clone()
+    if name.len() > 1 && name.starts_with("\"") && name.ends_with("\"") { name = name[1..name.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\") }
+    Mailbox.named(name, whole[i + 1..whole.len() - 1].clone())?
+}
+pub fn Mailbox.name(m: Mailbox) -> Option<str> { if m.shown.is_empty() { .None } else { .Some(m.shown.clone()) } }
+pub fn Mailbox.address(m: Mailbox) -> str { m.email.clone() }
+/// What's after the `@`.
+pub fn Mailbox.domain(m: Mailbox) -> str { let i = m.email.rfind("@") ?? 0; m.email[i + 1..].clone() }
+impl std.Show for Mailbox { fn show(m: Mailbox, mut out: str) { out.push(if m.shown.is_empty() { m.email.clone() } else { "${m.shown} <${m.email}>" }) } }
+
+priv fn letter_or_digit(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+/// What the part before the `@` can have besides letters and digits.
+priv const ATOM: str = "!#$$%&'*+-/=?^_`{|}~"
+priv fn check_address(address: str) fails { Error } {
+    let at: Option<u64> = try address.rfind("@")
+    let .Some(i) = at else { fail .InvalidAddress { why: "`${printable(address)}` has no `@`" } }
+    let user: [u8] = address[0..i]
+    let good = !user.is_empty() && user.len() <= 64 && user[0] != '.' && user[user.len() - 1] != '.'
+    let last: u8 = 0
+    for c in user {
+        if c == '.' && last == '.' { good = false }
+        // Letters of other scripts are fine where the server takes them.
+        if !letter_or_digit(c) && c != '.' && c < 128 && !byte_in(ATOM, c) { good = false }
+        last = c
+    }
+    if !good { fail .InvalidAddress { why: "`${printable(address)}` has no usable name before the `@`" } }
+    if wire_domain(address[i + 1..].clone()) is .None { fail .InvalidAddress { why: "`${printable(address)}` has no usable domain" } }
+}
+/// The domain as servers know it: `münchen.de` is `xn--mnchen-3ya.de`.
+priv fn wire_domain(domain: str) -> Option<str> {
+    if is_domain(domain) { return .Some(domain.clone()) }
+    let plain: [u8] = domain
+    for c in plain { if c <= 32 || c == '<' || c == '>' || c == '@' { return .None } }
+    let known = (try std.url.domain_to_ascii(domain)).ok()
+    if known is .Some(d) && is_domain(d) && !d.starts_with("[") { return .Some(d.clone()) }
+    .None
+}
+priv fn is_domain(domain: str) -> bool {
+    if domain.len() > 254 { return false }
+    // An address between brackets.
+    if domain.starts_with("[") && domain.ends_with("]") {
+        let inner = domain[1..domain.len() - 1].clone()
+        let six = if std.text.ascii_lower_str(inner).starts_with("ipv6:") { inner[5..].clone() } else { inner.clone() }
+        return (try std.sys.Ipv4Addr.parse(inner)).is_ok() || (try std.sys.Ipv6Addr.parse(six)).is_ok()
+    }
+    for part in domain.split(".") {
+        let b: [u8] = part
+        if b.is_empty() || b.len() > 63 || b[0] == '-' || b[b.len() - 1] == '-' { return false }
+        for c in b { if !letter_or_digit(c) && c != '-' { return false } }
+    }
+    true
+}
+/// Text for a message, without anything that would mix it up.
+priv fn printable(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if c >= 32 && c != 127 && out.len() < 80 { std.text.push_char(mut out, c) } }
+    out
+}
+
+/// A file that goes with a mail.
+@derive(Eq)
+pub struct Attachment { priv name: str, priv inside: bool, priv kind: str, priv bytes: Vec<u8> }
+/// A file to download: `mail.Attachment.new("invoice.pdf", "application/pdf", bytes)`.
+pub fn Attachment.new(filename: str, content_type: str, content: [u8]) -> Attachment { Attachment { name: filename.clone(), inside: false, kind: content_type.clone(), bytes: content.to_vec() } }
+/// A file that the HTML shows by its id: `<img src="cid:logo">` shows the one called `logo`.
+pub fn Attachment.inline(content_id: str, content_type: str, content: [u8]) -> Attachment { Attachment { name: content_id.clone(), inside: true, kind: content_type.clone(), bytes: content.to_vec() } }
+pub fn Attachment.filename(a: Attachment) -> Option<str> { if a.inside { .None } else { .Some(a.name.clone()) } }
+pub fn Attachment.content_id(a: Attachment) -> Option<str> { if a.inside { .Some(a.name.clone()) } else { .None } }
+pub fn Attachment.content_type(a: Attachment) -> str { a.kind.clone() }
+pub fn Attachment.content(a: Attachment) -> Vec<u8> { a.bytes.clone() }
+
+priv fn byte_in(all: [u8], c: u8) -> bool { for x in all { if x == c { return true } }; false }
+priv fn token_byte(c: u8) -> bool { letter_or_digit(c) || byte_in("!#$$&-^_.+%*'`|~", c) }
+priv fn is_token(s: str) -> bool { let b: [u8] = s; if b.is_empty() { return false }; for c in b { if !token_byte(c) { return false } }; true }
+/// Is it like `text/plain; charset=utf-8`?
+priv fn is_content_type(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < 32 || c > 126 { return false } }
+    let parts = s.split(";")
+    let names = parts[0].trim().split("/")
+    if names.len() != 2 || !is_token(names[0]) || !is_token(names[1]) { return false }
+    for i in 1..parts.len() {
+        let p = parts[i].trim()
+        let eq: Option<u64> = try p.find("=")
+        let .Some(k) = eq else { return false }
+        if !is_token(p[0..k]) || k + 1 >= p.len() { return false }
+    }
+    true
+}
+/// Can it be the name of a header?
+priv fn is_header_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 76 { return false }
+    for c in b { if c <= 32 || c > 126 || c == ':' { return false } }
+    true
+}

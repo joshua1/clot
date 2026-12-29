@@ -1,0 +1,87 @@
+namespace clotweb
+
+@derive(Eq, Show, std.Json, http.Query)
+priv struct Search { q: str, limit: Option<u8>, exact: Option<bool> }
+
+priv fn query(raw: str) -> str {
+    try { std.json.encode(from_fields<Search>(raw)?) } catch { e => field_error(e, "query").message }
+}
+test "fields of a query or form are read as Topcoat reads them" {
+    assert query("q=tea&limit=5") == "{\"q\":\"tea\",\"limit\":5,\"exact\":null}"
+    // An empty value is no value, but a `str` that has to be there is just empty.
+    assert query("q=&limit=").contains("{\"q\":\"\",\"limit\":null")
+    assert query("q=a+b%20c%26").contains("\"a b c&\"")
+    assert query("&&q=a=b&other=1&").contains("\"a=b\"")
+    assert query("q=%zz%4").contains("\"%zz%4\"")
+    assert query("q=%C3%A9").contains("\"é\"")
+    assert query("q=%ff").contains("\"\u{FFFD}\"")
+    assert query("limit=1") == "bad request: invalid query value: missing field `q` (at `.`)"
+    assert query("") == "bad request: invalid query value: missing field `q` (at `.`)"
+    assert query("q=a&q=b") == "bad request: invalid query value: duplicate field `q` (at `.`)"
+    for bad in ["300", "-1", "x", "1.0"] { assert query("q=a&limit=$bad").ends_with("(at `limit`)") }
+}
+
+/// An answer's status, type, body and `Location`.
+priv fn seen<T: IntoResponse>(move v: T) -> (u16, str, str, str) {
+    let r = respond(move v)
+    (r.status, r.content_type.clone(), std.text.from_utf8_slice(r.body.as_bytes()) ?? "?", r.header("Location") ?? "")
+}
+test "what a function returns becomes an answer" {
+    let tea = Search { q: "tea & milk", limit: .Some(3), exact: .None }
+    assert seen("é") == (200, "text/plain; charset=utf-8", "é", "")
+    assert seen(()) == (200, "", "", "")
+    assert seen(StatusCode.NO_CONTENT) == (204, "", "", "")
+    assert seen(std.bytes.of_str("ab")) == (200, "application/octet-stream", "ab", "")
+    assert seen(Html { value: "<p>" }) == (200, "text/html; charset=utf-8", "<p>", "")
+    assert seen(Json { value: tea.clone() }) == (200, "application/json", "{\"q\":\"tea & milk\",\"limit\":3,\"exact\":null}", "")
+    assert seen(Form { value: tea }) == (200, "application/x-www-form-urlencoded", "q=tea+%26+milk&limit=3", "")
+    assert seen((StatusCode.CREATED, "made")) == (201, "text/plain; charset=utf-8", "made", "")
+    let headers: Vec<(str, str)> = [("Location", "/a"), ("content-type", "text/csv")]
+    assert seen((headers.clone(), "x")) == (200, "text/csv", "x", "/a")
+    assert seen((StatusCode.CREATED, headers, "x")) == (201, "text/csv", "x", "/a")
+    let cookies: Vec<(str, str)> = [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]
+    assert respond((cookies, ())).headers.split("Set-Cookie: ").len() == 3
+}
+test "errors say what Topcoat's say" {
+    for (e, status, text) in [
+        (bad_request("no name"), 400u16, "bad request: no name"), (bad_request_at("name", "too long"), 400, "bad request: too long (at `name`)"), (unauthorized(), 401, "unauthorized"),
+        (forbidden(), 403, "forbidden"), (not_found(), 404, "not found"), (method_not_allowed("GET"), 405, ""), (content_too_large(), 413, "content too large"),
+        (too_many_requests(5), 429, "too many requests"), (internal_server_error(), 500, "internal server error"), (service_unavailable(7), 503, "service unavailable"),
+        (redirect("?"), 307, ""), (redirect_permanent("/a"), 308, ""), (see_other("/a"), 303, ""),
+    ] {
+        let r = respond(e.clone())
+        assert r.status == status
+        assert (std.text.from_utf8_slice(r.body.as_bytes()) ?? "?") == text
+    }
+    assert respond(too_many_requests(5)).header("Retry-After") == .Some("5")
+    assert respond(method_not_allowed("GET, HEAD")).header("Allow") == .Some("GET, HEAD")
+    // Nothing a visitor types can add a header.
+    assert seen(redirect("/é?a=1\r\nSet-Cookie: x")).3 == "/%C3%A9?a=1%0D%0ASet-Cookie: x"
+    let sneaky: Vec<(str, str)> = [("X-Name", "a\r\nSet-Cookie: x")]
+    let refused = respond((sneaky, ()))
+    assert refused.status == 500
+    assert refused.header("X-Name") is .None && refused.header("Set-Cookie") is .None
+}
+
+test "why something failed is for the terminal, on one line, and taken out of the answer" {
+    let r = respond(broken("sql.Error.Busy\r\nX-Evil: 1"))
+    assert r.status == 500 && (std.text.from_utf8_slice(r.body.as_bytes()) ?? "?") == "internal server error" && r.headers.contains("sql.Error.Busy  X-Evil: 1")
+    r.headers = "X-One: 1\r\n${r.headers}X-Two: 2\r\n"
+    assert take_why(mut r) == ": sql.Error.Busy  X-Evil: 1"
+    assert !r.headers.contains("X-Clot-Why") && !r.headers.contains("Evil") && r.headers.starts_with("X-One: 1\r\n") && r.headers.ends_with("X-Two: 2\r\n")
+    assert take_why(mut r) == "" && why_of(internal_server_error().headers) == ""
+}
+test "what stands in front of an answer is applied in order" {
+    let r = respond((StatusCode.CREATED, [("A", "1"), ("B", "1")].to_vec(), Option.Some([("A", "2")].to_vec()), (), "x"))
+    assert r.status == 201
+    assert r.header("A") == .Some("2") && r.header("B") == .Some("1")
+    assert respond((Option<StatusCode>.None, "x")).status == 200
+}
+test "a header's JSON is plain ASCII" { assert header_json("{\"a\":\"\u{e9}\u{1f600}\u{7f}\"}") == "{\"a\":\"\\u00e9\\ud83d\\ude00\\u007f\"}" }
+test "an optional value is nothing when it isn't sent" {
+    assert taken<Option<Form<Named>>>(request_of(http.TestReq.get("/a"))?)? is .None
+    assert query_text(request_of(http.TestReq.get("/a?x=1&n%20a=b+c&n%20a=d"))?, "n a") == .Some("b c")
+    assert query_text(request_of(http.TestReq.get("/a"))?, "x") is .None
+}
+@derive(http.Query)
+priv struct Named { priv name: str }

@@ -1,0 +1,306 @@
+namespace mail
+
+// A mail as it's sent (RFC 5322 and 2045 to 2047). Lines, encodings and the order of the headers are those of lettre,
+// which Topcoat uses.
+
+/// The longest line, with its end.
+priv const LINE: u64 = 76
+
+priv fn without_last_spaces(s: str) -> str { let n = s.len(); while n > 0 && s.byte(n - 1) == ' ' { n -= 1 }; s[0..n].clone() }
+
+/// The value of a header while it's written. Spaces wait until something follows them, as a line can end there.
+priv struct Folded { priv out: str = "", priv line: u64 = 0, priv spaces: u64 = 0, priv can_break: bool = false }
+priv fn Folded.put(mut w: Folded, s: str) {
+    while w.spaces > 0 { w.out.push(" "); w.line += 1; w.spaces -= 1 }
+    let kept = without_last_spaces(s)
+    if !kept.is_empty() { w.out.push(kept); w.line += kept.len(); w.can_break = true }
+    w.spaces += s.len() - kept.len()
+}
+priv fn Folded.new_line(mut w: Folded) { w.out.push("\r\n"); w.line = 0; w.can_break = false }
+/// Words, with new lines between them where they don't fit.
+priv fn Folded.words(mut w: Folded, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i..].starts_with(" ") { w.spaces += 1; i += 1; continue }
+        let end = s.find_from(" ", i) ?? s.len()
+        if w.can_break && w.spaces > 0 && w.line + w.spaces + (end - i) > LINE { w.new_line() }
+        w.put(s[i..end])
+        i = end
+    }
+}
+/// The most of `s` that fits in `size` bytes, without cutting a character in two.
+priv fn cut(s: str, size: u64) -> u64 { s.floor_char_boundary(std.num.min(size, s.len())) }
+/// Text that isn't plain ASCII (RFC 2047).
+priv fn Folded.encoded(mut w: Folded, s: str) {
+    let i: u64 = 0
+    let wrote = false
+    while i < s.len() {
+        let used = 14 + w.line
+        let left = if used < LINE { (LINE - used) / 4 * 3 } else { 0 }
+        let n = cut(s[i..], left)
+        if n == 0 {
+            if wrote || w.spaces > 0 {
+                w.new_line()
+                if w.spaces == 0 { w.spaces = 1 }
+                continue
+            }
+            n = 1
+            while !s.is_char_boundary(i + n) { n += 1 }
+        }
+        w.put("=?utf-8?b?${std.enc.base64_str(s[i..i + n], .Standard)}?=")
+        i += n
+        wrote = true
+    }
+}
+priv fn plain_ascii(s: str) -> bool { let b: [u8] = s; for c in b { if c != 9 && (c < 32 || c > 126) { return false } }; true }
+
+/// `Name: value`, with what isn't plain ASCII encoded. That includes line ends, so a value can't start a header of its own.
+priv fn header(name: str, value: str) -> str {
+    let w = Folded { line: name.len() + 2 }
+    let waiting = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let end = try { value.find_from(" ", i)? + 1 } catch { _ => value.len() }
+        let word = value[i..end]
+        if plain_ascii(word) { w.flush_encoded(mut waiting); w.words(word) } else { waiting.push(word) }
+        i = end
+    }
+    w.flush_encoded(mut waiting)
+    w.line_of(name)
+}
+priv fn Folded.flush_encoded(mut w: Folded, mut waiting: str) {
+    if waiting.is_empty() { return }
+    let kept = without_last_spaces(waiting)
+    w.encoded(kept)
+    w.spaces += waiting.len() - kept.len()
+    waiting = ""
+}
+priv fn Folded.line_of(mut w: Folded, name: str) -> str { while w.spaces > 0 { w.out.push(" "); w.spaces -= 1 }; "$name: ${w.out}\r\n" }
+
+priv fn escaped(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
+priv fn Folded.mailbox(mut w: Folded, m: Mailbox) {
+    if m.shown.is_empty() { w.put(m.email); return }
+    let (plain, quoted, odd) = (true, false, false)
+    let b: [u8] = m.shown
+    for c in b {
+        if letter_or_digit(c) || c == '-' || c == '_' || c == '.' { continue }
+        plain = false
+        if c == '\\' || c == '"' { quoted = true } else if c != ' ' { odd = true }
+    }
+    if plain { w.put(m.shown) } else if odd { w.encoded(m.shown) } else {
+        w.put("\"")
+        // As lettre has it, a name with `\` or `"` is folded by letters and not by words.
+        if quoted { for i in 0..m.shown.len() { w.words(escaped(m.shown[i..i + 1].clone())) } } else { w.words(m.shown) }
+        w.put("\"")
+    }
+    w.spaces += 1
+    w.put("<${m.email}>")
+}
+priv fn mailboxes(name: str, all: Vec<Mailbox>) -> str {
+    if all.is_empty() { return "" }
+    let w = Folded { line: name.len() + 2 }
+    for i in 0..all.len() {
+        if i > 0 { w.put(","); w.spaces += 1 }
+        w.mailbox(all[i])
+    }
+    w.line_of(name)
+}
+
+/// `Content-Disposition` for a file, whose name can be long or in any script (RFC 2231).
+priv fn disposition(filename: str) -> str {
+    let w = Folded { line: 21 }
+    w.put("attachment;")
+    w.spaces += 1
+    let whole = true
+    let b: [u8] = filename
+    for c in b { if c < 32 || c > 126 { whole = false } }
+    if whole {
+        if w.line + 13 + filename.len() <= LINE { w.put("filename=\""); w.put(escaped(filename)); w.put("\""); return w.line_of("Content-Disposition") }
+        w.spaces = 0
+        let (i, n): (u64, u64) = (0, 0)
+        loop {
+            w.new_line()
+            w.put(" filename*$n=\"")
+            let size = std.num.min(LINE - w.line - 3, filename.len() - i)
+            w.put(escaped(filename[i..i + size].clone()))
+            w.put("\"")
+            i += size
+            n += 1
+            if i >= filename.len() { break }
+            w.put(";")
+        }
+        return w.line_of("Content-Disposition")
+    }
+    w.spaces = 0
+    let (i, n): (u64, u64) = (0, 0)
+    loop {
+        w.new_line()
+        w.put(" filename*$n*=${if n == 0 { "utf-8''" } else { "" }}")
+        while i < filename.len() {
+            let to = i + 1
+            while !filename.is_char_boundary(to) { to += 1 }
+            for k in i..to {
+                let c = b[k]
+                if letter_or_digit(c) || c == '-' || c == '.' || c == '_' || c == '~' { w.put(filename[k..k + 1]) } else { w.put("%${hex2(c)}") }
+            }
+            i = to
+            if w.line >= LINE - 16 { break }
+        }
+        n += 1
+        if i >= filename.len() { break }
+        w.put(";")
+    }
+    w.line_of("Content-Disposition")
+}
+priv fn hex2(c: u8) -> str { let out = ""; for d in [c / 16, c % 16] { out.push("0123456789ABCDEF"[d.to_u64()..d.to_u64() + 1]) }; out }
+
+/// The lines of base64, 76 letters each.
+priv fn base64_lines(b: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let to = std.num.min(i + 57, b.len())
+        if i > 0 { out.push("\r\n") }
+        out.push(std.enc.base64_str(b[i..to], .Standard))
+        i = to
+    }
+    out
+}
+/// Quoted-printable while it's written: how long the line is, and where the last thing on it begins.
+priv struct Printable { priv out: Vec<u8> = [], priv line: u64 = 0, priv last: u64 = 0 }
+/// Adds a letter, or the three that stand for a byte, on the next line if there is no room.
+priv fn Printable.add(mut p: Printable, some: [u8]) {
+    if p.line + some.len() > LINE {
+        if p.line == LINE {
+            // The `=` that ends the line has no room either, so what came last goes along.
+            let moved = p.out[p.last..].to_vec()
+            p.out.truncate(p.last)
+            p.out.push_bytes("=\r\n")
+            p.out.push_bytes(moved)
+            p.line = moved.len()
+        } else { p.out.push_bytes("=\r\n"); p.line = 0 }
+    }
+    p.last = p.out.len()
+    p.out.push_bytes(some)
+    p.line += some.len()
+}
+/// A blank at the end of a line gets lost on the way, so it's written in full.
+priv fn Printable.blank(mut p: Printable) {
+    if p.out.is_empty() { return }
+    let c = p.out[p.out.len() - 1]
+    if c == 32 || c == 9 { p.out.truncate(p.out.len() - 1); p.line -= 1; p.add(if c == 32 { "=20" } else { "=09" }) }
+}
+priv fn quoted_printable(b: [u8]) -> str {
+    let p = Printable {}
+    p.out.reserve(b.len() + b.len() / 8)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 13 && i + 1 < b.len() && b[i + 1] == 10 { p.blank(); p.out.push_bytes("\r\n"); p.line = 0; i += 2; continue }
+        if c != 9 && (c < 32 || c > 126 || c == '=') { p.add("=${hex2(c)}"); i += 1; continue }
+        if LINE - p.line < 3 { p.add(b[i..i + 1]); i += 1; continue }
+        // As many as fit at once.
+        let most = std.num.min(i + (LINE - p.line - 2), b.len())
+        let to = i + 1
+        while to < most && (b[to] == 9 || (b[to] >= 32 && b[to] <= 126 && b[to] != '=')) { to += 1 }
+        p.out.push_bytes(b[i..to])
+        p.line += to - i
+        p.last = p.out.len()
+        i = to
+    }
+    p.blank()
+    std.text.from_utf8_slice(p.out) ?? ""
+}
+
+/// Can it be sent as it is? Lines have to be short, and the server may only know ASCII. `lines` says that a lone `\n`
+/// ends a line, as it does in text.
+priv fn sendable(b: [u8], lines: bool) -> bool {
+    let last: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 0 || c > 127 || (c == 13 && (i + 1 >= b.len() || b[i + 1] != 10)) || (c == 10 && !lines && (i == 0 || b[i - 1] != 13)) { return false }
+        if c == 10 { if i - last >= LINE { return false }; last = i }
+    }
+    b.len() - last < LINE
+}
+/// A part: its headers, with the encoding that suits it, and its body.
+priv fn part(headers: str, body: [u8], is_text: bool) -> str {
+    if sendable(body, is_text) {
+        let as_is = std.text.from_utf8_slice(body) ?? ""
+        return "${headers}Content-Transfer-Encoding: 7bit\r\n\r\n${if is_text { with_crlf(as_is) } else { as_is }}\r\n"
+    }
+    let (odd, foreign): (u64, bool) = (0, false)
+    for c in body { if c != 9 && (c < 32 || c > 126) { odd += 1 }; if c > 127 { foreign = true } }
+    if odd <= body.len() / 3 && (is_text || !foreign) {
+        let lines = if is_text { std.bytes.of_str(with_crlf(std.text.from_utf8_slice(body) ?? "")) } else { body.to_vec() }
+        return "${headers}Content-Transfer-Encoding: quoted-printable\r\n\r\n${quoted_printable(lines)}\r\n"
+    }
+    let bytes = if is_text { std.bytes.of_str(with_crlf(std.text.from_utf8_slice(body) ?? "")) } else { body.to_vec() }
+    "${headers}Content-Transfer-Encoding: base64\r\n\r\n${base64_lines(bytes)}\r\n"
+}
+/// Text with `\r\n` at the end of each line.
+priv fn with_crlf(s: str) -> str { s.replace("\r\n", "\n").replace("\n", "\r\n") }
+
+/// Parts together. What separates them is made of the mail's id, which nobody can know before, and `n`.
+priv fn together(m: Mail, kind: str, n: u64, parts: Vec<str>) -> str {
+    let seed = "${m.message_id} ${m.subject} $n"
+    let hash = std.hash.blake3(std.bytes.of_str(seed))
+    let boundary = ""
+    std.enc.push_hex(mut boundary, hash, 20)
+    let out = "${header("Content-Type", "multipart/$kind; boundary=\"$boundary\"")}\r\n"
+    for p in parts { out.push("--$boundary\r\n$p") }
+    out.push("--$boundary--\r\n")
+    out
+}
+priv fn file_part(a: Attachment) -> str {
+    let how = if a.inside { "${header("Content-ID", "<${a.name}>")}Content-Disposition: inline\r\n" } else { disposition(a.name) }
+    part("$how${header("Content-Type", a.kind)}", a.bytes, false)
+}
+/// The text and HTML are `alternative`s, the HTML and its pictures are `related`, and files go with both, `mixed`.
+priv fn whole_body(m: Mail) -> str {
+    let content = ""
+    if m.html is .Some(html) {
+        content = part("Content-Type: text/html; charset=utf-8\r\n", html, true)
+        let inside = m.attachments.filter { a => a.inside }
+        if !inside.is_empty() {
+            let parts: Vec<str> = [content.clone()]
+            for a in inside { parts.push(file_part(a)) }
+            content = together(m, "related", 0, parts)
+        }
+    }
+    if m.text is .Some(text) {
+        let plain = part("Content-Type: text/plain; charset=utf-8\r\n", text, true)
+        // The last is the one to show if possible (RFC 2046).
+        content = if m.html is .Some(_) { together(m, "alternative", 1, [plain, content]) } else { plain }
+    }
+    let files = m.attachments.filter { a => !a.inside }
+    if files.is_empty() { return content }
+    let parts: Vec<str> = [content]
+    for a in files { parts.push(file_part(a)) }
+    together(m, "mixed", 2, parts)
+}
+
+/// The mail as it's sent, for services that take a whole message (RFC 5322). Nobody in `bcc` is in it.
+pub fn Mail.formatted(m: Mail) -> str {
+    let all: Vec<(str, str)> = [("From", mailboxes("From", [m.from.clone()]))]
+    if m.date is .Some(at) { all.push(("Date", "Date: ${std.time.format_civil(std.time.at_offset(at, 0), "%a, %d %b %Y %H:%M:%S")} +0000\r\n")) }
+    if !m.message_id.is_empty() { all.push(("Message-ID", header("Message-ID", m.message_id))) }
+    all.push(("To", mailboxes("To", m.to)))
+    all.push(("Cc", mailboxes("Cc", m.cc)))
+    all.push(("Reply-To", mailboxes("Reply-To", m.reply_to)))
+    if !m.subject.is_empty() { all.push(("Subject", header("Subject", m.subject))) }
+    if !m.in_reply_to.is_empty() { all.push(("In-Reply-To", header("In-Reply-To", m.in_reply_to))) }
+    if !m.references.is_empty() { all.push(("References", header("References", m.references))) }
+    for (name, value) in m.headers {
+        let own = header(name, value)
+        let low = std.text.ascii_lower_str(name)
+        let there = false
+        for i in 0..all.len() { if std.text.ascii_lower_str(all[i].0.clone()) == low { all[i] = (name.clone(), own.clone()); there = true } }
+        if !there { all.push((name.clone(), own)) }
+    }
+    let out = ""
+    for (_name, line) in all { out.push(line) }
+    out.push("MIME-Version: 1.0\r\n")
+    out.push(whole_body(m))
+    out
+}

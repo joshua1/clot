@@ -1,0 +1,68 @@
+namespace admin
+
+/// US dollars, kept as whole cents. The database keeps it in one column.
+@derive(Copy, Eq, Ord, std.Json, Default)
+pub struct Money { pub cents: i64 }
+impl sql.ToVal for Money { fn to_val(m: Self) -> sql.Val fails { sql.Error } { .Int(m.cents) } }
+impl sql.Param for Money { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
+impl sql.FromVal for Money { fn from_val(v: sql.Val) -> Self fails { sql.Error } { Money { cents: sql.FromVal.from_val<i64>(v)? } } }
+
+/// The amount in dollars, such as `1234.5`. Amounts stay far below 2^53 cents, so it's exact enough to show.
+pub fn Money.dollars(m: Money) -> f64 { m.cents.to_f64() / 100.0 }
+
+/// Dollars without a currency sign or thousands separators, such as `1234.50`.
+pub fn Money.decimal(m: Money) -> str { "${sign(m)}${m.cents.abs() / 100}.${two_digits(m)}" }
+
+/// As `$1,234.50`.
+impl Show for Money {
+    fn show(m: Money, mut out: str) {
+        out.push(sign(m))
+        out.push("$$")
+        let dollars = "${m.cents.abs() / 100}"
+        for i in 0..dollars.len() {
+            if i > 0 && (dollars.len() - i) % 3 == 0 { out.push(",") }
+            out.push(dollars[i..i + 1])
+        }
+        out.push(".")
+        out.push(two_digits(m))
+    }
+}
+fn sign(m: Money) -> str { if m.cents < 0 { "-" } else { "" } }
+fn two_digits(m: Money) -> str { let cents = m.cents.abs() % 100; if cents < 10 { "0$cents" } else { "$cents" } }
+
+/// The text isn't an amount in dollars.
+@derive(Copy, Eq, Show)
+pub struct InvalidMoney {}
+
+/// Reads amounts such as `$1234.50`, `1234,5` and `1234`.
+///
+/// Both `.` and `,` can come before the cents, so it works in every language. Thousands separators are
+/// turned away, because `1,234` could be either amount. The dollar sign and the cents can be left out.
+pub fn Money.parse(text: str) -> Money fails { InvalidMoney } {
+    let at: u64 = 0
+    let negative = text.starts_with("-")
+    if negative { at = 1 }
+    if at < text.len() && text.byte(at) == '$' { at += 1 }
+    let amount: i64 = 0
+    let digits: u64 = 0
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { amount = with_digit(amount, text.byte(at))?; digits += 1; at += 1 }
+    if digits == 0 { fail InvalidMoney {} }
+    let cents: u64 = 0
+    if at < text.len() {
+        if text.byte(at) != '.' && text.byte(at) != ',' { fail InvalidMoney {} }
+        at += 1
+        cents = text.len() - at
+        if cents == 0 || cents > 2 { fail InvalidMoney {} }
+        while at < text.len() {
+            if !std.text.is_ascii_digit(text.byte(at)) { fail InvalidMoney {} }
+            amount = with_digit(amount, text.byte(at))?
+            at += 1
+        }
+    }
+    for _ in cents..2 { amount = with_digit(amount, '0')? }
+    Money { cents: if negative { -amount } else { amount } }
+}
+fn with_digit(amount: i64, digit: u8) -> i64 fails { InvalidMoney } {
+    if amount > (std.i64.MAX - 9) / 10 { fail InvalidMoney {} }
+    amount * 10 + (digit - '0').to_i64()
+}

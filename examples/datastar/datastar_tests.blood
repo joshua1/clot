@@ -1,0 +1,11 @@
+namespace datastardemo
+
+test "the signals come with the click, and go back changed" {
+    provide { std.sys.Stdio.Capture, datastardemo.clotapp.Live } {
+        assert (clotweb.ask(http.TestReq.get("/")).body_text() ?? "").contains("data-on:click=\"@post('/increment')\"")
+        let answer = clotweb.ask(http.TestReq.post("/increment").header("Datastar-Request", "true").body_json("{\"count\":4}"))
+        assert (answer.header("Content-Type") ?? "").starts_with("text/event-stream")
+        assert (answer.body_text() ?? "") == "event: datastar-patch-signals\ndata: signals {\"count\":5}\n\nevent: datastar-patch-elements\ndata: selector #log\ndata: mode append\ndata: elements <li>Counted to 5</li>\n\n"
+        assert clotweb.ask(http.TestReq.post("/increment").body_json("{\"count\":\"4\"}")).status.to_u64() == 400
+    }
+}

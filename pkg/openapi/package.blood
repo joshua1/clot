@@ -1,0 +1,9 @@
+/// Describes an app's API routes as an [OpenAPI](https://www.openapis.org) document, for tools that show it or make
+/// clients from it.
+Package {
+    name: "openapi"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

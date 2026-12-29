@@ -1,0 +1,76 @@
+namespace l10n
+
+/// What the plural rules look at: the digits a number is shown with.
+priv struct Operands {
+    /// The digits before the point, all those after it, and those after it without the zeros at the end.
+    whole: u64, after: u64, short: u64
+    /// How many digits there are after the point.
+    count: u64
+}
+priv const TOO_BIG: u64 = 1000000000000000000
+/// The number that the last 18 digits make. The rules don't look further, only whether there's more.
+priv fn last_digits(digits: Vec<u8>, count: u64) -> u64 {
+    let start: u64 = if count > 18 { count - 18 } else { 0 }
+    let n: u64 = 0
+    for i in start..count { n = n * 10 + digits[i].to_u64() }
+    for i in 0..start { if digits[i] != 0 { return n + TOO_BIG } }
+    n
+}
+priv fn operands(whole: Vec<u8>, after: Vec<u8>) -> Operands {
+    let short = after.len()
+    while short > 0 && after[short - 1] == 0 { short -= 1 }
+    Operands { whole: last_digits(whole, whole.len()), after: last_digits(after, after.len()), short: last_digits(after, short), count: after.len() }
+}
+/// The name of the plural form: `one`, `two`, `few`, `many`, `zero` or `other`. The rules are those of Unicode's
+/// CLDR. For a language that isn't in there, amounts have the forms of English, and ordinals are all `other`.
+priv fn plural_form(tag: fluent.Tag, ordinal: bool, n: Operands) -> str {
+    let table = if ordinal { ORDINAL } else { CARDINAL }
+    let found: Option<u64> = .None
+    for step in tag.canonical().chain() { found = place_of(table, 8, 1, step); if found is .Some(_) { break } }
+    // The chain of `sr-Latn` ends before `sr`, whose letters are others, but its words are the same.
+    if found is .None { found = place_of(table, 8, 1, tag.language) }
+    if found is .None && !ordinal { found = place_of(table, 8, 1, "en") }
+    let .Some(at) = found else { return "other" }
+    let row = row_of(RULES, RULES_AT, fluent.number_at(table, at, 1))
+    let start: u64 = 0
+    let form: u64 = 0
+    for i in 0..row.len() + 1 {
+        if i < row.len() && row.byte(i) != '|' { continue }
+        if i > start && holds(row[start..i], n) { return match form { 0 => "one", 1 => "two", 2 => "few", 3 => "many", _ => "zero" } }
+        form += 1
+        start = i + 1
+    }
+    "other"
+}
+priv fn number_in(rule: str, mut at: u64) -> u64 {
+    let n: u64 = 0
+    while at < rule.len() && rule.byte(at) >= '0' && rule.byte(at) <= '9' { n = n * 10 + (rule.byte(at) - '0').to_u64(); at += 1 }
+    n
+}
+/// Whether a condition such as `n % 10 = 2..4 and n % 100 != 12..14 or v != 0` is true.
+priv fn holds(rule: str, o: Operands) -> bool {
+    let at: u64 = 0
+    let all = true
+    while true {
+        let letter = rule.byte(at)
+        let n = match letter { 'v' => o.count, 'f' => o.after, 't' => o.short, _ => o.whole }
+        at += 2
+        if rule.byte(at) == '%' { at += 2; n = n % number_in(rule, mut at); at += 1 }
+        let not = rule.byte(at) == '!'
+        at += if not { 3 } else { 2 }
+        let hit = false
+        while true {
+            let low = number_in(rule, mut at)
+            let high = low
+            if at < rule.len() && rule.byte(at) == '.' { at += 2; high = number_in(rule, mut at) }
+            if n >= low && n <= high { hit = true }
+            if at < rule.len() && rule.byte(at) == ',' { at += 2 } else { break }
+        }
+        // 1.5 isn't any whole number.
+        if letter == 'n' && o.short != 0 { hit = false }
+        if hit == not { all = false }
+        if at >= rule.len() { return all }
+        if rule.byte(at + 1) == 'o' { if all { return true }; all = true; at += 4 } else { at += 5 }
+    }
+    false
+}

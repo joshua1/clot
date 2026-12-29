@@ -1,0 +1,334 @@
+namespace fluent
+
+/// What was read from one Fluent file.
+pub struct File { pub entries: Vec<Entry>, pub problems: Vec<Problem>, priv text: str }
+/// A message, or a term when its name starts with `-`.
+pub struct Entry { pub name: str, pub value: Option<Vec<Element>>, pub attributes: Vec<Attribute>, pub at: u64 }
+/// `.placeholder = Type to search`
+pub struct Attribute { pub name: str, pub value: Vec<Element> }
+/// A message's text is made of words and of what stands between `{` and `}`.
+pub enum Element { Words { text: str }, Place { value: Expression } }
+pub enum Expression {
+    Text { value: str }
+    Number { value: str }
+    Variable { name: str, at: u64 }
+    Message { name: str, attribute: Option<str>, at: u64 }
+    /// The name has no `-` here.
+    Term { name: str, attribute: Option<str>, arguments: Vec<Expression>, named: Vec<Named>, at: u64 }
+    Function { name: str, arguments: Vec<Expression>, named: Vec<Named>, at: u64 }
+    /// Braces within braces.
+    Nested { inner: Expression }
+    Select { selector: Expression, variants: Vec<Variant> }
+}
+/// An argument with a name: `dateStyle: "full"`.
+pub struct Named { pub name: str, pub value: Expression }
+/// `[one] One item`, or `*[other] …` for the one that's used when no other fits.
+pub struct Variant { pub key: str, pub number: bool, pub default: bool, pub value: Vec<Element> }
+/// Something that isn't written correctly, and where in the text.
+@derive(Eq)
+pub struct Problem { pub at: u64, pub why: str }
+
+/// The line and the column of a place in the file, counted from 1.
+pub fn File.position(f: File, at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let start: u64 = 0
+    let end = std.num.min(at, f.text.len())
+    for i in 0..end { if f.text.byte(i) == '\n' { line += 1; start = i + 1 } }
+    let column: u64 = 1
+    // Only the first byte of a letter counts.
+    for i in start..end { if f.text.byte(i) < 128 || f.text.byte(i) >= 192 { column += 1 } }
+    (line, column)
+}
+
+/// Reads a Fluent file. An entry with a mistake is left out and is in `problems`.
+pub fn parse(text: str) -> File {
+    let p = Source { text: if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text.clone() }, at: 0 }
+    let entries: Vec<Entry> = []
+    let problems: Vec<Problem> = []
+    skip_empty_lines(mut p)
+    while p.at < p.text.len() {
+        let start = p.at
+        let read: Result<Option<Entry>, Problem> = try entry(mut p)
+        match read {
+            .Ok(.Some(e)) => entries.push(e)
+            .Ok(.None) => {}
+            .Err(why) => { problems.push(why); if p.at == start { p.at += 1 }; skip_to_entry(mut p) }
+        }
+        skip_empty_lines(mut p)
+    }
+    File { entries, problems, text: p.text.clone() }
+}
+
+priv struct Source { text: str, at: u64 }
+/// The byte at `i`, or 0 after the end.
+priv fn byte_at(p: Source, i: u64) -> u8 { if i < p.text.len() { p.text.byte(i) } else { 0 } }
+priv fn now(p: Source) -> u8 { byte_at(p, p.at) }
+priv fn takes(mut p: Source, c: u8) -> bool { if p.at < p.text.len() && now(p) == c { p.at += 1; true } else { false } }
+priv fn wants(mut p: Source, c: u8) fails { Problem } {
+    if !takes(mut p, c) {
+        fail Problem { at: p.at, why: "Expected a token starting with \"${[c].to_vec().to_str() ?? ""}\"" }
+    }
+}
+priv fn problem(p: Source, why: str) -> Problem { Problem { at: p.at, why: why.clone() } }
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+priv fn cut(p: Source, from: u64, to: u64) -> str { p.text[from..to].clone() }
+priv fn skip_spaces(mut p: Source) -> u64 { let start = p.at; while now(p) == ' ' { p.at += 1 }; p.at - start }
+/// Spaces and line breaks.
+priv fn skip_blank(mut p: Source) { while now(p) == ' ' || now(p) == '\n' { p.at += 1 } }
+priv fn skip_empty_lines(mut p: Source) {
+    while true {
+        let start = p.at
+        let _ = skip_spaces(mut p)
+        if !takes(mut p, '\n') { p.at = start; return }
+    }
+}
+/// After a mistake, goes on where the next message, term or comment starts.
+priv fn skip_to_entry(mut p: Source) {
+    while p.at < p.text.len() {
+        let c = now(p)
+        if (p.at == 0 || byte_at(p, p.at - 1) == '\n') && (is_letter(c) || c == '-' || c == '#') { return }
+        p.at += 1
+    }
+}
+
+priv fn entry(mut p: Source) -> Option<Entry> fails { Problem } {
+    if now(p) == '#' { comment(mut p)?; return .None }
+    let start = p.at
+    let term = takes(mut p, '-')
+    let at = p.at
+    let name = identifier(mut p)?
+    let _ = skip_spaces(mut p)
+    wants(mut p, '=')?
+    let value = pattern(mut p)?
+    skip_empty_lines(mut p)
+    let attributes: Vec<Attribute> = []
+    while true {
+        let line = p.at
+        let _ = skip_spaces(mut p)
+        if !takes(mut p, '.') { p.at = line; break }
+        let read: Result<Attribute, Problem> = try attribute(mut p)
+        // What isn't an attribute is a mistake that the next entry reports.
+        match read { .Ok(a) => attributes.push(a), .Err(_) => { p.at = line; break } }
+        skip_empty_lines(mut p)
+    }
+    if value is .None && (term || attributes.is_empty()) { fail Problem { at: start, why: "Expected a ${if term { "term" } else { "message" }} field for \"$name\"" } }
+    .Some(Entry { name: if term { "-$name" } else { name }, value, attributes, at })
+}
+priv fn attribute(mut p: Source) -> Attribute fails { Problem } {
+    let name = identifier(mut p)?
+    let _ = skip_spaces(mut p)
+    wants(mut p, '=')?
+    let .Some(value) = pattern(mut p)? else { fail problem(p, "Expected a value") }
+    Attribute { name, value }
+}
+/// `# like this`: the text after the sign has to start with a space.
+priv fn comment(mut p: Source) fails { Problem } {
+    let n: u64 = 0
+    while n < 3 && takes(mut p, '#') { n += 1 }
+    if p.at < p.text.len() && now(p) != '\n' { wants(mut p, ' ')? }
+    while p.at < p.text.len() && now(p) != '\n' { p.at += 1 }
+}
+priv fn identifier(mut p: Source) -> str fails { Problem } {
+    if !is_letter(now(p)) { fail problem(p, "Expected one of \"a-zA-Z\"") }
+    let start = p.at
+    while is_letter(now(p)) || is_digit(now(p)) || now(p) == '-' || now(p) == '_' { p.at += 1 }
+    cut(p, start, p.at)
+}
+
+/// Words of a pattern that still have the spaces their line starts with.
+priv enum Piece { Placed { value: Expression }, Line { from: u64, to: u64, indent: u64, first: bool } }
+/// The text of a message, over one or more lines. Lines that go on have to start with a space, and the spaces that all
+/// of them start with aren't part of the text.
+priv fn pattern(mut p: Source) -> Option<Vec<Element>> fails { Problem } {
+    let pieces: Vec<Piece> = []
+    let used: u64 = 0
+    let common: Option<u64> = .None
+    let _ = skip_spaces(mut p)
+    // Is this the start of a line that isn't the one with the name?
+    let line_start = takes(mut p, '\n')
+    if line_start { skip_empty_lines(mut p) }
+    while p.at < p.text.len() {
+        if takes(mut p, '{') {
+            if line_start { common = .Some(0) }
+            pieces.push(.Placed { value: placeable(mut p)? })
+            used = pieces.len()
+            line_start = false
+            continue
+        }
+        let from = p.at
+        let indent: u64 = 0
+        if line_start {
+            indent = skip_spaces(mut p)
+            if p.at >= p.text.len() { break }
+            let c = now(p)
+            if indent == 0 { if c != '\n' { break } } else if c == '.' || c == '}' || c == '[' || c == '*' { p.at = from; break }
+        }
+        // Up to the end of the line, with it, or up to a brace.
+        let blank = true
+        while p.at < p.text.len() && now(p) != '\n' && now(p) != '{' && now(p) != '}' { if now(p) != ' ' { blank = false }; p.at += 1 }
+        if now(p) == '}' && p.at < p.text.len() { fail problem(p, "Unbalanced closing brace") }
+        let words = p.at
+        let ends = takes(mut p, '\n')
+        if p.at != from + indent || !line_start {
+            if line_start && !blank { common = .Some(if common is .Some(least) { std.num.min(least, indent) } else { indent }) }
+            if p.at > from && (!line_start || !blank || ends) {
+                pieces.push(.Line { from, to: if ends { words + 1 } else { words }, indent, first: line_start })
+                if !blank { used = pieces.len() }
+            }
+        }
+        line_start = ends
+    }
+    if used == 0 { return .None }
+    let out: Vec<Element> = []
+    let left = common ?? 0
+    for i in 0..used {
+        match pieces[i] {
+            .Placed { value } => out.push(.Place { value: value.clone() })
+            .Line { from, to, indent, first } => {
+                let start = if first { from + if common is .Some(_) { std.num.min(indent, left) } else { indent } } else { from }
+                let text = cut(p, start, to)
+                // Spaces and empty lines after the last word don't count.
+                if i + 1 == used { let n = text.len(); while n > 0 && (text.byte(n - 1) == ' ' || text.byte(n - 1) == '\n') { n -= 1 }; text = text[0..n].clone() }
+                out.push(.Words { text })
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// What's between braces; the first brace is already read.
+priv fn placeable(mut p: Source) -> Expression fails { Problem } {
+    skip_blank(mut p)
+    let e = expression(mut p)?
+    let _ = skip_spaces(mut p)
+    wants(mut p, '}')?
+    e
+}
+priv fn expression(mut p: Source) -> Expression fails { Problem } {
+    let e = inline(mut p)?
+    skip_blank(mut p)
+    if now(p) != '-' || byte_at(p, p.at + 1) != '>' {
+        if e is .Term { attribute: .Some(_), .. } { fail problem(p, "Term attributes can't be used as a placeable") }
+        return e
+    }
+    let wrong = match e {
+        .Message { attribute, .. } => if attribute is .Some(_) { "Message attributes can't be used as a selector" } else { "Message references can't be used as a selector" }
+        .Term { attribute, .. } => if attribute is .Some(_) { "" } else { "Term references can't be used as a selector" }
+        .Nested { .. } => "Expected a simple expression as selector"
+        _ => ""
+    }
+    if !wrong.is_empty() { fail problem(p, wrong) }
+    p.at += 2
+    let _ = skip_spaces(mut p)
+    if !takes(mut p, '\n') { fail problem(p, "Expected a line break after \"->\"") }
+    skip_blank(mut p)
+    let variants: Vec<Variant> = []
+    let default_one = false
+    while true {
+        let default = takes(mut p, '*')
+        if default && default_one { fail problem(p, "A select expression can only have one default variant") }
+        if default { default_one = true }
+        if !takes(mut p, '[') { break }
+        skip_blank(mut p)
+        let number = is_digit(now(p)) || now(p) == '-'
+        let key = if number { numeral(mut p)? } else { identifier(mut p)? }
+        skip_blank(mut p)
+        wants(mut p, ']')?
+        let .Some(value) = pattern(mut p)? else { fail problem(p, "Expected a value") }
+        variants.push(Variant { key, number, default, value })
+        skip_blank(mut p)
+    }
+    if !default_one { fail problem(p, "The select expression must have a default variant") }
+    .Select { selector: e, variants }
+}
+priv fn numeral(mut p: Source) -> str fails { Problem } {
+    let start = p.at
+    let _ = takes(mut p, '-')
+    digits(mut p)?
+    if takes(mut p, '.') { digits(mut p)? }
+    cut(p, start, p.at)
+}
+priv fn digits(mut p: Source) fails { Problem } {
+    if !is_digit(now(p)) { fail problem(p, "Expected one of \"0-9\"") }
+    while is_digit(now(p)) { p.at += 1 }
+}
+/// Text between quotes. The first quote is already read.
+priv fn quoted(mut p: Source) -> str fails { Problem } {
+    let out = ""
+    while p.at < p.text.len() && now(p) != '"' {
+        let c = now(p)
+        if c == '\n' { fail problem(p, "Unterminated string literal") }
+        if c != '\\' { let start = p.at; while p.at < p.text.len() && now(p) != '"' && now(p) != '\\' && now(p) != '\n' { p.at += 1 }; out.push(p.text[start..p.at]); continue }
+        let next = byte_at(p, p.at + 1)
+        if next == '\\' || next == '"' || next == '{' { out.push(p.text[p.at + 1..p.at + 2]); p.at += 2; continue }
+        if next != 'u' && next != 'U' { fail problem(p, "Unknown escape sequence") }
+        p.at += 2
+        let want: u64 = if next == 'u' { 4 } else { 6 }
+        let start = p.at
+        let code: u32 = 0
+        while p.at - start < want && is_hex(now(p)) {
+            let h = now(p)
+            code = code * 16 + (if is_digit(h) { h - '0' } else if h >= 'a' { h - 'a' + 10 } else { h - 'A' + 10 }).to_u32()
+            p.at += 1
+        }
+        if p.at - start != want { fail problem(p, "Invalid unicode escape sequence, \"${p.text[start..p.at]}\"") }
+        // Half a letter isn't one.
+        std.text.push_char(mut out, std.text.Char.check(code) ?? std.text.Char(0xFFFD))
+    }
+    wants(mut p, '"')?
+    out
+}
+priv fn inline(mut p: Source) -> Expression fails { Problem } {
+    let c = now(p)
+    if takes(mut p, '"') { return .Text { value: quoted(mut p)? } }
+    if is_digit(c) || (c == '-' && !is_letter(byte_at(p, p.at + 1))) { return .Number { value: numeral(mut p)? } }
+    if takes(mut p, '-') {
+        let at = p.at
+        let name = identifier(mut p)?
+        let attribute: Option<str> = if takes(mut p, '.') { .Some(identifier(mut p)?) } else { .None }
+        let given = call_arguments(mut p)?
+        return if given is .Some(a) { .Term { name, attribute, arguments: a.arguments.clone(), named: a.named.clone(), at } } else { .Term { name, attribute, arguments: [], named: [], at } }
+    }
+    if takes(mut p, '$') { let at = p.at; return .Variable { name: identifier(mut p)?, at } }
+    if takes(mut p, '{') { return .Nested { inner: placeable(mut p)? } }
+    if !is_letter(c) { fail problem(p, "Expected an inline expression") }
+    let at = p.at
+    let name = identifier(mut p)?
+    let given = call_arguments(mut p)?
+    if given is .Some(a) {
+        let b: [u8] = name
+        for x in b { if x >= 'a' && x <= 'z' { fail problem(p, "Callee is not allowed here") } }
+        return .Function { name, arguments: a.arguments.clone(), named: a.named.clone(), at }
+    }
+    let attribute: Option<str> = if takes(mut p, '.') { .Some(identifier(mut p)?) } else { .None }
+    .Message { name, attribute, at }
+}
+priv struct Given { arguments: Vec<Expression>, named: Vec<Named> }
+priv fn call_arguments(mut p: Source) -> Option<Given> fails { Problem } {
+    let before = p.at
+    skip_blank(mut p)
+    if !takes(mut p, '(') { p.at = before; return .None }
+    let out = Given { arguments: [], named: [] }
+    skip_blank(mut p)
+    while p.at < p.text.len() && now(p) != ')' {
+        let e = inline(mut p)?
+        skip_blank(mut p)
+        if now(p) == ':' && e is .Message { name, attribute: .None, .. } {
+            for n in out.named { if n.name == name { fail problem(p, "The \"$name\" argument appears twice") } }
+            p.at += 1
+            skip_blank(mut p)
+            if now(p) != '"' && now(p) != '-' && !is_digit(now(p)) { fail problem(p, "Expected a string or number literal") }
+            out.named.push(Named { name: name.clone(), value: inline(mut p)? })
+        } else {
+            if !out.named.is_empty() { fail problem(p, "Positional arguments must come before named arguments") }
+            out.arguments.push(e)
+        }
+        skip_blank(mut p)
+        let _ = takes(mut p, ',')
+        skip_blank(mut p)
+    }
+    wants(mut p, ')')?
+    .Some(out)
+}

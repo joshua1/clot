@@ -1,0 +1,21 @@
+namespace livedemo.suspense
+
+// The browser receives the shell with the placeholder right away, and the
+// content replaces it in place once the lookup finishes.
+#[page]
+pub fn page() -> View needs { std.sys.Clock } {
+    view! {
+        <h1>"Suspense"</h1>
+        (live! {
+            emit! { <p>"Loading..."</p> }
+            let content = load_content()
+            emit! { <p>(content)</p> }
+        })
+    }
+}
+
+// Stands in for a slow database query or upstream request.
+fn load_content() -> str needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.seconds(2))
+    "This content took two seconds to load."
+}

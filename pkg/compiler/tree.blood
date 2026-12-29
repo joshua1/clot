@@ -1,0 +1,139 @@
+namespace clotc
+
+// `module_router!()`: addresses from where files are. The file with it is `/`, and those in the folder
+// beside it, with the same name, are what comes below: with it in `app.clot`, `app/blog_posts.clot` is
+// `/blog-posts`. A folder or file that starts with `_` is a group, written `/(name)`: a layout or layer
+// in it goes around the pages in it, but the address leaves it out.
+
+/// What a file says about its own place.
+priv struct Place { priv root: Option<u64> = .None, priv segment: Option<str> = .None, priv at: u64 = 0 }
+
+priv const TREE_WORDS: [str; 3] = ["module_router", "module_param", "segment"]
+
+/// Reads the macros in [[TREE_WORDS]]. `name` is the file's, without `.clot`.
+priv fn place_of(b: [u8], name: str) -> Place fails { Bad } {
+    let found = Place {}
+    let i: u64 = 0
+    while i < b.len() {
+        let e = word_end(b, i)
+        if e == i {
+            // Whatever is wrong in here is reported when the file is read.
+            i = (try { if b[i] == '(' || b[i] == '[' || b[i] == '{' { skip_group(b, i)? } else { skip_token(b, i)? } }).ok() ?? b.len()
+            continue
+        }
+        let word = text_of(b, i, e)
+        let open = skip_blank(b, e + 1)
+        if at(b, e) != '!' || at(b, open) != '(' || !one_of(TREE_WORDS, word) { i = e; continue }
+        let end = skip_group(b, open)?
+        let (f, t) = trimmed(b, open + 1, end - 1)
+        if word == "module_router" { found.root = .Some(i) } else {
+            if found.segment.is_some() { fail Bad { at: i, message: "a file has one `module_param!` or `segment!`. Put a second part in a file of its own, in the folder beside this one" } }
+            found.segment = .Some(if word == "module_param" { param_segment(text_of(b, f, t), i)? } else { other_segment(text_of(b, f, t), name, i)? })
+            found.at = i
+        }
+        i = end
+    }
+    found
+}
+/// `post_id` or `*path`.
+priv fn param_segment(args: str, place: u64) -> str fails { Bad } {
+    let b: [u8] = args
+    let from = if at(b, 0) == '*' { 1 } else { 0 }
+    let e = word_end(b, from)
+    if e == from { fail Bad { at: place, message: "name the part this file stands for: `module_param!(post_id)`, or `module_param!(*path)` for the rest of the address" } }
+    if e < b.len() { fail Bad { at: place, message: "the type goes with the page's parameter, as in `fn post(${args[from..e]}: u64)`, so write `module_param!(${args[0..e]})`" } }
+    "{$args}"
+}
+/// `kind: Group, rename: "x"`.
+priv fn other_segment(args: str, name: str, place: u64) -> str fails { Bad } {
+    let wrong = Bad { at: place, message: "`segment!` takes `kind: Static`, `Group`, `Param` or `CatchAll`, and `rename: \"...\"`" }
+    let (kind, own): (str, Option<str>) = (if name.starts_with("_") { "Group" } else { "Static" }, .None)
+    let b: [u8] = args
+    let i = skip_blank(b, 0)
+    while i < b.len() {
+        let e = word_end(b, i)
+        let colon = skip_blank(b, e)
+        if at(b, colon) != ':' { fail wrong }
+        let v = skip_blank(b, colon + 1)
+        if is_the_word(b, i, "kind") { let to = word_end(b, v); kind = text_of(b, v, to); i = to }
+        else if is_the_word(b, i, "rename") && at(b, v) == '"' { let (text, to) = literal(b, v)?; own = .Some(text); i = to }
+        else { fail wrong }
+        i = skip_blank(b, i)
+        if at(b, i) == ',' { i = skip_blank(b, i + 1) } else if i < b.len() { fail wrong }
+    }
+    let plain = own ?? if kind == "Static" { kebab(name) } else { name.clone() }
+    match kind { "Static" => plain, "Group" => "($plain)", "Param" => "{$plain}", "CatchAll" => "{*$plain}", _ => fail wrong }
+}
+/// `blog_posts` as `blog-posts`.
+priv fn kebab(name: str) -> str {
+    let from: u64 = 0
+    while name.len() > from && name.byte(from) == '_' { from += 1 }
+    name[from..name.len()].clone().replace("_", "-")
+}
+
+/// The address each file has under `module_router!()`, with its groups, and what is wrong with them.
+priv fn tree(files: Vec<Source>) -> (Vec<Option<str>>, Vec<(u64, Bad)>) {
+    let wrong: Vec<(u64, Bad)> = []
+    let names = files.map { f => if f.path.ends_with(".clot") { f.path[0..f.path.len() - 5].clone() } else { f.path.clone() } }
+    let places: Vec<Place> = []
+    let root: Option<u64> = .None
+    for i in 0..files.len() {
+        let parts = names[i].split("/")
+        let p = place_of(files[i].text, parts[parts.len() - 1]) catch { Bad { at, message } => { wrong.push((i, Bad { at, message })); Place {} } }
+        if p.root is .Some(at) { if root is .Some(first) { wrong.push((i, Bad { at, message: "`${files[first].path}` already has `module_router!()`" })) } else { root = .Some(i) } }
+        places.push(p)
+    }
+    let found: Vec<Option<str>> = []
+    for i in 0..files.len() {
+        let mine: Option<str> = if root is .Some(r) { below(names, places, r, i) } else { .None }
+        if mine is .None { if places[i].segment.is_some() { wrong.push((i, Bad { at: places[i].at, message: "this only works in a file under `module_router!()`, which gives files their addresses" })) } }
+        if mine is .Some(path) { if (try path.find("{*")).ok() is .Some(k) { if path[k..path.len()].contains("/") {
+            wrong.push((i, Bad { at: 0, message: "this file is at `$path`, and nothing can come after `${path[k..path.find_from("}", k) ?? k]}}`" }))
+        } } }
+        found.push(mine)
+    }
+    (found, wrong)
+}
+/// The address of file `i`, when it's below file `root`.
+priv fn below(names: Vec<str>, places: Vec<Place>, root: u64, i: u64) -> Option<str> {
+    if i == root { return .Some("/") }
+    let start = "${names[root]}/"
+    if !names[i].starts_with(start) { return .None }
+    let folder = names[root].clone()
+    let path = ""
+    for part in names[i][start.len()..names[i].len()].clone().split("/") {
+        folder.push("/")
+        folder.push(part)
+        let own: Option<str> = for j in 0..names.len() { if names[j] == folder { break places[j].segment.clone() } } else { .None }
+        path.push("/")
+        path.push(own ?? if part.starts_with("_") { "(${part[1..part.len()]})" } else { kebab(part) })
+    }
+    .Some(path)
+}
+
+/// An address without its groups, as it's served.
+priv fn served(path: str) -> str {
+    if !path.contains("/(") { return path.clone() }
+    let out = ""
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        if parts[i].starts_with("(") && parts[i].ends_with(")") { continue }
+        out.push("/")
+        out.push(parts[i])
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+/// The address written as `text`, which may continue that of its file: `./export`.
+priv fn placed(here: Option<str>, text: str, place: u64) -> str fails { Bad } {
+    if !text.starts_with("./") { return text.clone() }
+    let h = here.clone() ?? fail Bad { at: place, message: "an address with `./` continues that of its file, which files only have under `module_router!()`" }
+    "${if h == "/" { "" } else { h }}${text[1..text.len()]}"
+}
+/// The address of a page, layout or layer, from what its attribute says.
+priv fn own_address(here: Option<str>, args: str, word: str, place: u64) -> str fails { Bad } {
+    if args.starts_with("\"") { let (p, _e) = literal(args, 0)?; return placed(here, p, place)? }
+    if here is .Some(h) { return h.clone() }
+    if word == "page" { fail Bad { at: place, message: "a page needs an address, such as `#[page(\"/about\")]`. With `module_router!()` files give their pages one" } }
+    "/"
+}

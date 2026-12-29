@@ -1,0 +1,11 @@
+namespace websocketdemo.echo
+
+#[route(GET)]
+fn echo(upgrade: WebSocketUpgrade) -> Response fails { Error } {
+    upgrade.on_upgrade() { mut socket =>
+        while socket.recv() is .Some(message) {
+            // Ping, pong, and close messages are already handled for us.
+            if message is .Text(_) | .Binary(_) { socket.send(message)? }
+        }
+    }?
+}

@@ -1,0 +1,18 @@
+namespace assetdemo
+
+module_router!()
+
+#[page]
+fn home() -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>dev.script()</head>
+            <body>
+                // The path is relative to this source file; the asset renders
+                // as the bundled image's URL.
+                <img src=(asset!("./ferris.png"))>
+            </body>
+        </html>
+    }
+}

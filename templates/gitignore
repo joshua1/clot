@@ -1,0 +1,6 @@
+/gen
+/dist
+/.blood
+//? database
+/data.db*
+//? end

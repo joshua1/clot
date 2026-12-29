@@ -1,0 +1,276 @@
+namespace clotweb
+
+/// One route for each thing a test does with the request's cookies. It answers with what it read.
+priv layer Baker: Pages needs { std.sys.Random, std.sys.Clock, SessionOptions } {
+    fn routes() -> Vec<Route> { [Route { pattern: "/page/{what}", id: 0 }] }
+    fn page(_id: u64, req: http.Request, mut o: Out, _l: view Lines) -> Answer {
+        provide { Cookies.Of(req) } {
+            cookies().add(("seen", "yes"))
+            let what = path_value<str>(req, 0) ?? ""
+            let given: Answer = if what == "moved" { .Reply(respond(see_other("/elsewhere"))) } else if what == "broken" { .Failed } else if what == "sent-on" { .Reply(respond(rewrite("/get/seen"))) } else { o.raw("page"); .Done }
+            with_cookies(given, mut o, false)
+        }
+    }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+    fn procedures() -> Vec<Route> { [Route { pattern: "/call", id: 0 }] }
+    fn procedure(_id: u64, _args: Sent, req: http.Request, mut o: Out, _l: view Lines) -> Answer {
+        provide { Cookies.Of(req) } { cookies().add(("called", "1")); o.raw("7"); with_cookies(.Done, mut o, true) }
+    }
+    fn endpoints() -> Vec<Endpoint> { [Endpoint { method: .Get, pattern: "/{case}/{name}" }] }
+    fn endpoint(_id: u64, req: http.Request, _l: view Lines, _run: Option<RunId>) -> Answer {
+        let o = Out.value()
+        provide { Cookies.Of(req), CookieKey.Is(test_key()), TokenStore.InCookie, Sessions.Of } {
+            let said = try { bake(path_value<str>(req, 0) ?? "", path_value<str>(req, 1) ?? "")? } catch { Error { message, .. } => "failed: $message" }
+            with_cookies(.Reply(respond(said)), mut o, false)
+        }
+    }
+}
+priv fn value_in(jar: CookieJar, name: str) -> str needs { Cookies } { if jar.get(name) is .Some(c) { "${c.name}: ${c.value}" } else { "none" } }
+
+priv fn bake(case: str, name: str) -> str needs { Cookies, CookieKey, Sessions } fails { Error } {
+    let own = Cookie.new(name, "v")
+    let hour = std.time.seconds(3600)
+    match case {
+        "get" => { return value_in(cookies(), name) }
+        "signed" => { return value_in(signed_cookies(), name) }
+        "private" => { return value_in(private_cookies(), name) }
+        "host" => { return value_in(cookies().override_prefix_host(), name) }
+        "sign" => signed_cookies().add((name.clone(), "42; é=\"x\""))
+        "seal" => private_cookies().add((name.clone(), "häst & co"))
+        "add" => cookies().add((name.clone(), "v"))
+        "twice" => { cookies().add((name.clone(), "1")); cookies().add((name.clone(), "2")); return value_in(cookies(), name) }
+        "odd" => cookies().add((name.clone(), "a b;c=\"é\"%,\r\nSet-Cookie: x=y"))
+        "all" => cookies().add(own.with_path("/p").with_domain(".x.org").with_max_age(std.time.seconds(5400)).with_expires(std.time.Timestamp { ns: 1_000_000_000_000_000_000 }).with_same_site(.None).with_http_only(true).with_partitioned(true))
+        "badpath" => cookies().add(own.with_path("/; Domain=evil.example"))
+        "remove" => { cookies().default_path("/app").default_max_age(hour).remove((name.clone(), "")); return value_in(cookies(), name) }
+        "undo" => { cookies().add((name.clone(), "1")); cookies().remove((name.clone(), "")) }
+        "default" => cookies().default_secure(true).default_path("/").default_same_site(.Lax).default_http_only(true).default_max_age(hour).add(own.with_secure(false).with_path("/mine"))
+        "override" => cookies().override_secure(true).override_path("/").override_domain("x.org").override_same_site(.Strict).override_http_only(false).override_partitioned(false).override_max_age(hour).add(own.with_secure(false).with_path("/mine").with_http_only(true))
+        "sethost" => cookies().override_prefix_host().add(own.with_domain("x.org").with_path("/mine").with_secure(false))
+        "softhost" => cookies().default_prefix_host().add(own.with_domain("x.org").with_path("/mine"))
+        "unhost" => cookies().default_prefix_host().remove(own.with_path("/mine"))
+        "secure" => cookies().override_prefix_secure().add(own)
+        // Signed under the name it gets, or under its own.
+        "outer" => signed_cookies().override_prefix_host().default_same_site(.Lax).add(own)
+        "readouter" => { return value_in(private_cookies().override_prefix_host(), name) }
+        "sealouter" => private_cookies().override_prefix_host().add(own)
+        "count" => { return "${cookie_store<u32>(signed_cookies(), name).parse_or_default().update { mut n => n += 1 }.commit()}" }
+        "peek" => { return try { if cookie_store<u32>(cookies(), name).parse()? is .Some(s) { "${s.read()}" } else { "absent" } } catch { std.json.Bad { .. } => "malformed" } }
+        "or" => { return "${cookie_store<u32>(cookies(), name).parse_or(9).read()}" }
+        "idle" => { let _ = cookie_store<u32>(cookies(), name).parse_or(1).set(5) }
+        "drop" => cookie_store<u32>(cookies(), name).remove()
+        "start" => {
+            let s = Sessions.start()?
+            return "${s.token_hash} ${s.expires_at.ns / 1_000_000_000} ${Sessions.token_hash()? == .Some(s.token_hash)}"
+        }
+        "hash" => { return if Sessions.token_hash()? is .Some(h) { "$h" } else { "none" } }
+        "stop" => { let old = Sessions.stop()?; return "${old.is_some()} ${Sessions.token_hash()?.is_some()}" }
+        "refresh" => { return if Sessions.refresh()? is .Some(s) { "${s.token_hash}" } else { "none" } }
+        "rotate" => { return if Sessions.rotate()? is .Some(r) { "${r.revoked} ${r.session.token_hash} ${Sessions.token_hash()? == .Some(r.session.token_hash)}" } else { "none" } }
+        _ => { return "?" }
+    }
+    "done"
+}
+
+priv fn test_key() -> Key {
+    let raw: [u8; 64] = [0; 64]
+    for i in 0..64 { raw[i] = i.to_u8() }
+    Key { bytes: raw }
+}
+/// What the route `path` says to a browser with these cookies, and what it sends to keep.
+priv fn baked(path: str, cookie: str) -> (str, Vec<str>) needs { Pages, std.sys.Stdio } {
+    let res = ask(http.TestReq.get(path).header("Cookie", cookie))
+    (res.body_text() ?? "?", res.headers_all("Set-Cookie"))
+}
+priv bundle Oven = { std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Clock.Fixed, SessionOptions.Usual, Baker }
+priv fn reads(path: str, cookie: str) -> str needs { Pages, std.sys.Stdio } { baked(path, cookie).0 }
+/// The one `Set-Cookie` of an answer.
+priv fn sets(path: str, cookie: str) -> str needs { Pages, std.sys.Stdio } { let all = baked(path, cookie).1; if all.len() == 1 { all[0].clone() } else { "${all.len()} cookies" } }
+/// What the browser sends back of it.
+priv fn sent_back(line: str) -> str { line.split(";")[0].clone() }
+
+test "a jar reads the cookies a browser sent" {
+    provide { Oven } {
+        let sent = "a=1; b = 2 ;; =x; c; d=\"q\"; a=3; %5F%5FHost-x=1; __host-y=2; e=%zz%4; f=%ff; g=a=b; h%20i=%C3%A9"
+        for (name, want) in [("a", "a: 3"), ("b", "b: 2"), ("c", "none"), ("d", "d: \"q\""), ("__Host-x", "none"), ("__host-y", "__host-y: 2"), ("e", "e: %zz%4"), ("f", "none"), ("g", "g: a=b"), ("h%20i", "h i: é"), ("zz", "none")] {
+            assert reads("/get/$name", sent) == want
+        }
+        // Reading sends nothing back, and a name with odd spaces before its prefix isn't that cookie.
+        assert baked("/get/a", sent).1.is_empty()
+        for odd in ["\u{a0}__Host-z=1", "\u{2003}__host-z=1"] { assert reads("/get/__Host-z", odd) == "none" && reads("/host/z", odd) == "none" }
+    }
+}
+
+test "cookies are written as Rust's cookie crate does" {
+    provide { Oven } {
+        assert sets("/add/n", "") == "n=v"
+        assert sets("/all/n", "") == "n=v; HttpOnly; SameSite=None; Partitioned; Secure; Path=/p; Domain=x.org; Max-Age=5400; Expires=Sun, 09 Sep 2001 01:46:40 GMT"
+        // Nothing in a value ends the cookie or the header.
+        assert sets("/odd/n", "") == "n=a%20b%3Bc%3D%22%C3%A9%22%25%2C%0D%0ASet-Cookie%3A%20x%3Dy"
+        assert baked("/badpath/n", "").1.is_empty()
+        let ascii = ""
+        percent_encoded(mut ascii, " !\"#$%&'()*+,-./09:;<=>?@AZ[\\]^_`az{|}~\u{7f}")
+        assert ascii == "%20!%22%23$%25&'%28%29*+%2C-.%2F09%3A%3B%3C%3D%3E%3F%40AZ%5B%5C%5D%5E_%60az%7B%7C%7D~%7F"
+    }
+}
+
+test "the last change to a cookie counts" {
+    provide { Oven } {
+        assert baked("/twice/n", "n=0") == ("n: 2", ["n=2"])
+        // Only a cookie the browser has needs forgetting, and not for the time the jar gives to others.
+        assert baked("/remove/n", "n=0") == ("none", ["n=; Path=/app; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
+        assert baked("/remove/n", "m=0") == ("none", [])
+        assert baked("/undo/n", "").1.is_empty()
+    }
+}
+
+test "a jar fills in or replaces what its cookies say" {
+    provide { Oven } {
+        assert sets("/default/n", "") == "n=v; HttpOnly; SameSite=Lax; Path=/mine; Max-Age=3600"
+        assert sets("/override/n", "") == "n=v; SameSite=Strict; Secure; Path=/; Domain=x.org; Max-Age=3600"
+    }
+}
+
+test "prefixes come with what browsers want of them" {
+    provide { Oven } {
+        for name in ["n", "__Host-n"] {
+            assert sets("/sethost/$name", "") == "__Host-n=v; Secure; Path=/"
+            assert reads("/host/$name", "__Host-n=v; n=other") == "n: v"
+            assert sets("/unhost/$name", "__Host-n=v") == "__Host-n=; Secure; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+        }
+        assert sets("/softhost/n", "") == "__Host-n=v; Secure; Path=/mine; Domain=x.org"
+        assert sets("/secure/n", "") == "__Secure-n=v; Secure"
+    }
+}
+
+test "signed and encrypted cookies are those of Rust's cookie crate" {
+    provide { Oven } {
+        let made = "user%20id=TDmQn4aKvGpgG24qPZI7GyofShUTbSBOyz+9FiNRm6A%3D42%3B%20%C3%A9%3D%22x%22"
+        assert sets("/sign/user%20id", "") == made
+        assert reads("/signed/user%20id", made) == "user id: 42; é=\"x\""
+        assert reads("/private/secret", "secret=1fFKq8R1CMkf0lj7f+AgFKH%2FoyotB2ECUSzhnXWuqDKJ+cDbQJE%3D") == "secret: häst & co"
+        let secret: [u8; 32] = [0; 32]
+        for i in 0..32 { secret[i] = i.to_u8() }
+        let hex = ""
+        std.enc.push_hex(mut hex, (Key.derive_from(secret)?).master(), 64)
+        assert hex == "a059573eb7f8f08aef6b476f707c2f17cbe9bb1194a48cbd569e46071765df12d207b57c35531044acbb96e4b8794616e2d6568350cae0aae4ffa445f70cf5b1"
+    }
+}
+
+test "a cookie someone changed or moved isn't there" {
+    provide { Oven } {
+        let signed = sent_back(sets("/sign/n", ""))
+        let sealed = sent_back(sets("/seal/n", ""))
+        assert reads("/signed/n", signed).starts_with("n: 42") && reads("/private/n", sealed) == "n: häst & co"
+        // The same value encrypted again looks different.
+        assert sealed != sent_back(sets("/seal/n", ""))
+        for (case, whole) in [("signed", signed.clone()), ("private", sealed.clone())] {
+            assert reads("/$case/n", "${whole}x") == "none"
+            assert reads("/$case/n", "n=${if whole.byte(2) == 'A' { "B" } else { "A" }}${whole[3..whole.len()]}") == "none"
+            for short in ["n=", "n=x", "n=AAAA", "n=é", whole[0..20].clone()] { assert reads("/$case/n", short) == "none" }
+        }
+        // An encrypted cookie only opens under its own name.
+        assert reads("/private/m", "m${sealed[1..sealed.len()]}") == "none"
+        let other = provide { std.sys.Random.Live } { Key.generate()? }
+        assert verified(other, "TDmQn4aKvGpgG24qPZI7GyofShUTbSBOyz+9FiNRm6A=42") == .None
+    }
+}
+
+test "signing goes with prefixes and defaults" {
+    provide { Oven } {
+        let line = sets("/outer/n", "")
+        assert line.starts_with("__Host-n=") && line.ends_with("v; SameSite=Lax; Secure; Path=/")
+        assert reads("/signed/__Host-n", sent_back(line)) == "__Host-n: v"
+        assert reads("/readouter/n", sent_back(sets("/sealouter/n", ""))) == "n: v"
+    }
+}
+
+test "keys are long enough" {
+    assert (try Key.from_bytes("short")).is_err() && (try Key.derive_from("short")).is_err()
+    assert (Key.from_bytes(test_key().master())?).bytes == test_key().bytes
+}
+
+test "a store keeps a typed value in a cookie" {
+    provide { Oven } {
+        let first = baked("/count/visits", "")
+        assert first.0 == "1"
+        let second = baked("/count/visits", sent_back(first.1[0]))
+        assert second.0 == "2" && reads("/signed/visits", sent_back(second.1[0])) == "visits: 2"
+        // A cookie that isn't signed counts for nothing.
+        assert reads("/count/visits", "visits=41") == "1"
+        assert reads("/peek/n", "") == "absent" && reads("/peek/n", "n=7") == "7" && reads("/peek/n", "n=x") == "malformed"
+        assert reads("/or/n", "n=x") == "9" && reads("/or/n", "n=7") == "7"
+        // Nothing is sent before `commit`.
+        assert baked("/idle/n", "n=1").1.is_empty()
+        assert sets("/drop/n", "n=1").starts_with("n=; Max-Age=0")
+    }
+}
+
+test "cookies go out with every answer, but not with one that was sent on" {
+    provide { Oven } {
+        for (what, status) in [("fine", 200u16), ("moved", 303), ("broken", 500)] {
+            let res = ask(http.TestReq.get("/page/$what"))
+            assert res.status == status
+            assert res.headers_all("Set-Cookie") == ["seen=yes"]
+            assert !res.has_header(PAGE_MARK)
+        }
+        // The page it goes to starts with the cookies the browser sent.
+        let on = ask(http.TestReq.get("/page/sent-on"))
+        assert on.status == 200 && (on.body_text() ?? "") == "none" && !on.has_header("Set-Cookie")
+        let call = ask(http.TestReq.post("/call").header("x-topcoat-runtime", "true").header("Content-Type", "application/json").body_text("[]"))
+        assert call.status == 200 && (call.body_text() ?? "") == "7" && call.headers_all("Set-Cookie") == ["called=1"]
+    }
+}
+
+/// A computer that has run out of randomness.
+priv layer Dry: std.sys.Random { fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } } }
+test "nothing is sent unencrypted when encrypting it fails" {
+    provide { std.sys.Stdio.Capture, Dry, std.sys.Clock.Fixed, SessionOptions.Usual, Baker } {
+        let res = ask(http.TestReq.get("/seal/n"))
+        assert res.status == 500 && !res.has_header("Set-Cookie")
+        let start = ask(http.TestReq.get("/start/x"))
+        assert (start.body_text() ?? "").starts_with("failed") && !start.has_header("Set-Cookie")
+    }
+}
+
+test "a session lasts as long as its cookie" {
+    provide { Oven } {
+        let (told, sent) = baked("/start/x", "")
+        let parts = told.split(" ")
+        assert parts[0].len() == 64 && parts[1] == "2592000" && parts[2] == "true"
+        assert sent.len() == 1 && sent[0].starts_with("__Host-session=") && sent[0].ends_with("%3D; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=2592000")
+        let cookie = sent_back(sent[0])
+        assert reads("/hash/x", cookie) == parts[0]
+        // Neither the token nor another session's hash is told to anyone.
+        assert !cookie.contains(parts[0]) && baked("/start/x", cookie).0 != told
+        assert baked("/refresh/x", cookie) == (parts[0].clone(), sent.clone())
+        let (turned, fresh) = baked("/rotate/x", cookie)
+        let now = turned.split(" ")
+        assert now[0] == parts[0] && now[1] != parts[0] && now[2] == "true" && reads("/hash/x", sent_back(fresh[0])) == now[1]
+        assert baked("/stop/x", cookie) == ("true false", ["__Host-session=; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
+    }
+}
+
+test "a request without a good token has no session" {
+    provide { Oven } {
+        for cookie in ["", "session=x", "__Host-session=", "__Host-session=nope", "__Host-session=AAAA"] {
+            for case in ["hash", "refresh", "rotate"] { assert baked("/$case/x", cookie) == ("none", []) }
+            assert reads("/stop/x", cookie) == "false false"
+        }
+    }
+}
+
+test "a token reads back what it wrote, and hides itself" {
+    let t = Token.new([7; 32])
+    assert (Token.decode(t.encode())?).bytes == t.bytes && "$t" == "Token" && "${Cookie.new("a", "secret")}" == "Cookie(a)"
+    assert "${t.hash()}" == "${TokenHash { bytes: std.crypto.sha256([7u8; 32]) }}"
+    for n in [0u64, 31, 33] { let raw: Vec<u8> = Vec.filled<u8>(n, 0); assert (try Token.decode(std.enc.base64_str(raw, .Url))).is_err() }
+}
+
+test "an app can say how long sessions last and what the cookie is called" {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Clock.Fixed, SessionOptions.With("id", std.time.seconds(60)), Baker } {
+        let line = (ask(http.TestReq.get("/start/x")).header("Set-Cookie") ?? "").to_owned()
+        assert line.starts_with("__Host-id=") && line.ends_with("Max-Age=60")
+    }
+}

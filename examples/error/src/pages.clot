@@ -1,0 +1,23 @@
+namespace errordemo
+
+#[page("/admin")]
+fn admin() -> View fails { Error } { fail forbidden() }
+
+// The None becomes a 404, which the layout's error boundary catches.
+#[page("/posts/{post_id}")]
+fn post(post_id: u64) -> View fails { Error } {
+    let title = match post_id {
+        1 => "Hello Topcoat"
+        2 => "Error handling"
+        _ => fail not_found()
+    }
+
+    view! { <h1>(title)</h1> }
+}
+
+// A rewrite starts a new dispatch on the server without changing the browser's URL.
+#[page("/rewrite")]
+fn rewrite_page() -> View fails { Error } { fail rewrite(href!(rewritten)) }
+
+#[page("/rewritten")]
+fn rewritten() -> View { view! { <h1>"The rewrite target"</h1> } }

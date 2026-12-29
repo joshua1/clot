@@ -1,0 +1,118 @@
+namespace clotc
+
+/// Compiles one file and returns it and the app's file.
+priv fn both(src: str) -> (str, str) {
+    match compile([Source { path: "a.clot", text: "namespace app\n$src" }]) {
+        .Ok(files) => (files[0].text.clone(), files[1].text.clone())
+        .Err(problems) => ("${problems[0].line}:${problems[0].column} ${problems[0].message}", "")
+    }
+}
+priv fn explained(cases: Vec<(str, str)>) {
+    for (src, want) in cases {
+        let (got, _app) = both(src)
+        if !got.contains(want) { dbg((src.clone(), got.clone())) }
+        assert got.contains(want)
+    }
+}
+
+test "a route stays a plain function, with another that reads the request" {
+    let (page, app) = both("/// Changes one.\n#[route(PUT \"/api/items/{id}\")]\nfn change(id: u64, Json(item): Json<Item>, req: Request) -> (StatusCode, str) needs { Items } fails { Error, Lost } { fail not_found() }\n")
+    assert page.contains("fn change(id: u64, move clot_p1: clotweb.Json<Item>, req: http.Request) -> (clotweb.StatusCode, str) needs { Items } fails { clotweb.Error, Lost } { let clotweb.Json { value: item } = move clot_p1;")
+    assert page.contains("fail clotweb.not_found()")
+    assert page.contains("pub fn clot_route0(clot_req: http.Request) -> http.Response needs { Items } fails { clotweb.Error, Lost } {")
+    assert page.contains("let clot_a0: u64 = clotweb.path_value<u64>(clot_req, 0) ?? fail clotweb.bad_request(")
+    assert page.contains("let clot_a1: clotweb.Json<Item> = clotweb.taken<clotweb.Json<Item>>(clot_req)?")
+    assert page.contains("clotweb.respond(change(clot_a0, move clot_a1, clot_req)?)")
+    assert app.contains("clotweb.Endpoint { method: .Put, pattern: \"/api/items/{id}\" }")
+    assert app.contains("0 => .Reply(try { app.clot_route0(req)? } catch { clotweb.Error { status, message, headers } => fail clotweb.Error { status, message, headers }, _ => fail clotweb.broken(\"app.Lost\") })")
+    // A mistake of the app's own is a 500, and one with an answer of its own is that answer.
+    assert app.contains("clotweb.Error { status, message, headers } => .Reply(")
+    assert app.contains("needs { app.Items }")
+}
+test "one-value structs of other packages are written as clot's own" {
+    let (page, _app) = both("#[route(POST \"/a\")]\nfn a(datastar.Signals(count): datastar.Signals<Count>) -> (htmx.HxRetarget, htmx.HxReswap, str) {\n    let one = Option.Some(htmx.HxRefresh(true))\n    (htmx.HxRetarget(\"#a\"), htmx.HxReswap(htmx.SwapOption.OuterHtml), \"x\")\n}\n")
+    assert page.contains("fn a(move clot_p0: datastar.Signals<Count>) -> (htmx.HxRetarget, htmx.HxReswap, str) { let datastar.Signals { value: count } = move clot_p0;")
+    assert page.contains("let one = Option.Some(htmx.HxRefresh { value: true })")
+    assert page.contains("(htmx.HxRetarget { value: \"#a\" }, htmx.HxReswap { value: htmx.SwapOption.OuterHtml }, \"x\")")
+}
+test "a route names its methods, its limit and who may send to it" {
+    let (_p, several) = both("#[route([PUT, PATCH] \"/a\", with(BodyLimit.max(10)), with(OriginPolicy.dangerous_disable()))]\nfn a() {}\n")
+    assert several.contains("{ method: .Put, pattern: \"/a\", limit: clotweb.BodyLimit.max(10), origins: clotweb.OriginPolicy.dangerous_disable() }")
+    assert several.contains("0 | 1 => .Reply(app.clot_route0(req)?)")
+    // `*` leaves out what is answered there already, whatever the parts are called.
+    let (_q, rest) = both("#[route(* \"/a/{x}\")]\nfn a() {}\n#[route(POST \"/a/{y}\")]\nfn b() {}\n#[page(\"/a/{z}\")]\nfn c() -> View { view! { x } }\n")
+    for m in ["Put", "Delete", "Patch", "Options"] { assert rest.contains("method: .$m, pattern: \"/a/{x}\"") }
+    assert !rest.contains("method: .Get")
+    assert rest.split("method: .Post").len() == 2
+    // The page there is asked for again with POST too.
+    assert rest.contains("method: .Post, pattern: \"/a/{y}\", page: .Some(0)")
+}
+test "pages and layouts take values from the address and the query" {
+    let (page, app) = both("#[query_params(error = redirect(\"?\"))]\nstruct Q { n: Option<u32> }\n#[query_params]\nstruct R { m: u32 }\n#[layout]\nfn frame(slot: Slot, req: Request) -> View { view! { (slot) } }\n#[page(\"/a/{id}/{*rest}\")]\nfn a(q: Q, r: R, rest: Vec<str>, #[path_param(error = not_found)] id: u32) -> View { view! { x } }\n#[page(\"/b\")]\nfn b() -> View { view! { x } }\n")
+    assert page.contains("@derive(http.Query)")
+    assert page.contains("clotweb.query_value<Q>(clot_req) ?? fail clotweb.redirect(\"?\")")
+    assert page.contains("clotweb.query_value<R>(clot_req)?")
+    assert page.contains("clotweb.path_rest(clot_req, 1)")
+    assert page.contains("clotweb.path_value<u32>(clot_req, 0) ?? fail clotweb.not_found()")
+    assert app.contains("clotweb.Route { pattern: \"/a/{id}/*rest\", id: 0 }")
+    assert app.contains("app.clot_layout5(mut clot_o, req, { mut clot_o => app.clot_page")
+}
+test "a page takes a form from the query" {
+    let (page, _app) = both("#[page(\"/greet\")]\nfn greet(Form(input): Form<Greeting>) -> View { view! { (input.name) } }\n")
+    assert page.contains("let clot_a0: clotweb.Form<Greeting> = clotweb.taken<clotweb.Form<Greeting>>(clotweb.as_get(clot_req))?")
+    assert page.contains("let clotweb.Form { value: input } = move clot_p0")
+    let (perhaps, _b) = both("#[page(\"/greet\")]\nfn greet(input: Option<Form<Greeting>>) -> View { view! { (input.is_some()) } }\n")
+    assert perhaps.contains("clotweb.taken<Option<clotweb.Form<Greeting>>>(clotweb.as_get(clot_req))?")
+}
+test "a part of the address can be an f64" {
+    let (page, _app) = both("#[page(\"/at/{lat}\")]\nfn at(lat: f64) -> View { view! { (lat) } }\n")
+    assert page.contains("let clot_a0: f64 = clotweb.path_number(clot_req, 0) ?? fail clotweb.bad_request(")
+}
+test "routes used wrongly are explained" {
+    explained([
+        ("#[route(\"/a\")]\nfn a() {}\n", "starts with its method"),
+        ("#[route(FETCH \"/a\")]\nfn a() {}\n", "starts with its method"),
+        ("#[route(GET)]\nfn a() {}\n", "give the route its address"),
+        ("#[route(GET \"a\")]\nfn a() {}\n", "starts with `/`"),
+        ("#[route(GET \"/a\", limit(3))]\nfn a() {}\n", "only be `with(...)`"),
+        ("#[route(GET \"/a\", with(3))]\nfn a() {}\n", "`OriginPolicy`, a `BodyLimit`, `WebSocketUpgrade.protocols([...])` or"),
+        ("#[route(GET \"/a\")]\nfn a(id: u64) {}\n", "isn't part of the address `/a`"),
+        ("#[route(GET \"/a\")]\nfn a(#[path_param(error = not_found)] q: Json<Q>) {}\n", "`#[path_param]` doesn't fit"),
+        ("#[route(GET \"/a\")]\nfn a() {}\n#[route([POST, GET] \"/a\")]\nfn b() {}\n", "already answers GET"),
+        ("#[layout(\"/a\")]\nfn a(slot: Slot) -> View { view! { (slot) } }\n#[layout(\"/a\")]\nfn b(slot: Slot) -> View { view! { (slot) } }\n", "`/a` already has a layout"),
+        ("#[page(\"/a/{x}\")]\nfn a() -> View { view! { x } }\n#[route(GET \"/a/{y}\")]\nfn b() {}\n", "already answers GET"),
+        ("#[component]\nfn c() -> View { view! { suspense(fallback: \"..\", d()) } }\n#[component]\nfn d() -> View { view! { x } }\n#[route(GET \"/a\")]\nfn a() -> View { view! { c() } }\n", "can use `suspense`"),
+        ("#[page(\"/a\")]\nfn a(Json(q): Json<Q>) -> View { view! { x } }\n", "without a body"),
+        ("#[page(\"/a\")]\nfn a(n: u32) -> View { view! { x } }\n", "`#[query_params]`"),
+        ("fn not_found() {}\n", "a name of clot's own"),
+        ("struct Json { a: u8 }\n", "a name of clot's own"),
+        ("#[query_params(error = x, other = y)]\nstruct Q { n: u32 }\n", "this attribute takes"),
+    ])
+    // Another namespace's names are its own.
+    assert both("fn other.not_found() {}\n").0.contains("fn other.not_found() {}")
+}
+test "an `#[rpc]` layer is served, with an observer and websites of its own" {
+    let layer = "layer Api: rpc.App needs { Todos } { fn routes() {} }\n"
+    let (_p, app) = both("#[rpc]\npub $layer")
+    assert app.contains("fn mounts() -> Vec<clotweb.Endpoint> fails { http.RouteConflict } { provide { app.Api } { clotrpc.routes(false)? } }")
+    assert app.contains("provide { app.Api, rpc.Observer.Stderr } { provide { rpc.Http } { clotrpc.serve(meta, mut req, body) } }")
+    assert app.contains("needs { app.Todos, std.sys.Stdio }")
+    let (_q, own) = both("#[rpc(observer = Audit, origins = [\"https://a.example\"])]\npub $layer\npub layer Audit: rpc.Observer needs { Log } { fn on_error(_e: rpc.ErrorEvent) {} }\n")
+    assert own.contains("clotrpc.routes(true)")
+    assert own.contains("provide { app.Api, app.Audit } { provide { rpc.Http.Cors([\"https://a.example\"]) } {")
+    assert own.contains("app.Log")
+    explained([("#[rpc(watch = X)]\npub $layer", "this attribute takes")])
+}
+
+test "the terminal is told what failed" {
+    let (_p, app) = both("#[route(GET \"/a\")]\nfn a() -> str needs { sql.Db } fails { sql.Error } { x() }\n#[route(GET \"/b\")]\nfn b() -> str fails { std.sys.IoError, Lost } { x() }\n#[page(\"/\")]\nfn home() -> View fails { sql.Error } { view! { x } }\n")
+    // One that can say more does, when it's the only one left; the others are named.
+    assert app.contains("app.clot_route0(req)? } catch { clotweb.Error { status, message, headers } => fail clotweb.Error { status, message, headers }, clot_e => fail clotweb.broken(\"sql.$$clot_e\") }")
+    assert app.contains("_ => fail clotweb.broken(\"std.sys.IoError or app.Lost\") }")
+    assert app.contains("0 => { try { app.home(mut clot_o)? } catch { clot_e => fail clotweb.broken(\"sql.$$clot_e\") }; }")
+}
+test "what fails in an `error_boundary` is told too" {
+    let (page, _app) = both("#[component]\nfn rows() -> View fails { sql.Error } { view! { x } }\n#[page(\"/\")]\nfn home() -> View { view! { error_boundary(fallback: |e| view! { \"no\" }, rows()) } }\n")
+    if !page.contains("clotweb.broken(") { dbg(page.clone()) }
+    assert page.contains("try { app.rows(mut clot_o)? } catch { clot_e => fail clotweb.broken(\"sql.$$clot_e\") }; ")
+}

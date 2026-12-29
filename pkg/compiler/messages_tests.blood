@@ -1,0 +1,108 @@
+namespace clotc
+
+/// The Fluent files of an app whose path is `src/l10n/{locale}.ftl`.
+priv fn ftl(files: Vec<(str, str)>) -> Messages {
+    Messages { path: "src/l10n/{locale}.ftl", files: files.map { f => MessageFile { path: "src/l10n/${f.0}.ftl", locale: f.0.clone(), text: f.1.clone() } } }
+}
+priv const TITLES: Vec<(str, str)> = [("de", "title = Hallo\nsearch = Suche\n    .placeholder = Suchen"), ("en", "title = Hi\nsearch = Search\n    .placeholder = Find")]
+priv const SAYS: str = "messages!(\"./l10n/{locale}.ftl\")"
+/// What is made of these files, whose lines end with `|`, or what is wrong with them.
+priv fn with_texts(files: Vec<(str, str)>, texts: Vec<Messages>) -> Vec<str> {
+    let all = files.map { f => Source { path: f.0.clone(), text: "namespace ${f.0.replace(".clot", "").replace("/", ".")}\n${f.1.replace("|", "\n")}\n" } }
+    match compile(all, Extras { messages: texts.clone() }) {
+        .Ok(made) => made.map { m => m.text.clone() }
+        .Err(problems) => ["${problems[0].path}:${problems[0].line}:${problems[0].column} ${problems[0].message}"]
+    }
+}
+/// The code of one `t!`, or of whatever else stands in a page.
+priv fn t_code(what: str) -> str {
+    let made = with_texts([("app.clot", "$SAYS|fn f(name: str, n: u64) -> str needs { l10n.Here } {|$what|}")], [ftl(TITLES)])
+    let lines = made[0].split("\n")
+    if made.len() == 1 { made[0].clone() } else { lines[3].trim().clone() }
+}
+priv fn path_problem(path: str) -> str { with_texts([("app.clot", "messages!($path)")], [])[0].clone() }
+
+test "a path is cut into names, stars and the locale" {
+    assert path_parts("src/l10n/{locale}.ftl") == [.Name("src"), .Name("l10n"), .Locale { before: "", after: ".ftl" }]
+    assert path_parts("/a/**/app.{locale}/*.ftl") == [.Name(""), .Name("a"), .Folders, .Locale { before: "app.", after: "" }, .Wild("*.ftl")]
+}
+test "what is asked of whoever finds the files" {
+    let w = wanted([Source { path: "app.clot", text: "namespace app\n$SAYS\n// messages!(\"./no/{locale}.ftl\")\n" }, Source { path: "app/admin.clot", text: "namespace app.admin\nmessages!(pub \"{mod}/{locale}/*.ftl\")\n" }])
+    assert w.messages == ["src/l10n/{locale}.ftl", "src/app/admin/{locale}/*.ftl"]
+}
+test "a path that can't work is explained" {
+    for (path, why) in [
+        ("\"./l10n/en.ftl\"", "app.clot:2:11 I expected `{locale}` in the path"), ("\"./{locale}/{locale}.ftl\"", "can have only one `{locale}`"), ("PATH", "write the path as text")
+        ("\"./{locale}/a?.ftl\"", "don't work in this path"), ("\"./a**/{locale}.ftl\"", "write it between slashes"), ("\"./*{locale}.ftl\"", "can't be in the same part"), ("\"./{lang}/{locale}.ftl\"", "braces are only for")
+        ("\"https://a.b/{locale}.ftl\"", "files on this machine"), ("\"./{locale}.ftl\", 1", "takes a path and nothing else"), ("\"./{locale}.ftl\"", "no files match `./{locale}.ftl`")
+    ] { assert path_problem(path).contains(why) }
+}
+test "mistakes in the files stand at the macro" {
+    let bad = with_texts([("app.clot", SAYS)], [ftl([("en", "title = Hi\nno = {\n")])])
+    assert bad[0].starts_with("app.clot:2:11 src/l10n/en.ftl:")
+    assert with_texts([("app.clot", SAYS)], [ftl([("english_", "a = b")])])[0].contains("`english_` in `src/l10n/english_.ftl` isn't a locale")
+    assert with_texts([("app.clot", SAYS)], [ftl([("DE", "a = b"), ("de", "a = b")])])[0].contains("are for the same locale. Use one spelling")
+    assert with_texts([("app.clot", SAYS)], [ftl([("de", "a = b\na = c")])])[0].contains("`a` is defined twice in `src/l10n/de.ftl`")
+    let split = Messages { path: "src/l10n/{locale}.ftl", files: [MessageFile { path: "1.ftl", locale: "de", text: "a = b" }, MessageFile { path: "2.ftl", locale: "de", text: "a = c" }] }
+    assert with_texts([("app.clot", SAYS)], [split])[0].contains("`a` is defined in both `1.ftl` and `2.ftl`")
+}
+
+test "a translation is its text, unless what follows asks for more" {
+    assert t_code("t!(title)") == "l10n.Translation.clot_new(app.CLOT_MESSAGES, \"title\", []).resolve()"
+    assert t_code("t!(search.placeholder)") == "l10n.Translation.clot_new(app.CLOT_MESSAGES, \"search.placeholder\", []).resolve()"
+    assert t_code("t!(\"search.placeholder\").translation()") == "l10n.Translation.clot_new(app.CLOT_MESSAGES, \"search.placeholder\", []).translation()"
+    assert t_code("t!(title).resolve_in(name)").ends_with("[]).resolve_in(name)")
+    assert t_code("t!(title).len()").ends_with(".resolve().len()")
+}
+test "a formatter's spaces in a key are fine" {
+    assert t_code("t!(search\n    .placeholder)").contains("\"search.placeholder\"") && t_code("t!( search - a . b )").contains("\"search-a.b\"")
+}
+test "arguments have names, and bare numbers a type" {
+    assert t_code("t!(title, name)").contains("[l10n.arg(\"name\", name)]")
+    assert t_code("t!(title, name: \"a, b\", n: 1, half: 0.5, less: -2, \"the-n\": n + 1,)").contains("[l10n.arg(\"name\", \"a, b\"), l10n.arg(\"n\", 1i64), l10n.arg(\"half\", 0.5f64), l10n.arg(\"less\", -2i64), l10n.arg(\"the-n\", n + 1)]")
+    // There can be another one inside.
+    assert t_code("t!(title, name: t!(search))").contains("l10n.arg(\"name\", l10n.Translation.clot_new(app.CLOT_MESSAGES, \"search\", []).resolve())]).resolve()")
+}
+test "a wrong `t!` is explained" {
+    for (what, why) in [
+        ("t!()", "write the name of a message"), ("t!(1)", "write the name of a message"), ("t!(\"a.b.c\")", "or of one of its attributes"), ("t!(title, 5)", "write an argument with the name"), ("t!(title, name: )", "I expected a value for `name`")
+        ("t!(title, name, name: 1)", "the argument `name` is here twice"), ("t!(title, the-name)", "write this as `the-name: value`"), ("t!(title name)", "I expected a comma here"), ("t!", "needs brackets")
+    ] { let said = t_code(what); assert said.starts_with("app.clot:4:") && said.contains(why) }
+}
+test "locales are checked when the app is built" {
+    assert t_code("locale!(\"de-ch\")") == "l10n.Locale.clot_known(\"de-CH\")"
+    assert t_code("locale!(\"d\")").contains("`d` isn't a locale") && t_code("locale!(name)").contains("write the locale as text") && t_code("locale!(\"de\", 1)").contains("nothing else")
+    for all in ["t.locales()", "t::locales()"] { assert t_code(all) == "l10n.clot_locales(app.CLOT_MESSAGES)" }
+}
+
+/// Which messages the `t!(title)` of a file means.
+priv fn meant(files: Vec<(str, str)>, which: u64) -> str {
+    let made = with_texts(files, [ftl(TITLES)])
+    if made.len() == 1 { return made[0].clone() }
+    let parts = made[which].split("clot_new(")
+    if parts.len() < 2 { "" } else { parts[1].split(",")[0].clone() }
+}
+test "a module's `t!` uses its own messages or those above it" {
+    let one = "fn f() -> str needs { l10n.Here } { t!(title) }"
+    assert meant([("app.clot", SAYS), ("app/a.clot", one.clone())], 1) == "app.CLOT_MESSAGES"
+    assert meant([("app.clot", SAYS), ("app/a.clot", "messages!(\"../l10n/{locale}.ftl\")|$one")], 1) == "app.a.CLOT_MESSAGES"
+    assert meant([("app.clot", SAYS), ("app/a.clot", SAYS.replace("./", "../")), ("app/a/b.clot", one.clone())], 2) == "app.a.CLOT_MESSAGES"
+    // One beside it only when it's named, and public, or when it's the only one there is.
+    let open = "messages!(pub \"../l10n/{locale}.ftl\")"
+    assert meant([("app/a.clot", open.clone()), ("app/b.clot", one.clone())], 1) == "app.a.CLOT_MESSAGES"
+    assert meant([("app/a.clot", SAYS.replace("./", "../")), ("app/b.clot", one.clone())], 1).contains("no module above this one has a `messages!`")
+    let named = one.replace("t!(", "a.t!(")
+    assert meant([("app.clot", SAYS), ("app/a.clot", open.clone()), ("app/b.clot", named.clone())], 2) == "app.a.CLOT_MESSAGES"
+    assert meant([("app.clot", SAYS), ("app/a.clot", SAYS.replace("./", "../")), ("app/b.clot", named.clone())], 2).contains("the messages of `a` are its own")
+    assert meant([("app.clot", SAYS), ("app/b.clot", named.clone())], 1).contains("the module `a` has no `messages!`")
+    assert meant([("app.clot", "messages!(pub(crate) \"./l10n/{locale}.ftl\")"), ("app/b.clot", one.replace("t!(", "crate.app.t!("))], 1) == "app.CLOT_MESSAGES"
+    assert meant([("app.clot", one.clone())], 0).contains("`t!` needs messages")
+}
+test "a module has one `messages!`, outside its functions" {
+    assert with_texts([("app.clot", "$SAYS|$SAYS")], [ftl(TITLES)])[0].starts_with("app.clot:3:1 a module can have only one")
+    assert with_texts([("app.clot", "fn f() { $SAYS }")], [ftl(TITLES)])[0].contains("goes outside functions")
+}
+test "layers aren't taken for values" {
+    let made = with_texts([("app.clot", "fn f(at: l10n.Locale) -> str { provide { l10n.In(at), b.C } { b.D(at); g() } }")], [])
+    assert made[0].contains("provide { l10n.In(at), b.C } { b.D { value: at }; g() }")
+}

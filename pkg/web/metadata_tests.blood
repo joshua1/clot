@@ -1,0 +1,87 @@
+namespace clotweb
+
+priv fn tags_of(at: str, move levels: Vec<Metadata>) -> str {
+    let o = Out.new(1024)
+    describe_at(mut o, at, move levels)
+    metadata_tags(mut o)
+    o.into_text()
+}
+priv fn page_of(move levels: Vec<Metadata>) -> PageMetadata {
+    let o = Out.new(64)
+    describe_at(mut o, "/teapot", move levels)
+    metadata(o)
+}
+priv const USUAL: str = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+priv const PLAIN_LINK: str = "<meta property=\"og:type\" content=\"website\">"
+priv const PLAIN_CARD: str = "<meta name=\"twitter:card\" content=\"summary\">"
+
+test "a page that says nothing still has a charset and a viewport" {
+    assert tags_of("/", []) == "$USUAL$PLAIN_LINK$PLAIN_CARD"
+    let o = Out.new(64)
+    metadata_tags(mut o)
+    assert o.into_text() == "$USUAL$PLAIN_LINK$PLAIN_CARD"
+    assert tags_of("/", [Metadata.new().no_viewport()]) == "<meta charset=\"utf-8\">$PLAIN_LINK$PLAIN_CARD"
+}
+test "every tag, in the order Topcoat writes them" {
+    let all = try { provide { std.sys.Stdio.Capture, BaseUrl.Is("https://acme.example") } {
+        tags_of("/teapot", [Metadata.new().title("Tea & <pots>").description("A \"sturdy\" pot & lid").canonical(Url.Current).theme_color("#0f766e")
+            .robots(Robots.new().index(false).follow(false))
+            .open_graph(OpenGraph.new().site_name("Acme").kind(.Article).image(Image.new("/pot.png").size(1200, 630).alt("A pot")).image("https://cdn.example/lid.png"))
+            .twitter(Twitter.new().site("@acme").creator("@potter"))])
+    } } catch { BadBaseUrl { why, .. } => why }
+    assert all == "$USUAL<title>Tea &amp; &lt;pots&gt;</title><meta name=\"description\" content=\"A &quot;sturdy&quot; pot &amp; lid\"><link rel=\"canonical\" href=\"https://acme.example/teapot\"><meta name=\"robots\" content=\"noindex, nofollow\"><meta name=\"theme-color\" content=\"#0f766e\"><meta property=\"og:type\" content=\"article\"><meta property=\"og:title\" content=\"Tea &amp; <pots>\"><meta property=\"og:description\" content=\"A &quot;sturdy&quot; pot &amp; lid\"><meta property=\"og:site_name\" content=\"Acme\"><meta property=\"og:url\" content=\"https://acme.example/teapot\"><meta property=\"og:image\" content=\"https://acme.example/pot.png\"><meta property=\"og:image:width\" content=\"1200\"><meta property=\"og:image:height\" content=\"630\"><meta property=\"og:image:alt\" content=\"A pot\"><meta property=\"og:image\" content=\"https://cdn.example/lid.png\"><meta name=\"twitter:card\" content=\"summary_large_image\"><meta name=\"twitter:site\" content=\"@acme\"><meta name=\"twitter:creator\" content=\"@potter\">"
+}
+test "each field comes from the closest level that says something about it" {
+    let page = page_of([Metadata.new().title("Teapot").no_description(), Metadata.new().title("Shop").description("Everything for tea.").theme_color("red"), Metadata.new().theme_color("blue")])
+    assert page.title() == .Some("Teapot") && page.description() == .None && page.theme_color() == .Some("red") && page.canonical() == .None
+    let both = page_of([Metadata.new().robots(Robots.new().follow(false)), Metadata.new().robots(Robots.new().index(false).follow(true))])
+    assert both.robots() == PageRobots { index: false, follow: false }
+    assert page.robots() == PageRobots { index: true, follow: true }
+    assert tags_of("/", [Metadata.new().robots(Robots.new().index(false))]).contains("content=\"noindex\"")
+    assert tags_of("/", [Metadata.new().robots(Robots.new().follow(false))]).contains("content=\"nofollow\"")
+}
+test "a second call keeps what it doesn't mention" {
+    let g = page_of([Metadata.new().open_graph(OpenGraph.new().site_name("Acme").title("Shop")).open_graph(OpenGraph.new().title("Teapot")).twitter(Twitter.new().site("@a")).twitter(Twitter.new().creator("@b"))])
+    assert g.open_graph().site_name == .Some("Acme") && g.open_graph().title == .Some("Teapot")
+    assert g.twitter().site == .Some("@a") && g.twitter().creator == .Some("@b")
+}
+test "a link shows the page's title, unless it has one of its own" {
+    let page = page_of([Metadata.new().title("Teapot").description("A sturdy teapot.").open_graph(OpenGraph.new().title("The best teapot"))])
+    assert page.open_graph().title == .Some("The best teapot") && page.open_graph().description == .Some("A sturdy teapot.") && page.open_graph().url == .None
+}
+priv fn pictures(p: PageMetadata) -> Vec<str> { p.open_graph().images.map { i => i.url.clone() } }
+priv fn outer_layout() -> Metadata needs { BaseUrl } { Metadata.new().canonical("/all").open_graph(OpenGraph.new().image("/acme.png")) }
+test "the pictures of a page replace those of its layouts" {
+    let made = try { provide { std.sys.Stdio.Capture, BaseUrl.Is("https://a.example/shop/") } {
+        let page = page_of([Metadata.new().open_graph(OpenGraph.new().image("/teapot.png").image(Url.Current)), outer_layout()])
+        assert pictures(page) == ["https://a.example/shop/teapot.png", "https://a.example/shop/teapot"]
+        assert page.open_graph().url == .Some("https://a.example/shop/all") && page.twitter().card == .SummaryLargeImage
+        let none = page_of([Metadata.new().no_canonical().open_graph(OpenGraph.new().no_images()), outer_layout()])
+        assert pictures(none).is_empty() && none.open_graph().url == .None && none.twitter().card == .Summary
+        let small = page_of([Metadata.new().twitter(Twitter.new().card(.Summary)), outer_layout()])
+        assert small.twitter().card == .Summary
+        page_of([Metadata.new().canonical(Href.clot_to("/posts/").clot_part("a b"))]).canonical() ?? ""
+    } } catch { BadBaseUrl { why, .. } => why }
+    assert made == "https://a.example/shop/posts/a%20b"
+}
+priv fn based(url: str) -> str needs { std.sys.Stdio } { try { provide { BaseUrl.Is(url) } { "${BaseUrl.as_str()} ${BaseUrl.join("/")} ${BaseUrl.join("/a?b=1")} ${BaseUrl.join("a")}" } } catch { BadBaseUrl { why, .. } => why } }
+test "a base address is a whole one" { provide { std.sys.Stdio.Capture } {
+    assert based("https://example.com") == "https://example.com https://example.com/ https://example.com/a?b=1 https://example.com/a"
+    assert based("HTTPS://example.com/").starts_with("https://example.com ") && based("http://localhost:3000/a/b/").starts_with("http://localhost:3000/a/b ")
+    for (bad, why) in [
+        ("example.com", "must be whole"), ("/app", "must be whole"), ("ftp://example.com", "must start with"), ("https://example.com?page=1", "has a query"),
+        ("https://example.com#top", "has a fragment"), ("https://exa mple.com", "no address can have"), ("https://", "has no host"), ("https:///x", "has no host"), ("https://a\"b", "no address can have"),
+    ] { assert based(bad).contains(why) }
+    // A program that stops only gives the name of its failure.
+    assert std.sys.Stdio.Capture.stderr_text()?.contains("clot: the base URL `example.com` must be whole, like `https://example.com`\n")
+} }
+test "what is written later still knows the page" {
+    let o = Out.new(64)
+    describe_at(mut o, "/", [Metadata.new().title("Teapot")])
+    suspense(mut o, 1, 0, "", { mut _o => })
+    assert o.jobs[0].page is .Some(p) && p.title() == .Some("Teapot")
+    let inner = Out.inside(o)
+    assert metadata(inner).title() == .Some("Teapot")
+    o.restart()
+    assert metadata(o).title() == .None
+}

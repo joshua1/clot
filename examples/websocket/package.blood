@@ -1,0 +1,9 @@
+/// Topcoat's `websocket` example: a WebSocket that sends back what it gets.
+Package {
+    name: "websocketdemo"
+    entry: "websocketdemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

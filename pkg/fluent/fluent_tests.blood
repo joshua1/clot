@@ -1,0 +1,93 @@
+namespace fluent_tests
+
+// The tests of tags follow those of Topcoat's l10n crate (locale.rs, langid.rs and lookup.rs).
+
+fn tag(text: str) -> fluent.Tag { (try fluent.Tag.parse(text)).ok() ?? fluent.Tag.unknown() }
+fn same(got: str, want: str) { if got != want { dbg(got.clone()); dbg(want.clone()) }; assert got == want }
+
+test "a tag has a language, a script, a country and variants" {
+    let t = tag("zh-Hant-TW-posix")
+    assert t.language == "zh" && t.script == .Some("Hant") && t.country == .Some("TW") && t.variants == ["posix"]
+    assert tag("en").script is .None && tag("en-Latn").country is .None && tag("de-1996").country is .None
+    assert tag("es-419").country == .Some("419")
+}
+test "a tag is written the usual way" {
+    for text in ["en", "en-US-u-ca-buddhist", "de-CH-1901-u-co-phonebk", "en-t-de-h0-hybrid", "en-a-bar-u-ca-gregory-x-foo", "sl-1994-rozaj"] { same("${tag(text)}", text) }
+    same("${tag("EN-us-U-HC-H23-CA-Buddhist")}", "en-US-u-ca-buddhist-hc-h23")
+    same("${tag("ZH-hant-tw")}", "zh-Hant-TW")
+    same("${tag("sl-rozaj-1994")}", "sl-1994-rozaj")
+}
+test "what isn't a tag is refused" {
+    for text in ["", "-US", "en-", "en--US", "en-US-Latn", "en-US-DE", "en-Ü", "1en", "en-u", "en-u-ca-buddhist-u-hc-h23", "en-x", "en_US"] {
+        let read: Result<fluent.Tag, fluent.BadTag> = try fluent.Tag.parse(text)
+        if read.is_ok() { dbg(text.clone()) }
+        assert read.is_err()
+    }
+}
+test "names that are no longer used are replaced" {
+    same("${tag("iw").canonical()}", "he")
+    same("${tag("en-UK").canonical()}", "en-GB")
+    same("${tag("sh-RS").canonical()}", "sr-Latn-RS")
+    same("${tag("iw-u-ca-hebrew").canonical()}", "he-u-ca-hebrew")
+    for text in ["en-US", "zh-Hant-TW", "de-CH-1901", "und"] { same("${tag(text).canonical()}", text) }
+}
+test "the likely script and country" {
+    same("${tag("en").likely()}", "en-Latn-US")
+    same("${tag("zh-TW").likely()}", "zh-Hant-TW")
+    same("${tag("sr-Latn").likely()}", "sr-Latn-RS")
+    same("${tag("en-GB").likely()}", "en-Latn-GB")
+}
+test "languages that are written from right to left" {
+    for text in ["ar", "he", "fa-IR", "ur", "az-Arab"] { assert tag(text).right_to_left() }
+    for text in ["en", "ja", "az", "az-Latn", "und"] { assert !tag(text).right_to_left() }
+}
+test "a locale's relatives, the nearest first" {
+    same(std.text.join(tag("en-AU").chain(), " "), "en-AU en-001 en")
+    same(std.text.join(tag("es-MX").chain(), " "), "es-MX es-419 es")
+    same(std.text.join(tag("zh-TW").chain(), " "), "zh-TW zh-Hant")
+    same(tag("zh-Hans").form(), "zh")
+}
+
+fn first_problem(text: str) -> str { let f = fluent.parse(text); if f.problems.is_empty() { "none" } else { let at = f.position(f.problems[0].at); "${at.0}:${at.1} ${f.problems[0].why}" } }
+fn words(e: fluent.Element) -> str { match e { .Words { text } => text.clone(), .Place { .. } => "{}" } }
+fn pattern_of(text: str) -> str {
+    let f = fluent.parse(text)
+    if f.entries.is_empty() { return "no entry" }
+    let out = ""
+    if f.entries[0].value is .Some(v) { for e in v { out.push(words(e)) } }
+    out
+}
+test "messages, terms and attributes" {
+    let f = fluent.parse("# A note\nhello = Hello\n\n-brand = Clot\n    .short = C\nsearch =\n    .placeholder = Search\n    .title = Find\n")
+    assert f.problems.is_empty() && f.entries.len() == 3
+    same(f.entries[1].name, "-brand")
+    assert f.entries[2].value is .None && f.entries[2].attributes.len() == 2
+    same(f.entries[2].attributes[1].name, "title")
+}
+test "the spaces that all lines start with aren't part of the text" {
+    same(pattern_of("a =\n    one\n      two\n\n    three   \n\n"), "one\n  two\n\nthree")
+    same(pattern_of("a = one\n    two\n"), "one\ntwo")
+    same(pattern_of("a = one\r\n    two\r\n"), "one\ntwo")
+    same(pattern_of("a = { $$x } and\n   more\n"), "{} and\nmore")
+}
+test "a mistake says where it is" {
+    same(first_problem("good = yes\nbad = {\n"), "3:1 Expected an inline expression")
+    same(first_problem("empty =\n"), "1:1 Expected a message field for \"empty\"")
+    same(first_problem("a = { \"x }\n"), "1:11 Unterminated string literal")
+    same(first_problem("a = { $$n ->\n   [one] One\n}\n"), "3:1 The select expression must have a default variant")
+    same(first_problem("a = } \n"), "1:5 Unbalanced closing brace")
+    same(first_problem("ä = b\n"), "1:1 Expected one of \"a-zA-Z\"")
+}
+test "what follows a mistake is still read" {
+    let f = fluent.parse("bad = }\ngood = yes\n")
+    assert f.problems.len() == 1 && f.entries.len() == 1
+    same(f.entries[0].name, "good")
+}
+test "names that are defined twice" {
+    let l = fluent.Locale { tag: tag("en"), files: [fluent.parse("a = 1\nb = 2\n"), fluent.parse("c = 3\na = 4\n")] }
+    let twice = l.twice()
+    assert twice.len() == 1 && twice[0].name == "a" && twice[0].first == 0 && twice[0].second == 1
+}
+test "numbers in base 64" {
+    for n in [0u64, 1, 63, 64, 4095, 262143] { let s = ""; fluent.push_number(mut s, n, 3); assert s.len() == 3 && fluent.number_at(s, 0, 3) == n }
+}

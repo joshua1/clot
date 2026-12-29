@@ -1,0 +1,85 @@
+namespace admin.components
+
+/// How far apart the values are, in the units of the SVG.
+const STEP: u64 = 10
+
+/// Draws a line with the area below it filled. The values go from oldest to newest, and the chart's height
+/// from the smallest to the largest. It fills its parent and has the color of its text. Extra `attrs` go on
+/// the SVG.
+#[component]
+pub fn line_chart(values: Vec<i64>, #[default] mut attrs: Attributes) -> View {
+    let fill_id = element_id()
+    let (min, max) = extremes(values)
+    let width = std.num.max(values.len(), 1) * STEP - STEP
+    let points: Vec<str> = []
+    for i in 0..values.len() {
+        // Leaves room for the line's own width, so that the SVG doesn't cut it off.
+        let height = if max == min { 40 } else { 10 + (values[i] - min) * 80 / (max - min) }
+        points.push("${i * STEP},${100 - height}")
+    }
+    let line = std.text.join(points, " L")
+
+    view! {
+        <svg
+            viewBox=("0 0 $width 100")
+            preserveAspectRatio="none"
+            class=(class!("size-full", attrs.remove("class")))
+            aria-hidden="true"
+            (attrs)
+        >
+            <defs>
+                <linearGradient id=(fill_id) x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0" stop-color="currentColor" stop-opacity="0.3"></stop>
+                    <stop offset="1" stop-color="currentColor" stop-opacity="0"></stop>
+                </linearGradient>
+            </defs>
+            <path d=("M0,100 L$line L$width,100 Z") fill=("url(#$fill_id)")></path>
+            <path
+                d=("M$line")
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linejoin="round"
+                vector-effect="non-scaling-stroke"
+            ></path>
+        </svg>
+    }
+}
+
+/// Draws bars from zero, from oldest to newest, and the last one stands out. It fills its parent and has the
+/// color of its text. Extra `attrs` go on the SVG.
+#[component]
+pub fn bar_chart(values: Vec<i64>, #[default] mut attrs: Attributes) -> View {
+    let (_, largest) = extremes(values)
+    let max = std.num.max(largest, 1)
+    let width = values.len() * STEP
+
+    view! {
+        <svg
+            viewBox=("0 0 $width 100")
+            preserveAspectRatio="none"
+            class=(class!("size-full", attrs.remove("class")))
+            aria-hidden="true"
+            (attrs)
+        >
+            for i in 0..values.len() {
+                let height = values[i] * 90 / max
+                <rect
+                    x=(i * STEP + 1)
+                    y=(100 - height)
+                    width=(STEP - 2)
+                    height=(height)
+                    fill="currentColor"
+                    class=(if i + 1 == values.len() { "" } else { "opacity-40" })
+                ></rect>
+            }
+        </svg>
+    }
+}
+
+fn extremes(values: Vec<i64>) -> (i64, i64) {
+    if values.is_empty() { return (0, 0) }
+    let (min, max) = (values[0], values[0])
+    for value in values { min = std.num.min(min, value); max = std.num.max(max, value) }
+    (min, max)
+}

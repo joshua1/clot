@@ -1,0 +1,9 @@
+/// Topcoat's `error` example: pages for errors, and an address answered by another.
+Package {
+    name: "errordemo"
+    entry: "errordemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

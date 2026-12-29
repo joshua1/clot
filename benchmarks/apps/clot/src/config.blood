@@ -1,0 +1,22 @@
+namespace harbor
+
+/// Server settings from the benchmark's environment variables. `PORT` is read by `clotweb.start` itself.
+pub struct Config {
+    pub data_dir: str
+    /// Processor cores to use at most, or 0 for all of them.
+    pub threads: u64
+    /// Compress answers as clot does by default.
+    pub compression: bool
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { BadData } {
+    let threads = if std.sys.Env.var("BENCH_THREADS") is .Some(value) {
+        std.num.parse_u64(value) catch { _ => fail BadData { why: "invalid BENCH_THREADS \"$value\"" } }
+    } else { 0 }
+    let compression = match std.sys.Env.var("BENCH_COMPRESSION") ?? "off" {
+        "off" => false
+        "on" => true
+        value => fail BadData { why: "invalid BENCH_COMPRESSION \"$value\"" }
+    }
+    Config { data_dir: std.sys.Env.var("BENCH_DATA_DIR") ?? "../../data", threads, compression }
+}

@@ -1,0 +1,5 @@
+namespace modulesdemo.api.health
+
+// Routes have the address of their file too: app/api/health.clot -> GET /api/health.
+#[route(GET)]
+fn health() -> str { "ok" }

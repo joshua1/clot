@@ -1,0 +1,127 @@
+namespace admin.components
+
+messages!("./l10n/{locale}.ftl")
+
+/// Which items of a list are on a page, and which pages there are.
+@derive(Copy, Eq, Show)
+pub struct ListPage {
+    pub count: u64,
+    /// The page being shown. The first is 1.
+    pub number: u64,
+    priv per_page: u64,
+}
+
+/// Page `number`, or the nearest there is. An empty list has one page. `per_page` can't be 0.
+pub fn ListPage.of(count: u64, per_page: u64, number: u64) -> ListPage {
+    let page = ListPage { count, number: 1, per_page }
+    page.number = std.num.clamp(number, 1, page.pages())
+    page
+}
+pub fn ListPage.pages(page: ListPage) -> u64 { std.num.max((page.count + page.per_page - 1) / page.per_page, 1) }
+/// Where the first item is in the list. Counts from 1.
+pub fn ListPage.first(page: ListPage) -> u64 { (page.number - 1) * page.per_page + 1 }
+/// Where the last item is in the list. Counts from 1, and is 0 for an empty list.
+pub fn ListPage.last(page: ListPage) -> u64 { std.num.min(page.number * page.per_page, page.count) }
+pub fn ListPage.items(page: ListPage) -> u64 { page.last() + 1 - page.first() }
+
+/// The pages to link to, with `None` where some are left out. Both ends and the neighbors of the page
+/// being shown are always there. Where only one would be left out, it's there too.
+fn ListPage.window(page: ListPage) -> Vec<Option<u64>> {
+    let pages = page.pages()
+    let window: Vec<Option<u64>> = []
+    for number in 1..=pages {
+        if page.shows(number) || page.shows(number - 1) && page.shows(number + 1) {
+            window.push(.Some(number))
+        } else if window[window.len() - 1] != .None {
+            window.push(.None)
+        }
+    }
+    window
+}
+fn ListPage.shows(page: ListPage, number: u64) -> bool {
+    number == 1 || number == page.pages() || number + 1 >= page.number && number <= page.number + 1
+}
+
+/// Shows which items these are, and links to the pages. A click only sets the `number` signal. The links
+/// have an address as well, which is `href` with the page, so that they can be opened in a new tab.
+#[component]
+pub fn list_pagination(page: ListPage, href: clotweb.Href, number: Signal<u64>) -> View needs { l10n.Here } {
+    let current = page.number
+    let pages = page.pages()
+    let previous = std.num.max(current, 2) - 1
+    let next = std.num.min(current + 1, pages)
+
+    view! {
+        <div class="flex flex-col items-center gap-3 px-6 py-3 sm:flex-row">
+            <p class="shrink-0 text-sm text-muted-foreground tabular-nums">
+                (t!(
+                    pagination_summary,
+                    first: page.first(),
+                    last: page.last(),
+                    count: page.count,
+                ))
+            </p>
+            // Takes away the padding of the last link, so that its arrow lines up with the table.
+            pagination(
+                attrs: attributes! { class="sm:-mr-3 sm:justify-end" },
+                pagination_content(
+                    pagination_item(
+                        pagination_previous(
+                            label: t!(pagination_previous),
+                            attrs: attributes! {
+                                href=(page_address(href, previous))
+                                aria-disabled=(then_some(current == 1, "true"))
+                                class=(class!(
+                                    "pointer-events-none opacity-50" if current == 1,
+                                ))
+                                @click=$(|e: Event| {
+                                    e.prevent_default()
+                                    number.set(previous)
+                                })
+                            }
+                        )
+                    )
+                    for shown in page.window() {
+                        pagination_item(
+                            attrs: attributes! { class="hidden sm:block" },
+                            if shown is .Some(shown) {
+                                pagination_link(
+                                    active: shown == current,
+                                    attrs: attributes! {
+                                        href=(page_address(href, shown))
+                                        @click=$(|e: Event| {
+                                            e.prevent_default()
+                                            number.set(shown)
+                                        })
+                                    },
+                                    (shown)
+                                )
+                            } else {
+                                pagination_ellipsis()
+                            }
+                        )
+                    }
+                    pagination_item(
+                        pagination_next(
+                            label: t!(pagination_next),
+                            attrs: attributes! {
+                                href=(page_address(href, next))
+                                aria-disabled=(then_some(current == pages, "true"))
+                                class=(class!(
+                                    "pointer-events-none opacity-50" if current == pages,
+                                ))
+                                @click=$(|e: Event| {
+                                    e.prevent_default()
+                                    number.set(next)
+                                })
+                            }
+                        )
+                    )
+                )
+            )
+        </div>
+    }
+}
+
+/// The first page needs no number.
+fn page_address(href: clotweb.Href, number: u64) -> clotweb.Href { if number > 1 { href.clone().with("page", number) } else { href.clone() } }

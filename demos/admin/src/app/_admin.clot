@@ -1,0 +1,287 @@
+// The `_admin` group has a layout of its own, and adds nothing to the address.
+namespace admin.shell
+
+messages!("{mod}/l10n/{locale}.ftl")
+
+/// An entry of the sidebar. Pages say where they belong, such as `#[layout(with(Section.Orders))]`.
+@derive(Copy, Eq)
+pub enum Section { Dashboard, Orders, Products, Customers }
+
+/// The sections as the sidebar has them.
+const SECTIONS: [Section; 4] = [Section.Dashboard, Section.Orders, Section.Products, Section.Customers]
+
+fn Section.label(section: Section) -> str needs { l10n.Here } {
+    match section {
+        .Dashboard => t!(nav_dashboard),
+        .Orders => t!(nav_orders),
+        .Products => t!(nav_products),
+        .Customers => t!(nav_customers),
+    }
+}
+
+fn Section.icon(section: Section) -> IconData {
+    match section {
+        .Dashboard => iconify_icon!("lucide:layout-dashboard"),
+        .Orders => iconify_icon!("lucide:shopping-cart"),
+        .Products => iconify_icon!("lucide:package"),
+        .Customers => iconify_icon!("lucide:users"),
+    }
+}
+
+fn Section.href(section: Section) -> clotweb.Href {
+    match section {
+        .Dashboard => href!(dashboard.page),
+        .Orders => href!(orders.page),
+        .Products => href!(products.page),
+        .Customers => href!(customers.page),
+    }
+}
+
+/// What a detail page is about, for the breadcrumb and the title. Such a page gives it with `with(...)`.
+pub struct Crumb { pub label: str }
+
+#[layout(
+    with(Metadata.new().title(
+        if try_context<Crumb>() is .Some(crumb) { crumb.label } else { context<Section>().label() }
+    ))
+)]
+fn shell(req: Request, slot: Slot) -> View needs { Context<Section>, Context<Option<Crumb>>, Cookies, l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let user = admin.require_user()?
+
+    let open = signal(true)
+    let mobile_open = signal(false)
+    let sidebar_id = element_id()
+
+    view! {
+        sidebar_provider(
+            app_sidebar(
+                id: sidebar_id,
+                user: user,
+                open: $(open),
+                mobile_open: $(mobile_open)
+            )
+            sidebar_inset(
+                sidebar_header(
+                    sidebar_trigger(
+                        open: $(open.get()),
+                        attrs: attributes! {
+                            class="max-md:hidden"
+                            aria-controls=(sidebar_id)
+                            @click=$(|_e: Event| open.toggle())
+                        }
+                    )
+                    sidebar_trigger(
+                        open: $(mobile_open.get()),
+                        attrs: attributes! {
+                            class="md:hidden"
+                            aria-controls=(sidebar_id)
+                            @click=$(|_e: Event| mobile_open.toggle())
+                        }
+                    )
+                    separator(orientation: admin.ui.SeparatorOrientation.Vertical)
+                    page_breadcrumb(req: req)
+                    theme_toggle(return_to: admin.common.return_to(req))
+                    language_menu(return_to: admin.common.return_to(req))
+                )
+                <div class="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 p-6">
+                    (slot)
+                </div>
+            )
+        )
+    }
+}
+
+#[component]
+fn app_sidebar(
+    id: str,
+    user: admin.User,
+    open: Signal<bool>,
+    mobile_open: Signal<bool>,
+) -> View needs { Context<Section>, l10n.Here } {
+    view! {
+        sidebar(
+            open: $(open.get()),
+            mobile_open: $(mobile_open.get()),
+            collapsible: admin.ui.SidebarCollapsible.Icon,
+            sheet_attrs: attributes! {
+                id=(id)
+                aria-label=(t!(navigation))
+                @keydown=$(|e: Event| {
+                    if e.key == "Escape" {
+                        mobile_open.set(false)
+                    }
+                })
+                @click=$(|e: Event| {
+                    // Backdrop clicks target the sheet; clicks inside it target its children.
+                    if e.target.id == id {
+                        mobile_open.set(false)
+                    }
+                })
+            },
+            sidebar_header(
+                <div class="flex items-center gap-1">
+                    <div
+                        class=(admin.ui.sidebar_menu_button_variants(
+                            admin.ui.SidebarMenuButtonVariant.Default,
+                            admin.ui.SidebarMenuButtonSize.Lg,
+                        ))
+                    >
+                        icon(data: iconify_icon!("lucide:store"))
+                        <span class="font-semibold">"Backroom"</span>
+                    </div>
+                    button(
+                        variant: admin.ui.ButtonVariant.Ghost,
+                        size: admin.ui.ButtonSize.Icon,
+                        attrs: attributes! {
+                            type="button"
+                            class="md:hidden"
+                            aria-label=(t!(close_sidebar))
+                            @click=$(|_e: Event| mobile_open.set(false))
+                        },
+                        icon(data: iconify_icon!("lucide:x"))
+                    )
+                </div>
+            )
+            sidebar_content(
+                sidebar_group(
+                    sidebar_group_label((t!(store)))
+                    sidebar_group_content(
+                        sidebar_menu(
+                            for section in SECTIONS {
+                                let current = context<Section>() == section
+                                sidebar_menu_item(
+                                    link(
+                                        href: section.href(),
+                                        attrs: attributes! {
+                                            data-sidebar="menu-button"
+                                            data-active=(if current { "true" } else { "false" })
+                                            aria-current=(then_some(current, "page"))
+                                            title=(section.label())
+                                            class=(admin.ui.sidebar_menu_button_variants(
+                                                admin.ui.SidebarMenuButtonVariant.Default,
+                                                admin.ui.SidebarMenuButtonSize.Md,
+                                            ))
+                                            @click=$(|_e: Event| mobile_open.set(false))
+                                        },
+                                        icon(data: section.icon())
+                                        <span>(section.label())</span>
+                                    )
+                                )
+                            }
+                        )
+                    )
+                )
+            )
+            sidebar_footer(sidebar_menu(sidebar_menu_item(user_menu(user: user))))
+        )
+    }
+}
+
+#[component]
+fn user_menu(user: admin.User) -> View needs { l10n.Here } {
+    let menu = element_id()
+
+    view! {
+        dropdown_menu(
+            dropdown_menu_trigger(
+                target: menu,
+                attrs: attributes! {
+                    title=(user.name)
+                    class=(admin.ui.sidebar_menu_button_variants(
+                        admin.ui.SidebarMenuButtonVariant.Default,
+                        admin.ui.SidebarMenuButtonSize.Lg,
+                    ))
+                },
+                avatar(
+                    size: admin.ui.AvatarSize.Sm,
+                    avatar_fallback((admin.initials(user.name)))
+                )
+                // The sidebar hides its last `<span>` when collapsed, so keep the avatar outside it.
+                <span class="flex min-w-0 flex-1 items-center gap-2">
+                    <span class="flex min-w-0 flex-col">
+                        <span class="truncate font-medium">(user.name)</span>
+                        <span class="truncate text-xs text-muted-foreground">
+                            (admin.common.role_label(user.role))
+                        </span>
+                    </span>
+                    icon(
+                        data: iconify_icon!("lucide:chevrons-up-down"),
+                        attrs: attributes! { class="ml-auto" }
+                    )
+                </span>
+            )
+            dropdown_menu_content(
+                id: menu,
+                side: admin.ui.FloatingSide.Right,
+                align: admin.ui.FloatingAlign.End,
+                dropdown_menu_label(
+                    <span class="block text-sm text-foreground">(user.name)</span>
+                    (user.email)
+                )
+                dropdown_menu_separator()
+                <form method="post" action=(href!(logout.submit))>
+                    dropdown_menu_item(
+                        attrs: attributes! { type="submit" },
+                        icon(data: iconify_icon!("lucide:log-out"))
+                        (t!(sign_out))
+                    )
+                </form>
+            )
+        )
+    }
+}
+
+#[component]
+fn page_breadcrumb(req: Request) -> View needs { Context<Section>, Context<Option<Crumb>>, l10n.Here } {
+    let section = context<Section>()
+    let href = section.href()
+
+    view! {
+        breadcrumb(
+            breadcrumb_list(
+                breadcrumb_item("Backroom")
+                breadcrumb_separator()
+                breadcrumb_item(
+                    if href.is_current(req) {
+                        breadcrumb_page((section.label()))
+                    } else {
+                        breadcrumb_link(
+                            attrs: attributes! { (link_attrs(href, .Intent)) },
+                            (section.label())
+                        )
+                    }
+                )
+                if try_context<Crumb>() is .Some(crumb) {
+                    breadcrumb_separator()
+                    breadcrumb_item(breadcrumb_page((crumb.label)))
+                }
+            )
+        )
+    }
+}
+
+#[component]
+fn theme_toggle(return_to: str) -> View needs { Cookies, l10n.Here } {
+    let dark = admin.current_theme() == .Dark
+    let label = if dark {
+        t!(light_theme)
+    } else {
+        t!(dark_theme)
+    }
+
+    view! {
+        <form method="post" action=(href!(admin.theme.toggle)) class="ml-auto">
+            <input type="hidden" name="return_to" value=(return_to)>
+            button(
+                variant: admin.ui.ButtonVariant.Ghost,
+                size: admin.ui.ButtonSize.Icon,
+                attrs: attributes! { type="submit" aria-label=(label) title=(label) },
+                if dark {
+                    icon(data: iconify_icon!("lucide:sun"))
+                } else {
+                    icon(data: iconify_icon!("lucide:moon"))
+                }
+            )
+        </form>
+    }
+}

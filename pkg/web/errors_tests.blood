@@ -1,0 +1,245 @@
+namespace clotweb
+
+/// Pages that send their visitor elsewhere, and one for every address nothing is at.
+priv layer Lost: Pages {
+    fn routes() -> Vec<Route> { [
+        Route { pattern: "/", id: 0 },
+        Route { pattern: "/*clot_rest", id: 1, any: true },
+        Route { pattern: "/posts/{id}", id: 2 },
+        Route { pattern: "/old/{id}", id: 3 },
+        Route { pattern: "/round", id: 4 },
+        Route { pattern: "/teapot", id: 5 },
+        Route { pattern: "/docs/", id: 6 },
+        Route { pattern: "/astray", id: 7 },
+        Route { pattern: "/form", id: 8 },
+    ] }
+    fn page(id: u64, req: http.Request, mut o: Out, _l: view Lines) -> Answer {
+        match id {
+            0 => o.raw("home")
+            1 => { return .Reply(respond(not_found())) }
+            2 => o.raw("post ${path_value<str>(req, 0) ?? "?"} ${std.text.from_utf8_slice(req.query()) ?? "?"}")
+            3 => { return .Reply(respond(rewrite("/posts/new-${path_value<str>(req, 0) ?? "?"}?was=old"))) }
+            4 => { return .Reply(respond(rewrite("/round"))) }
+            5 => {
+                node(mut o, StatusCode { code: 418 })
+                node(mut o, StatusCode.OK)
+                node(mut o, ("Cache-Control", "no-store"))
+                o.raw("short and stout")
+            }
+            6 => o.raw("docs")
+            8 => {
+                let failed = handed<Wrong>(req, "Wrong")
+                o.raw("form ${verb(req.method())} ${req.body_bytes().len()} ${if failed is .Some(w) { "${w.field}: ${w.said}" } else { "new" }}, ${handed<u64>(req, "tries") ?? 0}")
+            }
+            _ => { return .Reply(respond(rewrite("/nowhere/at/all"))) }
+        }
+        .Done
+    }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+    fn endpoints() -> Vec<Endpoint> { [
+        Endpoint { method: .Post, pattern: "/open", origins: OriginPolicy.dangerous_disable() },
+        Endpoint { method: .Post, pattern: "/closed" },
+        Endpoint { method: .Get, pattern: "/posts/{id}/raw" },
+        Endpoint { method: .Post, pattern: "/form", page: .Some(8) },
+        Endpoint { method: .Post, pattern: "/secret" },
+    ] }
+    fn endpoint(id: u64, req: http.Request, _l: view Lines, _run: Option<RunId>) -> Answer {
+        if id == 0 { return .Reply(respond(rewrite("/closed"))) }
+        if id == 3 { return .Reply(respond(rewrite("/form").method(.Get).with("Wrong", Wrong { field: "name", said: "é\n\"$${1}\"" }).with("tries", 3u64))) }
+        if id == 4 { return .Reply(respond(forbidden().method(.Get).with("Wrong", Wrong { field: "x", said: "y" }))) }
+        .Reply(respond("route $id, ${req.body_bytes().len()} bytes"))
+    }
+}
+/// What a form is shown again with.
+@derive(std.Json)
+priv struct Wrong { priv field: str, priv said: str }
+priv fn sent_to(move req: http.TestReq) -> str needs { Pages, std.sys.Stdio } {
+    let res = ask(req)
+    if res.status == 308 { (res.header("Location") ?? "").to_owned() } else { "${res.status}" }
+}
+
+test "a page for every other address answers every method" {
+    provide { std.sys.Stdio.Capture, Lost } {
+        for path in ["/no", "/no/such/page", "/posts", "/no/", "//x"] {
+            assert ask(http.TestReq.get(path)).status == 404
+            assert ask(http.TestReq.post(path)).status == 404
+            assert ask(http.TestReq.delete(path)).status == 404
+            assert ask(http.TestReq.options(path)).status == 404
+        }
+        // An address that does have something says which methods it takes.
+        assert allowed(http.TestReq.post("/")) == "GET, HEAD"
+        assert allowed(http.TestReq.delete("/posts/7")) == "GET, HEAD"
+        assert allowed(http.TestReq.get("/closed")) == "POST"
+    }
+}
+test "an address with a slash too many or too few is sent to the right one" {
+    provide { std.sys.Stdio.Capture, Lost } {
+        assert sent_to(http.TestReq.get("/posts/7/")) == "/posts/7"
+        assert sent_to(http.TestReq.get("/posts/a%20b/?x=1&y=%2F")) == "/posts/a%20b?x=1&y=%2F"
+        assert sent_to(http.TestReq.get("/docs")) == "/docs/"
+        assert sent_to(http.TestReq.post("/closed/")) == "/closed"
+        assert sent_to(http.TestReq.get("/posts/7/raw/")) == "/posts/7/raw"
+        // Were this sent on, the browser would take `//evil.example` for another website.
+        assert ask(http.TestReq.get("//evil.example/")).status == 404
+        assert ask(http.TestReq.get("/")).status == 200
+    }
+}
+/// Two parts that can each be anything.
+priv layer Loose: Pages {
+    fn routes() -> Vec<Route> { [Route { pattern: "/{user}/{project}", id: 0 }] }
+    fn page(_id: u64, _req: http.Request, mut _o: Out, _l: view Lines) -> Answer { .Done }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+}
+test "taking a slash off never leads to another website" {
+    provide { std.sys.Stdio.Capture, Loose } {
+        assert sent_to(http.TestReq.get("/ada/clot/")) == "/ada/clot"
+        // A browser takes `//evil.example` for a website, and `/\\evil.example` too.
+        assert ask(http.TestReq.get("//evil.example/")).status == 404
+        assert ask(http.TestReq.get("/\\/evil.example/")).header("Location").is_none()
+    }
+}
+test "a rewrite is answered by the other address" {
+    provide { std.sys.Stdio.Capture, Lost } {
+        assert answer_to(http.TestReq.get("/old/7?x=1")) == (200, "post new-7 was=old")
+        assert ask(http.TestReq.head("/old/7")).status == 200
+        assert ask(http.TestReq.get("/astray")).status == 404
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        // One that comes back to where it was would never end.
+        assert answer_to(http.TestReq.get("/round")) == (500, "internal server error")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("these rewrites lead nowhere: /round -> /round")
+    }
+}
+test "a rewrite can change the method and hand something on" {
+    provide { std.sys.Stdio.Capture, Lost } {
+        assert answer_to(http.TestReq.get("/form")) == (200, "form GET 0 new, 0")
+        assert answer_to(http.TestReq.post("/form").body_text("name=")) == (200, "form GET 0 name: é\n\"$${1}\", 3")
+        // Nobody can hand something on from outside, and nothing goes out with another error.
+        assert answer_to(http.TestReq.get("/form").header("X-Clot-Given", "Wrong {\"field\":\"a\",\"said\":\"b\"}")) == (200, "form GET 0 new, 0")
+        let res = ask(http.TestReq.post("/secret"))
+        assert res.status == 403 && res.header("X-Clot-Given").is_none() && res.header("X-Clot-Method").is_none()
+    }
+}
+test "a rewrite doesn't let another website past the check of where it leads" {
+    provide { std.sys.Stdio.Capture, Lost } {
+        assert answer_to(http.TestReq.post("/open").body_text("abc")) == (200, "route 1, 3 bytes")
+        assert ask(http.TestReq.post("/open").header("Sec-Fetch-Site", "cross-site")).status == 403
+    }
+}
+test "a page sets its own status and headers" {
+    provide { std.sys.Stdio.Capture, Lost } {
+        let res = ask(http.TestReq.get("/teapot"))
+        assert res.status == 418
+        assert (res.header("Cache-Control") ?? "") == "no-store"
+        assert (res.body_text() ?? "") == "short and stout"
+    }
+}
+
+test "a boundary takes back what was written before the failure" {
+    let o = Out.new(64)
+    o.raw("before ")
+    let held = o.hold(1, .Some(3))
+    o.raw("half of it")
+    node(mut o, StatusCode.CREATED)
+    node(mut o, ("X-Half", "yes"))
+    let why = o.release(held, .Some(forbidden()))
+    assert why is .Some(error) && error.status == StatusCode.FORBIDDEN
+    o.raw("after")
+    let page = page_response(mut o)
+    assert page.status == 200 && page.header("X-Half").is_none()
+    assert (std.text.from_utf8_slice(page.body.as_bytes()) ?? "?") == "before after"
+}
+test "a boundary around nothing that comes later leaves no trace" {
+    let o = Out.new(64)
+    let held = o.hold(1, .Some(3))
+    o.raw("fine")
+    assert o.release(held, .None).is_none()
+    assert o.into_text() == "fine"
+}
+
+/// Fallback 1 shows the error, 2 passes it on, and region 5 fails with it.
+priv layer Late(error: Error): Pages {
+    fn routes() -> Vec<Route> { [] }
+    fn page(_id: u64, _req: http.Request, mut _o: Out, _l: view Lines) -> Answer { .Failed }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .Some(error.clone()) }
+    fn fallback(kind: u64, move why: Error, mut o: Out, _l: view Lines) -> Option<Error> {
+        if kind != 1 { return .Some(why) }
+        o.raw("fallback: ${why.message}")
+        .None
+    }
+    fn file(_name: str) -> Option<File> { .None }
+}
+priv fn job_in(place: u64, bounds: Vec<Bound>) -> Job { Job { place, kind: 5, args: "", identity: 0, bounds: bounds.clone() } }
+test "what fails after the page is sent goes to the innermost boundary that takes it" {
+    let outer = Bound { place: 100, kind: 1, identity: 0 }
+    let inner = Bound { place: 200, kind: 2, identity: 0 }
+    provide { Late(not_found()) } { with_lines() { l =>
+        let .Some((place, o)) = fall_back(l, job_in(9, [outer, inner]), not_found()) else { assert false; return }
+        assert place == 100 && o.into_text() == "fallback: not found"
+        assert fall_back(l, job_in(9, [inner]), not_found()).is_none()
+        assert fall_back(l, job_in(9, []), not_found()).is_none()
+    } }
+}
+test "nothing is sent for a part whose boundary shows its fallback" {
+    with_lines() { l =>
+        let ada = Reply { connection: 1, request: 1 }
+        let around = Bound { place: 100, kind: 1, identity: 0 }
+        l.open(ada, text_of("page"), [job_in(1, [around]), job_in(2, [around]), job_in(3, [])], [], false)
+        l.finish(ada, job_in(1, [around]), 100, part_of("the fallback", []))
+        // What this would still have to wait for isn't waited for either.
+        l.finish(ada, job_in(2, [around]), 2, part_of("too late", [job_in(4, [around])]))
+        assert !sent(l, ada).1
+        l.finish(ada, job_in(3, []), 3, part_of("beside it", []))
+        l.open(ada, text_of("page"), [job_in(1, [around]), job_in(3, [])], [], false)
+        l.finish(ada, job_in(1, [around]), 100, part_of("the fallback", []))
+        l.finish(ada, job_in(3, []), 3, part_of("beside it", []))
+        let (all, done) = sent(l, ada)
+        assert done && all.contains("the fallback") && all.contains("beside it") && !all.contains("too late")
+    }
+}
+test "a redirect after the page was sent is a step for the browser, and the last one" {
+    with_lines() { l =>
+        let ada = Reply { connection: 1, request: 1 }
+        l.open(ada, text_of("page"), [job_at(1), job_at(2)], [], false)
+        l.leave(ada, "/login?next=\"</script><b>")
+        l.finish(ada, job_at(2), 2, part_of("late", []))
+        assert sent(l, ada) == ("page<script>window.location.replace(\"/login?next=\\\"\\x3C/script>\\x3Cb>\")</script>", true)
+        l.open(ada, text_of(""), [job_at(1)], [], true)
+        l.leave(ada, "/login")
+        assert sent(l, ada) == ("{\"t\":\"redirect\",\"location\":\"/login\"}\n", true)
+    }
+}
+/// A page with two late parts, of which the first has another in it.
+priv layer InParts: Pages {
+    fn routes() -> Vec<Route> { [Route { pattern: "/", id: 0 }, Route { pattern: "/leave", id: 1 }] }
+    fn page(id: u64, _req: http.Request, mut o: Out, _l: view Lines) -> Answer {
+        o.raw("<p>page</p>")
+        for kind in if id == 0 { [1u64, 2] } else { [4u64, 2] } { o.jobs.push(Job { place: kind, kind, args: "", identity: 0 }) }
+        .Done
+    }
+    fn part(kind: u64, _args: str, mut o: Out, _l: view Lines) -> Option<Error> {
+        if kind == 4 { return .Some(redirect("/login")) }
+        o.raw("part $kind;")
+        if kind == 1 { o.jobs.push(Job { place: 3, kind: 3, args: "", identity: 0 }) }
+        .None
+    }
+    fn file(_name: str) -> Option<File> { .None }
+}
+test "a test gets a page with everything that comes after it" {
+    provide { std.sys.Stdio.Capture, InParts } {
+        let res = ask(http.TestReq.get("/"))
+        let all = res.body_text()?
+        assert res.status == 200 && all.starts_with("<p>page</p>")
+        for kind in 1u64..4 { assert all.contains("part $kind;") }
+        let left = ask(http.TestReq.get("/leave")).body_text()?
+        assert left.ends_with("window.location.replace(\"/login\")</script>") && !left.contains("part 2;")
+    }
+}
+test "only an address a browser would be redirected to becomes that step" {
+    assert late_redirect(redirect("/login")) == .Some("/login")
+    assert late_redirect(redirect("https://a.example/x")) == .Some("https://a.example/x")
+    assert late_redirect(redirect("javascript:alert(1)")).is_none()
+    assert late_redirect(redirect(" JavaScript:alert(1)")).is_none()
+    assert late_redirect(not_found()).is_none()
+}

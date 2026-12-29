@@ -1,0 +1,366 @@
+namespace clotc
+
+// Attributes: in a tag, where they are written to the page, and in `attributes! { }`, where they
+// are collected. `class` is kept apart when collecting, so a component can merge it.
+
+/// Compiles every attribute of a tag, or of an `attributes! { }`.
+priv fn all_attributes(mut g: Gen, b: [u8], app: App, end: u64, in_tag: bool) -> bool fails { Bad } {
+    let was = std.mem.replace(mut g.written, Written {})
+    // Replacing an attribute needs to know where this tag's attributes start.
+    if in_tag && may_repeat(b, g.p, end)? { say(mut g, "clot_o.open_tag(); ") }
+    let f = attributes(mut g, b, app, end, in_tag)?
+    g.written = move was
+    f
+}
+
+/// Whether a tag has attributes whose names, or whether they're there, is only known while
+/// rendering. Most tags don't, and stay plain writes.
+priv fn may_repeat(b: [u8], from: u64, end: u64) -> bool fails { Bad } {
+    let k = skip_blank(b, from)
+    let names: Vec<str> = []
+    while k < end && b[k] != '>' && !has(b, k, "/>") {
+        if b[k] == '(' || b[k] == '{' { return true }
+        if is_word_start(b[k]) && control_open(b, k)? is .Some(_) { return true }
+        if b[k] == '=' {
+            k = skip_blank(b, k + 1)
+            if at(b, k) == '$' { k += 1 }
+            k = if at(b, k) == '(' { skip_group(b, k)? } else { skip_token(b, k)? }
+        } else {
+            // `x="1" :x=$(...)` writes `x` twice.
+            let start = if b[k] == ':' { k + 1 } else { k }
+            k += 1
+            while is_name_byte(at(b, k)) { k += 1 }
+            let name = text_of(b, start, k)
+            if names.contains(name) { return true }
+            names.push(name)
+        }
+        k = skip_blank(b, k)
+    }
+    false
+}
+
+/// Notes that `name`, spelled `shown`, is written next, and removes one that may be there.
+priv fn claim(mut g: Gen, at: u64, shown: str, name: str) fails { Bad } {
+    if g.written.here.contains(shown) { fail Bad { at, message: "`$shown` is here twice" } }
+    g.written.here.push(shown.clone())
+    let again = g.written.names.contains(name)
+    // The class of `attributes! { }` is kept apart, and setting it replaces it.
+    if (again || g.written.any) && (g.in_tag || name != "class") { say(mut g, "clot_o.drop(${quoted(name)}); ") }
+    if !again { g.written.names.push(name.clone()) }
+}
+
+/// Compiles attributes up to the tag's `>` or `/>`, or up to `end` in a block.
+priv fn attributes(mut g: Gen, b: [u8], app: App, end: u64, in_tag: bool) -> bool fails { Bad } {
+    let was = std.mem.replace(mut g.in_tag, in_tag)
+    let here = std.mem.replace(mut g.written.here, [])
+    let can_fail = false
+    let scopes: u64 = 0
+    while true {
+        g.p = skip_blank(b, g.p)
+        if g.p >= end { break }
+        let c = b[g.p]
+        if c == '>' || has(b, g.p, "/>") { break }
+        if c == ',' { g.p += 1; continue }
+        if is_the_word(b, g.p, "let") && control_open(b, g.p)? is .Some(_) {
+            say(mut g, "if true { ")
+            scopes += 1
+            can_fail = binding(mut g, b, app, end)? || can_fail
+            continue
+        }
+        let f = one_attribute(mut g, b, app, end, in_tag)?
+        can_fail = can_fail || f
+    }
+    for _i in 0..scopes { say(mut g, "}; ") }
+    g.in_tag = was
+    g.written.here = move here
+    can_fail
+}
+
+priv fn one_attribute(mut g: Gen, b: [u8], app: App, end: u64, in_tag: bool) -> bool fails { Bad } {
+    let k = g.p
+    let c = b[k]
+    if c == '{' {
+        say(mut g, "if true ")
+        let f = block_of(mut g, b, app, false)?
+        say(mut g, "; ")
+        return f
+    }
+    if c == '(' {
+        let close = skip_group(b, k)? - 1
+        let next = skip_blank(b, close + 1)
+        sync(mut g, k)
+        if at(b, next) == '=' && at(b, next + 1) != '=' {
+            // `(name)=(value)`
+            g.written.any = true
+            say(mut g, "clotweb.attr_named(mut clot_o, ")
+            g.p = k + 1
+            let f = code(mut g, b, app, close, false)?
+            let v = skip_blank(b, next + 1)
+            say(mut g, ", ")
+            let f2 = false
+            if at(b, v) == '(' {
+                let e = skip_group(b, v)? - 1
+                g.p = v + 1
+                f2 = code(mut g, b, app, e, false)?
+                g.p = e + 1
+            } else {
+                let (text, e) = literal(b, v)?
+                say(mut g, quoted(text))
+                g.p = e
+            }
+            say(mut g, "); ")
+            return f || f2
+        }
+        // `(attrs)`
+        g.written.any = true
+        say(mut g, if in_tag { "clotweb.spread(mut clot_o, " } else { "clotweb.spread_into(mut clot_o, mut clot_c, " })
+        g.p = k + 1
+        let f = code(mut g, b, app, close, false)?
+        say(mut g, "); ")
+        g.p = close + 1
+        return f
+    }
+    if is_word_start(c) && control_open(b, k)? is .Some(_) { return control(mut g, b, app, false)? }
+    if c == '@' || c == ':' { return browser_attribute(mut g, b, app, c == '@')? }
+    let e = k
+    while is_name_byte(at(b, e)) { e += 1 }
+    if e == k { fail Bad { at: k, message: "I expected an attribute here" } }
+    let name = text_of(b, k, e)
+    let next = skip_blank(b, e)
+    claim(mut g, k, name, name)?
+    if at(b, next) != '=' {
+        // `<input disabled>`
+        html(mut g, " $name=\"\"")
+        g.p = e
+        return false
+    }
+    let v = skip_blank(b, next + 1)
+    if at(b, v) == '$' && at(b, v + 1) == '(' { fail Bad { at: k, message: "write `:$name=$$(...)`: the `:` keeps it up to date in the browser" } }
+    if at(b, v) == '(' {
+        let close = skip_group(b, v)? - 1
+        let f = if name == "class" { class_attribute(mut g, b, app, v + 1, close, in_tag)? } else {
+            sync(mut g, v)
+            // A set of attributes also remembers one that turned out absent: it still replaces.
+            say(mut g, if in_tag { "clotweb.${attr_call(name)}(mut clot_o, ${quoted(" $name=\"")}, " } else { "clotweb.attr_named(mut clot_o, ${quoted(name)}, " })
+            g.p = v + 1
+            let r = code(mut g, b, app, close, false)?
+            say(mut g, "); ")
+            r
+        }
+        g.p = close + 1
+        return f
+    }
+    let (text, stop) = if at(b, v) == '"' || at(b, v) == '\'' || is_raw_string(b, v) { literal(b, v)? } else {
+        let t = v
+        while t < end && !is_space(b[t]) && b[t] != '>' && b[t] != ',' { t += 1 }
+        if t == v { fail Bad { at: v, message: "`$name` needs a value" } }
+        (text_of(b, v, t), t)
+    }
+    if name == "class" && !in_tag { say(mut g, "clot_c = .Some(${quoted(text)}); ") }
+    else { html(mut g, " $name=\"${escape_with(text, true, true, false)}\"") }
+    g.p = stop
+    false
+}
+
+/// The function that writes attribute `name`. These hold addresses, where a script has no place.
+priv fn attr_call(name: str) -> str {
+    if one_of(["href", "src", "action", "formaction", "data", "xlink:href"], name) { "address" } else { "attr" }
+}
+
+/// `@event=$(handler)` and `:attribute=$(value)`.
+priv fn browser_attribute(mut g: Gen, b: [u8], app: App, event: bool) -> bool fails { Bad } {
+    let k = g.p
+    let e = k + 1
+    while is_name_byte(at(b, e)) { e += 1 }
+    let name = text_of(b, k + 1, e)
+    let v = skip_blank(b, expect(b, e, '=')?)
+    sync(mut g, k)
+    claim(mut g, k, text_of(b, k, e), if event { "data-topcoat-on:$name" } else { "data-topcoat-bind:$name" })?
+    let apart = !g.in_tag && name == "class"
+    if !event && !apart { claim(mut g, k, "$name=", name)? }
+    if event {
+        if at(b, v) == '"' || is_raw_string(b, v) {
+            let (js, end) = literal(b, v)?
+            html(mut g, " data-topcoat-on:$name=\"${escape_attribute(js)}\"")
+            g.p = end
+            return false
+        }
+        if at(b, v) == '(' {
+            let close = skip_group(b, v)? - 1
+            say(mut g, "clotweb.handler(mut clot_o, ${quoted(" data-topcoat-on:$name=\"")}, ")
+            g.p = v + 1
+            let f = code(mut g, b, app, close, false)?
+            say(mut g, "); ")
+            g.p = close + 1
+            return f
+        }
+        if !has(b, v, "$$(") { fail Bad { at: v, message: "write a handler as `@$name=$$(|e| ...)`" } }
+        let r = expression(mut g, b, v + 2)?
+        if !r.closure { fail Bad { at: v, message: "a handler is a closure: `@$name=$$(|e| ...)`" } }
+        html(mut g, " data-topcoat-on:$name=\"")
+        javascript(mut g, r.bits, false)
+        html(mut g, "\"")
+        // Never called: it lets Blood check the names and types in the handler.
+        if !r.browser_only {
+            let none = r.blood.starts_with("{ =>")
+            // It goes before the waiting HTML, which stays in one piece.
+            g.out.push_str("clotweb.${if none { "check0" } else { "check" }}(${r.blood}); ")
+        }
+        g.p = r.end + 1
+        return false
+    }
+    if at(b, v) == '(' {
+        let close = skip_group(b, v)? - 1
+        say(mut g, if apart { "clotweb.bind_class(mut clot_o, mut clot_c, " } else { "clotweb.bind(mut clot_o, ${quoted(name)}, " })
+        g.p = v + 1
+        let f = code(mut g, b, app, close, false)?
+        say(mut g, "); ")
+        g.p = close + 1
+        return f
+    }
+    if !has(b, v, "$$(") { fail Bad { at: v, message: "write a bound attribute as `:$name=$$(...)`" } }
+    let to = "clotweb.${attr_call(name)}(mut clot_o, ${quoted(" $name=\"")}, "
+    let r = expression(mut g, b, v + 2, if apart { "" } else { to })?
+    if r.closure { fail Bad { at: v, message: "`:$name` takes a value, not a handler" } }
+    if r.browser_only { fail Bad { at: v, message: "give `raw!` a second argument: the Blood that computes the same value on the server" } }
+    note_from(mut g, r)
+    if !r.placed { say(mut g, if apart { "clot_c = clotweb.class_text(" } else { to }) }
+    say(mut g, r.blood)
+    say(mut g, if r.placed { "; " } else { "); " })
+    note_to(mut g, r)
+    let sometimes = !r.live && !r.maybe.is_empty()
+    if sometimes { say(mut g, "if ${live_when(r)} { ") }
+    if r.live || sometimes {
+        html(mut g, " data-topcoat-bind:$name=\"")
+        javascript(mut g, r.bits, false)
+        html(mut g, "\"")
+    }
+    if sometimes { say(mut g, "}; ") }
+    g.p = r.end + 1
+    false
+}
+
+/// One entry of a `class!`: a value, with `if cond` and `else other` after it if it has them.
+@derive(Copy)
+priv struct Part { priv value: (u64, u64), priv when: Option<(u64, u64)>, priv other: Option<(u64, u64)> }
+
+/// Finds a whole word outside brackets and strings.
+priv fn find_word(b: [u8], from: u64, to: u64, word: str) -> Option<u64> fails { Bad } {
+    let k = from
+    while k < to {
+        if is_the_word(b, k, word) { return .Some(k) }
+        k = if b[k] == '(' || b[k] == '[' || b[k] == '{' { skip_group(b, k)? } else { skip_token(b, k)? }
+    }
+    .None
+}
+
+priv fn class_parts(b: [u8], from: u64, to: u64) -> Vec<Part> fails { Bad } {
+    let parts: Vec<Part> = []
+    let k = skip_blank(b, from)
+    while k < to {
+        let end = argument_end(b, k, to)?
+        let (f, t) = trimmed(b, k, end)
+        if is_the_word(b, f, "if") || is_the_word(b, f, "match") { parts.push(Part { value: (f, t), when: .None, other: .None }) }
+        else if find_word(b, f, t, "if")? is .Some(i) {
+            let other = find_word(b, i, t, "else")?
+            let cond_end = other ?? t
+            parts.push(Part {
+                value: trimmed(b, f, i), when: .Some(trimmed(b, i + 2, cond_end)),
+                other: if other is .Some(o) { .Some(trimmed(b, o + 4, t)) } else { .None },
+            })
+        } else if f < t { parts.push(Part { value: (f, t), when: .None, other: .None }) }
+        k = skip_blank(b, end + 1)
+    }
+    parts
+}
+
+/// The text of an entry that is one literal.
+priv fn literal_part(b: [u8], range: (u64, u64)) -> Option<str> fails { Bad } {
+    let (f, t) = range
+    if at(b, f) != '"' && !is_raw_string(b, f) { return .None }
+    let (text, end) = literal(b, f)?
+    if end == t { .Some(text.trim()) } else { .None }
+}
+
+/// `class=(...)`. A `class!` in it is written straight to the page, piece by piece.
+priv fn class_attribute(mut g: Gen, b: [u8], app: App, from: u64, close: u64, in_tag: bool) -> bool fails { Bad } {
+    let k = skip_blank(b, from)
+    let open = skip_blank(b, k + 6)
+    let direct = in_tag && has(b, k, "class!") && at(b, open) == '('
+    if !direct || skip_blank(b, skip_group(b, open)?) != close {
+        sync(mut g, k)
+        say(mut g, if in_tag { "clotweb.class_attr(mut clot_o, " } else { "clot_c = clotweb.class_text(" })
+        g.p = k
+        let f = code(mut g, b, app, close, false)?
+        say(mut g, "); ")
+        return f
+    }
+    let parts = class_parts(b, open + 1, skip_group(b, open)? - 1)?
+    // Literals at the front make the attribute certain, so it can open in the static HTML.
+    let i: u64 = 0
+    let lead = ""
+    while i < parts.len() && parts[i].when.is_none() {
+        let text = literal_part(b, parts[i].value)? ?? break
+        if !text.is_empty() { if !lead.is_empty() { lead.push(" ") }; lead.push(text) }
+        i += 1
+    }
+    let sure = !lead.is_empty()
+    if sure { html(mut g, " class=\"${escape_attribute(lead)}") } else if i < parts.len() { say(mut g, "clot_o.class_begin(); ") }
+    let can_fail = false
+    while i < parts.len() {
+        let f = class_part(mut g, b, app, parts[i], if sure { "clot_o.class_more(" } else { "clot_o.class_add(" }, sure)?
+        can_fail = can_fail || f
+        i += 1
+    }
+    if sure { html(mut g, "\"") } else if parts.len() > 0 { say(mut g, "clot_o.class_end(); ") }
+    can_fail
+}
+
+/// Writes one entry with `call`. `sure` means a class came before it, so a literal can be static.
+priv fn class_part(mut g: Gen, b: [u8], app: App, part: Part, call: str, sure: bool) -> bool fails { Bad } {
+    let can_fail = false
+    if part.when is .Some((f, t)) {
+        sync(mut g, f)
+        say(mut g, "if ")
+        g.p = f
+        can_fail = code(mut g, b, app, t, false)?
+        say(mut g, " { ")
+    }
+    let f1 = class_entry(mut g, b, app, part.value, call, sure)?
+    can_fail = can_fail || f1
+    if part.other is .Some(o) {
+        say(mut g, "} else { ")
+        let f2 = class_entry(mut g, b, app, o, call, sure)?
+        can_fail = can_fail || f2
+    }
+    if part.when.is_some() { say(mut g, "}; ") }
+    can_fail
+}
+
+priv fn class_entry(mut g: Gen, b: [u8], app: App, range: (u64, u64), call: str, sure: bool) -> bool fails { Bad } {
+    if sure { if literal_part(b, range)? is .Some(text) { if !text.is_empty() { html(mut g, " ${escape_attribute(text)}") }; return false } }
+    let (f, t) = range
+    sync(mut g, f)
+    say(mut g, call)
+    g.p = f
+    let can_fail = code(mut g, b, app, t, false)?
+    say(mut g, "); ")
+    can_fail
+}
+
+/// `class!( )` as a value: one string when every entry is a literal, otherwise a `Class`.
+priv fn class_value(mut g: Gen, b: [u8], app: App, end: u64) -> bool fails { Bad } {
+    let result = std.mem.replace(mut g.whole_class, false)
+    let parts = class_parts(b, g.p, end)?
+    let whole = ""
+    let fixed = for p in parts {
+        if p.when.is_some() { break false }
+        if literal_part(b, p.value)? is .Some(text) { if !whole.is_empty() && !text.is_empty() { whole.push(" ") }; whole.push(text) } else { break false }
+    } else { true }
+    if fixed && !result { say(mut g, quoted(whole)); return false }
+    say(mut g, "{ let clot_l = clotweb.Class.new(); ")
+    let can_fail = false
+    for p in parts { can_fail = class_part(mut g, b, app, p, "clot_l.add(", false)? || can_fail }
+    say(mut g, "clot_l }")
+    can_fail
+}

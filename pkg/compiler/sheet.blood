@@ -1,0 +1,112 @@
+namespace clotc
+
+// The printer behind `clot fmt`, which breaks lines as `topcoat fmt` does. A [[Sheet]] collects pieces of
+// text with the places where a line may end, in groups. A group that fits on its line stays on it, and
+// in one that doesn't every such place ends the line.
+
+/// The widest a line should be, how much each level is indented, and the room that's left at least
+/// for what is indented far.
+priv const MARGIN: i64 = 89
+priv const STEP: i64 = 4
+priv const MIN_SPACE: i64 = 60
+
+priv enum Mark {
+    /// Text. White space at its start goes when it would start a line or follow a space.
+    Text(str)
+    /// Text that stays as it is.
+    Exact(str)
+    /// Text that's only there when its group is on several lines.
+    Broken(str)
+    /// The line may end here. The next one is indented by so many levels.
+    Soft(i64)
+    /// The line ends here.
+    Force
+    /// So many line ends in code, and how much further the next line is indented than the code's first.
+    Line(i64, u64)
+    Open
+    Close
+    /// What follows is indented from the line this is on.
+    Anchor
+    Release
+}
+/// `len` is the width of what is in a group, or between two places where the line may end.
+priv struct Stroke { priv mark: Mark, priv len: i64 }
+/// `p` is how far the source is read, and `names` are the macros to lay out.
+priv struct Sheet {
+    priv strokes: Vec<Stroke> = []
+    priv open: Vec<u64> = []
+    priv last: Option<u64> = .None
+    priv steps: i64 = 0
+    priv p: u64 = 0
+    priv names: Vec<str> = []
+}
+
+priv fn grow(mut s: Sheet, len: i64) {
+    if s.last is .Some(i) { s.strokes[i].len += len }
+    if !s.open.is_empty() { let i = s.open[s.open.len() - 1]; s.strokes[i].len += len }
+}
+priv fn put(mut s: Sheet, text: str) { grow(mut s, text.len().to_i64()); s.strokes.push(Stroke { mark: .Text(text.clone()), len: 0 }) }
+priv fn exact(mut s: Sheet, text: str) { grow(mut s, text.len().to_i64()); s.strokes.push(Stroke { mark: .Exact(text.clone()), len: 0 }) }
+priv fn when_broken(mut s: Sheet, text: str) { s.strokes.push(Stroke { mark: .Broken(text.clone()), len: 0 }) }
+priv fn soft(mut s: Sheet) { s.last = .Some(s.strokes.len()); s.strokes.push(Stroke { mark: .Soft(s.steps), len: 0 }) }
+priv fn force(mut s: Sheet) { s.strokes.push(Stroke { mark: .Force, len: 0 }); grow(mut s, MARGIN) }
+priv fn code_line(mut s: Sheet, extra: i64, count: u64) { s.strokes.push(Stroke { mark: .Line(extra, count), len: 0 }); grow(mut s, MARGIN) }
+priv fn open_group(mut s: Sheet) { s.open.push(s.strokes.len()); s.strokes.push(Stroke { mark: .Open, len: 0 }) }
+priv fn close_group(mut s: Sheet) {
+    let i = s.open[s.open.len() - 1]
+    s.open.truncate(s.open.len() - 1)
+    let len = s.strokes[i].len
+    if !s.open.is_empty() { let around = s.open[s.open.len() - 1]; s.strokes[around].len += len }
+    s.last = .None
+    s.strokes.push(Stroke { mark: .Close, len: 0 })
+}
+/// Starts counting levels from the line this is on. Give the result to [[release]].
+priv fn anchor(mut s: Sheet) -> i64 { s.strokes.push(Stroke { mark: .Anchor, len: 0 }); std.mem.replace(mut s.steps, 0) }
+priv fn release(mut s: Sheet, steps: i64) { s.steps = steps; s.strokes.push(Stroke { mark: .Release, len: 0 }) }
+
+/// What is printed so far. `indent` is this line's, and `next` the following one's.
+priv struct Press { priv out: std.bytes.Bytes, priv space: i64, priv indent: i64, priv next: i64, priv pending: bool }
+
+priv fn new_line(mut w: Press) {
+    w.out.push_byte('\n')
+    w.indent = w.next
+    w.space = std.num.max(MARGIN - w.next, MIN_SPACE)
+    w.pending = false
+}
+priv fn press(mut w: Press, text: str, kept: bool) {
+    if w.pending { new_line(mut w) }
+    let last: u8 = if w.out.is_empty() { 0 } else { w.out.byte(w.out.len() - 1) }
+    let from: u64 = 0
+    if !kept { while from < text.len() && (last == '\n' || last == ' ') && is_space(text.byte(from)) { from += 1 } }
+    if from == text.len() { return }
+    if last == '\n' { for _ in 0..w.indent { w.out.push_byte(' ') } }
+    w.out.push_str(text[from..text.len()])
+    w.space -= (text.len() - from).to_i64()
+}
+/// The sheet as text, when its first line is indented by `indent` and has `column` bytes already.
+priv fn print(s: Sheet, column: i64, indent: i64) -> str {
+    let w = Press { out: std.bytes.Bytes.new(), space: std.num.max(MARGIN - column, MIN_SPACE), indent, next: indent, pending: false }
+    let anchors: Vec<i64> = [indent]
+    let groups: Vec<bool> = []
+    for stroke in s.strokes {
+        let broken = !groups.is_empty() && groups[groups.len() - 1]
+        let base = anchors[anchors.len() - 1]
+        match stroke.mark {
+            .Text(t) => press(mut w, t, false)
+            .Exact(t) => press(mut w, t, true)
+            .Broken(t) => if broken { press(mut w, t, false) }
+            .Soft(steps) => if broken || stroke.len >= w.space { w.next = base + steps * STEP; new_line(mut w) }
+            .Force => w.pending = true
+            .Line(extra, count) => {
+                w.next = std.num.max(base + extra, 0)
+                for _ in 1..count { w.out.push_byte('\n') }
+                new_line(mut w)
+            }
+            .Open => groups.push(stroke.len >= w.space)
+            .Close => groups.truncate(groups.len() - 1)
+            .Anchor => { if w.pending { new_line(mut w) }; anchors.push(w.indent) }
+            .Release => anchors.truncate(anchors.len() - 1)
+        }
+    }
+    std.text.from_utf8_lossy(w.out.view_of())
+}

@@ -1,0 +1,58 @@
+namespace htmx
+
+/// The header `name` of an answer with `part` in front of it.
+priv fn header_of<P: clotweb.IntoResponseParts>(move part: P, name: str) -> str { clotweb.respond((move part, "x")).header(name) ?? "none" }
+
+@derive(std.Json)
+priv struct Ids { priv id: u64, priv name: str }
+
+test "addresses, selectors and yes or no" {
+    assert header_of(HxPushUrl { value: "/new" }, HX_PUSH_URL) == "/new"
+    assert header_of(HxPushUrl.prevent(), HX_PUSH_URL) == "false"
+    assert header_of(HxReplaceUrl { value: "/caf\u{e9}" }, HX_REPLACE_URL) == "/caf%C3%A9"
+    assert header_of(HxReplaceUrl.prevent(), HX_REPLACE_URL) == "false"
+    assert header_of(HxRedirect { value: "/login" }, HX_REDIRECT) == "/login"
+    assert header_of(HxRefresh { value: true }, HX_REFRESH) == "true"
+    assert header_of(HxReswap { value: .BeforeEnd }, HX_RESWAP) == "beforeend"
+    assert header_of(HxRetarget { value: "#main" }, HX_RETARGET) == "#main"
+    assert header_of(HxReselect { value: ".item" }, HX_RESELECT) == ".item"
+}
+test "a line break in a header is a mistake, not another header" {
+    let r = clotweb.respond((HxRetarget { value: "#a\r\nSet-Cookie: a=b" }, "x"))
+    assert r.status == 500
+    assert r.header(HX_RETARGET) is .None
+    assert r.header("Set-Cookie") is .None
+}
+test "a location is its address alone, or JSON" {
+    assert header_of(HxLocation.new("/home"), HX_LOCATION) == "/home"
+    assert header_of(HxLocation.new("/home").target("#main").swap(.InnerHtml), HX_LOCATION) == "{\"path\":\"/home\",\"swap\":\"innerHTML\",\"target\":\"#main\"}"
+    let all = HxLocation.new("/a").source("#s").event("e").handler("h").select(".x").values(Ids { id: 1, name: "\u{e9}\u{1f600}" }).target("#1").target("#2")
+    assert header_of(move all, HX_LOCATION) == "{\"event\":\"e\",\"handler\":\"h\",\"path\":\"/a\",\"select\":\".x\",\"source\":\"#s\",\"target\":\"#2\",\"values\":{\"id\":1,\"name\":\"\\u00e9\\ud83d\\ude00\"}}"
+}
+test "events are names, or JSON when one has data" {
+    assert header_of(HxResponseTrigger.receive(["refresh", "close"]), HX_TRIGGER) == "refresh, close"
+    assert header_of(HxResponseTrigger.after_settle(["x"]), HX_TRIGGER_AFTER_SETTLE) == "x"
+    let both = HxResponseTrigger.after_swap([HxEvent.with_data("show-toast", "Saved!"), HxEvent.new("refresh")])
+    assert header_of(move both, HX_TRIGGER_AFTER_SWAP) == "{\"show-toast\":\"Saved!\",\"refresh\":null}"
+}
+test "several parts go in front of one answer" {
+    let r = clotweb.respond((clotweb.StatusCode.CREATED, HxRetarget { value: "#a" }, Option.Some(HxReswap { value: .OuterHtml }), HxResponseTrigger.receive(["a"]), "x"))
+    assert r.status == 201
+    assert r.header(HX_RETARGET) == .Some("#a")
+    assert r.header(HX_RESWAP) == .Some("outerHTML")
+    assert r.header(HX_TRIGGER) == .Some("a")
+}
+test "what htmx says about a request" {
+    let req = clotweb.request_of(http.TestReq.get("/").header("HX-Request", "true").header("HX-Boosted", "false").header("HX-Current-URL", "https://example.com/page").header("HX-Prompt", "Ada").header("HX-Target", "main").header("HX-Trigger", "save-btn").header("HX-Trigger-Name", "save"))?
+    assert hx_request(req)
+    assert !hx_boosted(req)
+    assert !hx_history_restore_request(req)
+    assert hx_current_url(req) == .Some("https://example.com/page")
+    assert hx_prompt(req) == .Some("Ada")
+    assert hx_target(req) == .Some("main")
+    assert hx_trigger(req) == .Some("save-btn")
+    assert hx_trigger_name(req) == .Some("save")
+    let plain = clotweb.request_of(http.TestReq.get("/"))?
+    assert !hx_request(plain)
+    assert hx_target(plain) is .None
+}

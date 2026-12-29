@@ -1,0 +1,5 @@
+namespace websocketdemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, clotweb.Stacks.Small, websocketdemo.clotapp.Live } { clotweb.start(4850)? }
+}

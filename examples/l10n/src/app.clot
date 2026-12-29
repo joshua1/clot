@@ -1,0 +1,13 @@
+namespace l10ndemo
+
+module_router!()
+
+// Loads `src/l10n/en.ftl`, `src/l10n/de.ftl` and so on, and lets `t!` translate them.
+messages!("./l10n/{locale}.ftl")
+
+// Sends the visitor from / to the locale that best fits the languages of their browser.
+#[page]
+fn redirect_to_locale(req: Request) -> View fails { Error } {
+    let locale = l10n.negotiate(l10n.accept_language(req), t.locales()) ?? locale!("en")
+    fail redirect(href!(l10ndemo.locale.page, path_locale: locale))
+}

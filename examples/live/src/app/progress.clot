@@ -1,0 +1,24 @@
+namespace livedemo.progress
+
+// Every emit replaces the previous one, so the page can narrate a long-running
+// task as it happens.
+#[page]
+pub fn page() -> View {
+    view! {
+        <h1>"Progress"</h1>
+        (live! {
+            for percent in 0..100 {
+                emit! {
+                    <p>
+                        "Working... "
+                        (percent)
+                        "%"
+                    </p>
+                }
+                // Ends the `live!` when the visitor leaves.
+                pause(std.time.millis(20))
+            }
+            emit! { <p>"Done!"</p> }
+        })
+    }
+}

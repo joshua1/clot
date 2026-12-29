@@ -1,0 +1,24 @@
+namespace openapidemo
+
+test "the document describes the routes that are there" {
+    provide { std.sys.Stdio.Capture, openapidemo.clotapp.Live } {
+        let answer = clotweb.ask(http.TestReq.get("/openapi.json"))
+        let text = answer.body_text() ?? ""
+        assert answer.status.to_u64() == 200 && (answer.header("Content-Type") ?? "").contains("json")
+        for part in ["\"/api/users\"", "\"/api/users/{user_id}\"", "\"Look up a user\"", "\"The page to show, starting at 1.\"", "\"A person with an account.\"", "\"bearer\""] { assert text.contains(part) }
+        assert !text.contains("/openapi.json")
+    }
+}
+priv fn allowed(move r: http.TestReq) -> http.TestReq { (move r).header("Authorization", "Bearer topcoat-demo") }
+
+test "the routes answer as they say" {
+    provide { std.sys.Stdio.Capture, openapidemo.clotapp.Live } {
+        assert (clotweb.ask(allowed(http.TestReq.get("/api/users"))).body_text() ?? "") == "[{\"id\":1,\"name\":\"Ada\"},{\"id\":2,\"name\":\"Grace\"}]"
+        assert (clotweb.ask(allowed(http.TestReq.get("/api/users?page=2"))).body_text() ?? "") == "[]" && clotweb.ask(allowed(http.TestReq.get("/api/users?page=x"))).status.to_u64() == 400
+        let made = clotweb.ask(allowed(http.TestReq.post("/api/users").body_json("{\"name\":\"Linus\"}")))
+        assert made.status.to_u64() == 201 && (made.body_text() ?? "") == "{\"id\":3,\"name\":\"Linus\"}"
+        assert (clotweb.ask(allowed(http.TestReq.get("/api/users/2"))).body_text() ?? "") == "{\"id\":2,\"name\":\"Grace\"}" && clotweb.ask(allowed(http.TestReq.get("/api/users/9"))).status.to_u64() == 404
+        // Without the token there is no answer.
+        assert clotweb.ask(http.TestReq.get("/api/users")).status.to_u64() == 401
+    }
+}

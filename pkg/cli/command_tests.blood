@@ -1,0 +1,127 @@
+namespace clotcli
+
+/// What `clot new` with these flags has, or why it can't be.
+priv fn asked_for(flags: Vec<str>) -> str {
+    let args: Vec<str> = ["new", "x"]
+    for f in flags { args.push(f.clone()) }
+    try {
+        let c = choices(told(args)?)?
+        let notes = settle(mut c)?
+        "${std.text.join(PARTS.filter({ p => c.of(p) == .Some(true) }).map { p => p.word() }, " ")}${if notes.is_empty() { "" } else { " +${notes.len()}" }}"
+    } catch { Trouble { message } => message }
+}
+priv fn why_not(args: Vec<str>) -> str { try { let t = told(args)?; "fine: ${std.text.join(t.words, " ")}" } catch { Trouble { message } => message } }
+
+test "options may stand anywhere, and wrong ones are explained" {
+    let t = told(["build", "--in", "app", "--asset-host=https://a.example/x=y"])?
+    assert t.words == ["build"] && t.value("--in") == .Some("app") && t.value("--asset-host") == .Some("https://a.example/x=y") && !t.has("--force")
+    assert told(["--in=app", "ui", "add", "button", "--force"])?.words == ["ui", "add", "button"]
+    assert why_not(["build", "--fast"]) == "`clot build` has no option `--fast`. `clot help` lists them"
+    assert why_not(["build", "--in"]) == "`--in` needs something after it" && why_not(["dev", "--release=yes"]) == "`--release` takes no value"
+    assert why_not(["bild", "--in", "x"]).contains("`clot help` says what there is") && why_not(["dev", "--help"]) == "fine: help"
+}
+test "a new app has what its flags say, and what that needs" {
+    assert asked_for(["--minimal"]) == "module" && asked_for(["--recommended"]) == "module database runtime ui tailwind icons font example"
+    assert asked_for(["--minimal", "--example", "--routing", "explicit"]) == "example"
+    // Components bring three things along, and say so.
+    assert asked_for(["--ui", "--routing", "module", "--database", "none", "--interaction", "none", "--no-example"]) == "module ui tailwind icons font +3"
+    assert asked_for(["--no-tailwind", "--no-ui", "--recommended"]) == "module database runtime icons font example"
+    assert asked_for(["--no-tailwind", "--recommended"]).starts_with("the components need Tailwind") && asked_for(["--ui", "--no-ui"]).ends_with("can't go together")
+    assert asked_for(["--routing", "files"]) == "`--routing` is `module` or `explicit`, not `files`" && asked_for(["--ui"]).starts_with("I need to know more: pass `--routing module`")
+    assert asked_for(["--minimal", "--interaction", "htmx"]) == "module" && asked_for(["--minimal", "--interaction", "jquery"]) == "`--interaction` is `runtime`, `htmx`, `datastar`, `alpine-ajax` or `none`, not `jquery`"
+    assert asked_for(["--minimal", "--font-family", "inter"]) == "`--font-family` needs `--font fontsource`"
+}
+test "the name of an app comes from its folder" {
+    assert package_name("My-App 2")? == "my_app_2" && last_part("a/my-app/") == "my-app" && quoted_path("a/b-c") == "a/b-c" && quoted_path("it's a") == "'it'\\''s a'"
+    for bad in ["", "2do", "a.b", "caf\u{e9}", "test", "html"] { let r: Option<str> = try package_name(bad); assert r.is_none() }
+}
+test "a template keeps the lines that apply" {
+    let t = "a\n//? ui\nb\n    //? icons\nc\n    //? else\nd\n    //? end\n//? else\ne\n//? end\nf"
+    assert picked_lines(t, []) == "a\ne\nf" && picked_lines(t, ["ui"]) == "a\nb\nd\nf" && picked_lines(t, ["ui", "icons"]) == "a\nb\nc\nf" && picked_lines(t, ["icons"]) == "a\ne\nf"
+}
+test "a new app has no word of its templates left, whatever it's made of" {
+    let changes: Vec<Vec<str>> = [[], ["--interaction", "none", "--example"], ["--routing", "explicit", "--database", "none", "--example"], ["--interaction", "htmx", "--example"], ["--interaction", "datastar", "--no-ui", "--example"], ["--interaction", "alpine-ajax", "--routing", "explicit", "--example"], ["--no-ui", "--no-tailwind", "--example"]]
+    for flags in [["--recommended"], ["--minimal"]] {
+        for more in changes {
+            let args: Vec<str> = ["new", "x"]
+            for f in flags { args.push(f.clone()) }
+            for f in more { args.push(f.clone()) }
+            for (path, text) in app_files("My app", "my_app", choices(told(args)?)?)? {
+                if path.starts_with("clot/") { continue }
+                for left in ["//?", "NAME", "TITLE", "NEEDS", "TODO_AT", "PATCH_TODO", "DELETE_TODO", "TOOLCHAIN", "_ROUTE", "THE_STYLES", "FAMILY", "FONT."] { assert !text.contains(left) || path == "README.md" }
+            }
+        }
+    }
+}
+test "clot dev reads the app and the packages it uses, not their comments" {
+    provide { std.sys.MemFs } {
+        for (path, text) in [
+            ("w/workspace.blood", "Workspace {\n    // members: [\"old\"]\n    members: [\"apps/shop\", \"pkg/*\"]\n}"), ("w/apps/shop/package.blood", "Package { name: \"shop\", deps: [Dep { name: \"cart\" }] }")
+            ("w/pkg/cart/package.blood", "Package { name: \"cart\", entry: \"cart.start\", deps: [Dep { name: \"money\", caps: [] }, Dep { name: \"http\", source: .Blood }] }")
+            ("w/pkg/money/package.blood", "Package {\n    // name: \"cash\"\n    name: \"money\"\n}"), ("w/pkg/unused/package.blood", "Package { name: \"unused\" }")
+        ] { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?; std.sys.write_text(path, text)? }
+        assert folders_of("w/apps/shop") == ["w/apps/shop", "w/pkg/cart", "w/pkg/money"]
+        assert entry_of(manifest("w/pkg/cart")) == .Some("cart.start") && entry_of(manifest("w/pkg/money")) == .Some("money.main")
+        assert folders_of("elsewhere") == ["elsewhere"]
+    }
+}
+test "clot dev notices the files a build reads, and no others" {
+    provide { std.sys.MemFs } {
+        for path in ["app/src/a.clot", "app/main.blood", "app/icons/x.svg", "app/gen/a.blood", "lib/b.blood"] { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?; std.sys.write_text(path, "1")? }
+        let seen = look(["app", "lib"], ["logo.png"])
+        for (path, counts) in [
+            ("app/src/a.clot", true), ("app/icons/x.svg", true), ("lib/b.blood", true), ("logo.png", true), ("app/styles.css", true)
+            ("app/gen/a.blood", false), ("app/notes.txt", false), ("app/src/.a.clot.swp", false), ("app/src/a.clot~", false), ("lib/b.clot", false)
+        ] {
+            std.sys.write_text(path, "longer")?
+            let now = look(["app", "lib"], ["logo.png"])
+            assert (now.view_of() != seen.view_of()) == counts
+            seen = move now
+        }
+    }
+}
+/// What the dev server answers, and the address it's told an app is at.
+priv fn asked(head: str, standing: Option<News>) -> (std.bytes.Bytes, bool, Option<str>) {
+    let (tx, open, turn) = (std.bytes.Bytes.new(), false, Turn {})
+    answer(head, standing, mut tx, mut open, mut turn)
+    (tx, open, turn.ready.clone())
+}
+test "the dev server answers pages and the app" {
+    let (js, _a, _b) = asked("GET /dev.js HTTP/1.1\r\n", .None)
+    assert (js.to_str()?).starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/javascript")
+    // The example of the WebSocket standard. Whoever comes later hears how things are.
+    let (tx, open, _c) = asked("GET /ws HTTP/1.1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", .Some(News.BuildFailed))
+    let hello = std.text.from_utf8_lossy(tx.view_of())
+    assert open && hello.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") && hello.contains("build-failed")
+    assert asked("GET /ready/127.0.0.1:3000 HTTP/1.1\r\n", .None).2 == .Some("127.0.0.1:3000")
+    // Any page could ask for this, and the terminal shows it.
+    for bad in ["GET /ready/\x1b[2J:1 HTTP/1.1", "GET /ready/example.com:80 HTTP/1.1", "GET /ready/3000 HTTP/1.1", "POST /ready/1.1.1.1:1 HTTP/1.1", "GET / HTTP/1.1", "", "GET /ws HTTP/1.1"] {
+        let (no, opened, told_ready) = asked("$bad\r\n", .None)
+        assert !opened && told_ready.is_none() && (std.text.from_utf8_lossy(no.view_of())).starts_with("HTTP/1.1 4")
+    }
+}
+test "a font's name is looked up, and a slip explained" {
+    let (found, missing) = families_for(["ROBOTO", "ROBOTOO"])
+    assert found.len() == 1 && found[0].id == "roboto" && found[0].name == "Roboto" && found[0].weights.contains(400) && found[0].styles.contains("normal")
+    assert missing.len() == 1 && missing[0].1.starts_with("Fontsource has no font `ROBOTOO`. Did you mean `ROBOTO`")
+    assert distance("kitten", "sitting", 5) == 3 && meant("zzzz", ["abc"]) == ""
+}
+test "an icon is found by its other names, with the size of its set" {
+    let set = parsed("{\"width\": 24, \"height\": 24, \"icons\": {\"check\": {\"body\": \"<path/>\"}, \"wide\": {\"body\": \"<g/>\", \"width\": 32}}, \"aliases\": {\"tick\": {\"parent\": \"check\"}, \"turned\": {\"parent\": \"check\", \"rotate\": 1}, \"round\": {\"parent\": \"round\"}}}", "x.json")?
+    let tick = from_set(set, "my", "tick")?
+    assert tick.name == "my:tick" && tick.view_box == "0 0 24 24" && tick.body == "<path/>" && from_set(set, "my", "wide")?.view_box == "0 0 32 24"
+    for (name, want) in [("chek", "has no `chek`. Did you mean `check`?"), ("turned", "a turned or mirrored icon"), ("round", "has no `round`")] {
+        let r: Result<clotc.IconData, Trouble> = try from_set(set, "my", name)
+        match r { .Ok(_) => { assert false }, .Err(t) => { assert t.message.contains(want) } }
+    }
+}
+test "a bundle that is made again loses what isn't in it, and nothing else" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("out")?
+        for (name, text) in [(".clot-files", "a.css\nb.css\n../c.css\n.d\n"), ("a.css", ""), ("b.css", ""), ("mine.txt", "")] { std.sys.write_text("out/$name", text)? }
+        std.sys.write_text("c.css", "")?
+        assert drop_bundled("out", ["b.css"])? == 1
+        assert !std.sys.Fs.exists("out/a.css")? && std.sys.Fs.exists("out/b.css")? && std.sys.Fs.exists("out/mine.txt")? && std.sys.Fs.exists("c.css")?
+    }
+    assert sized(999) == "999 B" && sized(46_312) == "46.3 kB" && sized(1_250_000) == "1.2 MB" && counted(1, "file") == "1 file" && counted(0, "file") == "0 files"
+}

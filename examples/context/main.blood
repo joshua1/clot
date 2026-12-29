@@ -1,0 +1,5 @@
+namespace contextdemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, contextdemo.PageViews.Counted, contextdemo.Greeting.Casual, contextdemo.Members.Known, contextdemo.Orders.Few, contextdemo.clotapp.Live } { clotweb.start(4760)? }
+}

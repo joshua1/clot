@@ -1,0 +1,9 @@
+/// Shows text, numbers and dates in the language of whoever reads them.
+Package {
+    name: "l10n"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "fluent" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

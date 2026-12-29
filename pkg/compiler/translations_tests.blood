@@ -1,0 +1,60 @@
+namespace clotc
+
+/// An app with Topcoat's messages for its own test of this, and these calls, one on each line from line 5.
+priv fn checks_of(calls: Vec<str>, texts: Vec<(str, str)>) -> SetCheck {
+    let text = "namespace app\n$SAYS\n\nfn f() -> str needs { l10n.Here } {\n${std.text.join(calls, "\n")}\n}\n"
+    match compile_checked([Source { path: "app.clot", text }], Extras { messages: [ftl(texts)] }) {
+        .Ok(made) => made.translations[0].clone()
+        .Err(problems) => SetCheck { at: Spot { path: "", line: 0, column: 0 }, path: problems[0].message.clone(), coverage: [], found: [] }
+    }
+}
+priv fn finding_lines(s: SetCheck) -> Vec<str> { s.found.map { f => "${if f.serious { "E" } else { "W" }} ${f.at.path.replace("src/", "").replace("l10n/", "")}:${f.at.line} ${f.message}" } }
+priv const OF_TOPCOAT: Vec<(str, str)> = [
+    ("de", "title = Willkommen\ngreeting = Hallo, { $$name }!\nsearch = Suche\nbrand = Topcoat\n    .label = Marke\n# Only here\nabout = Mehr zu { brand.label }\ndangling = Siehe { nowhere }\n")
+    ("de-CH", "title = Gruezi\nbrand = Topcoat\n")
+    ("en", "title = Welcome\ngreeting = Hello, { $$name }!\nsearch = Search\n    .placeholder = Type to search\nunused = Nobody uses this\nbroken = See { -brand } and { other }\n")
+]
+priv const CALLS: Vec<str> = ["t!(title)", "t!(greeting)", "t!(greeting, name: \"Ada\", extra: 1)", "t!(search.placeholder)", "t!(titel)"]
+
+test "missing, unused and broken translations are found where Topcoat finds them" {
+    let s = checks_of(CALLS, OF_TOPCOAT)
+    assert "${s.at}" == "src/app.clot:2:1" && s.path == "./l10n/{locale}.ftl"
+    let part = ["search.placeholder", "titel"]
+    assert s.coverage == [Coverage { locale: "de", keys: 4, missing: part.to_vec() }, Coverage { locale: "de-CH", keys: 4, missing: part.to_vec() }, Coverage { locale: "en", keys: 4, missing: ["titel"] }]
+    let wanted_lines: Vec<str> = [
+        "E app.clot:6 `greeting` uses `$$name`, but `t!` doesn't pass it"
+        "E app.clot:8 `search.placeholder` is missing in de, de-CH"
+        "E app.clot:9 no locale has `titel`; did you mean `title`?"
+        "E de.ftl:7 `brand` has no attribute `label` in de-CH"
+        "E de.ftl:8 `nowhere` is not defined"
+        "E en.ftl:6 `-brand` is not defined"
+        "E en.ftl:6 `other` is not defined"
+        "W app.clot:7 no locale uses the argument `extra` of `greeting`"
+        "W de.ftl:7 no `t!` uses `about`"
+        "W de.ftl:8 no `t!` uses `dangling`"
+        "W en.ftl:5 no `t!` uses `unused`"
+        "W en.ftl:6 no `t!` uses `broken`"
+    ]
+    let lines = finding_lines(s)
+    for i in 0..wanted_lines.len() { assert (lines.get_cloned(i) ?? "") == wanted_lines[i] }
+    assert lines.len() == wanted_lines.len()
+}
+test "arguments are looked for wherever a message has them" {
+    let ftl_text = "a = { b.c } { NUMBER($$n, minimumFractionDigits: 1) }\nb = B\n    .c = { $$deep ->\n        [one] { $$inner }\n       *[other] { -term(x: 1) }\n    }\n-term = { $$x }\n"
+    let lines = finding_lines(checks_of(["t!(a)"], [("en", ftl_text)]))
+    assert lines == ["E app.clot:5 `a` uses `$$deep`, but `t!` doesn't pass it", "E app.clot:5 `a` uses `$$inner`, but `t!` doesn't pass it", "E app.clot:5 `a` uses `$$n`, but `t!` doesn't pass it"]
+}
+test "messages that mention each other don't hold it up" {
+    let lines = finding_lines(checks_of(["t!(a)"], [("en", "a = { b }\nb = { a } { $$n }\n")]))
+    assert lines == ["E app.clot:5 `a` uses `$$n`, but `t!` doesn't pass it"]
+}
+test "only the `t!` of code counts" {
+    let lines = finding_lines(checks_of(["\"t!(nothing)\" // t!(nothing)", "// t!(nothing)", "t!(a, x: t!(b))"], [("en", "a = { $$x }\nb = B\nc = C\n")]))
+    assert lines == ["W en.ftl:3 no `t!` uses `c`"]
+}
+test "the nearest key is proposed" {
+    for (key, near) in [("titel", "title"), ("tilte", "title"), ("search.placehodler", "search.placeholder"), ("completely", ""), ("t", "")] {
+        let said = finding_lines(checks_of(["t!($key)"], [("en", "title = T\nsearch = S\n    .placeholder = P\n")]))[0].clone()
+        assert said.contains("did you mean `$near`?") == !near.is_empty()
+    }
+}

@@ -1,0 +1,61 @@
+namespace clotcli
+
+priv fn some_extra(name: str) -> Extra { extra_named(name) catch { Trouble { .. } => Extra { name: "", about: "", folders: [], deps: [], next: "" } } }
+priv const HTMX: str = "Dep { name: \"htmx\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }"
+
+test "a package's line goes to the end of the list" {
+    let x = some_extra("htmx")
+    assert with_deps("/// deps: [none]\nPackage {\n    name: \"a\"\n    deps: [\n        Dep { name: \"b\", caps: [] } // ]\n    ]\n}\n", x) == .Some("/// deps: [none]\nPackage {\n    name: \"a\"\n    deps: [\n        Dep { name: \"b\", caps: [] } // ]\n        $HTMX\n    ]\n}\n")
+    assert with_deps("Package {\n    deps: [Dep { name: \"]\" }]\n}", x) == .Some("Package {\n    deps: [Dep { name: \"]\" }\n        $HTMX\n    ]\n}")
+    assert with_deps("Package {\n    deps: []\n}", x) == .Some("Package {\n    deps: [\n        $HTMX\n    ]\n}")
+    // One that's there stays as it is.
+    let there = "Package {\n    deps: [Dep { name: \"htmx\", caps: [.Env] }]\n}"
+    assert with_deps(there, x) == .Some(there.clone())
+    for unclear in ["Package { name: \"a\" }", "Package {\n    deps: [\n}"] { assert with_deps(unclear, x).is_none() }
+    assert (with_deps("Package {\n    deps: []\n}", some_extra("rpc")) ?? "").split("Dep {").len() == 3
+}
+test "each package that can be added is there, with what it needs" {
+    for x in extras() {
+        let files = files_of(x)
+        for f in x.folders { assert files.any({ file => file.0 == "$f/package.blood" }) }
+        assert !files.any({ file => file.0.contains("_tests") }) && !x.about.is_empty() && !x.next.is_empty()
+        assert RESERVED.contains(x.name)
+    }
+    assert some_extra("alpine-ajax").name == "alpine_ajax" && files_of(some_extra("l10n")).any({ f => f.0 == "fluent/LICENSE-UNICODE" })
+    assert why_no_extra("shadcn").starts_with("there is no package `shadcn`. These are: htmx, datastar,")
+}
+priv fn why_no_extra(name: str) -> str { try { let _ = extra_named(name)?; "fine" } catch { Trouble { message } => message } }
+test "mail has its own way to TLS" {
+    let grants = "    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]"
+    assert without_tls_grants(grants) == "    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n    ]"
+    // The app that `clot new` makes has them in this form.
+    let c = choices(told(["new", "x", "--minimal"])?)?
+    for (path, text) in app_files("x", "x", c)? { if path == "workspace.blood" { assert without_tls_grants(text).split("Grant {").len() + 2 == text.split("Grant {").len() } }
+}
+
+/// The to-do pages of a new app with these flags, and the packages it has.
+priv fn list_of(flags: Vec<str>) -> (str, str, str) fails { Trouble } {
+    let args: Vec<str> = ["new", "x"]
+    for f in flags { args.push(f.clone()) }
+    let (page, one, packages) = ("", "", "")
+    for (path, text) in app_files("x", "x", choices(told(args)?)?)? {
+        if path == "src/app/todos.clot" { page = text.clone() }
+        if path == "src/app/todos/todo_id.clot" { one = text.clone() }
+        if path.starts_with("clot/") && path.ends_with("/package.blood") { packages.push("${path.split("/")[1]} ") }
+        if path == "package.blood" { for d in deps_of(text) { if packages.contains(d) || LIBRARIES.any({ l => l.0 == d }) { packages.push("+$d ") } } }
+    }
+    (page, one, packages)
+}
+test "a new app can use another library in the browser" {
+    let (page, one, packages) = list_of(["--recommended", "--interaction", "htmx"])?
+    assert page.contains("hx-post=(href!(create))") && one.contains("#[route(PATCH)]") && packages == "+htmx web htmx "
+    let (page2, one2, packages2) = list_of(["--minimal", "--example", "--routing", "explicit", "--interaction", "datastar"])?
+    assert page2.contains("datastar.Signals(new_todo)") && one2.contains("#[route(DELETE \"/todos/{todo_id}\")]") && packages2 == "+datastar web datastar "
+    let (page3, one3, packages3) = list_of(["--minimal", "--example", "--interaction", "alpine-ajax"])?
+    assert page3.contains("x-target=\"new_todo todos\"") && one3.contains("#[route(POST \"./toggle\")]") && packages3 == "+alpine_ajax web alpine_ajax "
+    let (page4, one4, packages4) = list_of(["--minimal", "--example"])?
+    assert page4.contains("<form method=\"post\"") && !one4.is_empty() && packages4 == "web "
+    let (page5, one5, packages5) = list_of(["--recommended"])?
+    assert page5.contains("#[shard]") && one5.is_empty() && packages5 == "web "
+    assert list_of(["--minimal", "--interaction", "htmx"])?.0.is_empty()
+}

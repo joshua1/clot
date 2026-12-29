@@ -1,0 +1,407 @@
+namespace clotc
+
+/// A mistake in a `.clot` file, with where it is.
+@derive(Eq, Show)
+pub struct Problem { pub path: str, pub line: u64, pub column: u64, pub message: str }
+
+/// A compiled file.
+pub struct Output { pub path: str, pub text: str }
+
+priv fn problem(path: str, b: [u8], bad: Bad) -> Problem {
+    let (line, from) = (1u64, 0u64)
+    let to = std.num.min(bad.at, b.len())
+    for i in 0..to { if b[i] == '\n' { line += 1; from = i + 1 } }
+    Problem { path: path.clone(), line, column: to - from + 1, message: bad.message.clone() }
+}
+
+/// The components clot itself provides.
+priv fn builtins() -> Vec<Sig> {
+    let param = Param { name: "", ty: "", kind: .Value, default: .None, mutable: false, at: 0 }
+    [
+        Sig { name: "runtime.script", full: "clotweb.runtime_script", role: .Component, params: [], needs: "", fails: "", stateful: false, calls: [] },
+        Sig {
+            name: "dev.script", full: "clotweb.dev_script", role: .Component, needs: "", fails: "", stateful: false, calls: []
+            params: [Param { name: "status_indicator", ty: "bool", default: .Some("true"), ..param.clone() }]
+        },
+        Sig {
+            name: "icon", full: "clotweb.icon", role: .Component, needs: "", fails: "", stateful: false, calls: [],
+            params: [
+                Param { name: "data", ty: "IconData", ..param.clone() },
+                Param { name: "size", ty: "Length", default: .Some("clotweb.Length.em(1.0)"), into: "clotweb.length", ..param.clone() },
+                Param { name: "label", ty: "str", default: .Some("\"\""), ..param.clone() },
+                Param { name: "attrs", ty: "Attributes", kind: .Attributes, default: .Some(""), ..param.clone() },
+            ],
+        },
+        Sig {
+            name: "font.link", full: "clotweb.font_link", role: .Component, needs: "", fails: "", stateful: false, calls: [],
+            params: [Param { name: "font", ty: "Font", ..param.clone() }, Param { name: "preload", ty: "bool", default: .Some("true"), ..param.clone() }],
+        },
+        Sig {
+            name: "link", full: "clotweb.link", role: .Component, needs: "", fails: "", stateful: false, calls: [],
+            params: [
+                Param { name: "href", ty: "str", ..param.clone() },
+                Param { name: "prefetch", ty: "clotweb.PrefetchMode", default: .Some(".Intent"), ..param.clone() },
+                Param { name: "attrs", ty: "Attributes", kind: .Attributes, default: .Some(""), ..param.clone() },
+                Param { name: "child", ty: "Child", kind: .Content, default: .Some(""), ..param.clone() },
+            ],
+        },
+    ]
+}
+
+/// Compiles every file of an app. The result has one `.blood` file for each `.clot` file and one
+/// more, `clot_app.blood`, which joins the pages, layouts and deferred components together.
+pub fn compile(files: Vec<Source>, move extras: Extras = Extras {}) -> Result<Vec<Output>, Vec<Problem>> {
+    match compile_checked(files, move extras) { .Ok(c) => .Ok(c.files), .Err(problems) => .Err(problems) }
+}
+/// What [[compile_checked]] makes.
+pub struct Compiled {
+    pub files: Vec<Output>
+    /// What there is to say about the app's translations, one for each `messages!`.
+    pub translations: Vec<SetCheck>
+}
+/// Like [[compile]], and checks the translations too.
+pub fn compile_checked(files: Vec<Source>, move extras: Extras = Extras {}) -> Result<Compiled, Vec<Problem>> {
+    let problems: Vec<Problem> = []
+    let modules: Vec<str> = []
+    for (set, whole) in sets_in(files) { if whole { modules.push(set.clone()) } }
+    let app = App { sigs: builtins(), defaults: [], extras, modules }
+    let (places, misplaced) = tree(files)
+    for (file, bad) in misplaced { problems.push(problem(files[file].path, files[file].text, bad)) }
+    for i in 0..files.len() {
+        let b: [u8] = files[i].text
+        app.file = i
+        app.here = places[i].clone()
+        try { read_file(mut app, b)? } catch { Bad { at, message } => problems.push(problem(files[i].path, b, Bad { at, message })) }
+    }
+    find_keepers(mut app)
+    app.known.app = "${shared_space(files.map { f => namespace_of(f.text) })}.clotapp"
+    for (file, bad) in read_contexts(mut app, files) { problems.push(problem(files[file].path, files[file].text, bad)) }
+    for (file, bad) in read_messages(mut app, files) { problems.push(problem(files[file].path, files[file].text, bad)) }
+    for s in meta_builtins() { app.sigs.push(s.clone()) }
+    if problems.is_empty() { for (file, bad) in route_problems(app) { problems.push(problem(files[file].path, files[file].text, bad)) } }
+    mark_live(mut app)
+    for (file, bad) in live_problems(app) { problems.push(problem(files[file].path, files[file].text, bad)) }
+    if !problems.is_empty() { return .Err(problems) }
+    app.known.serving.needs = layer_needs(files, app.known.serving.observer)
+    mark_stateful(mut app)
+    mark_guarded(mut app)
+    // What the browser calls through blood-rpc is found later, but what it needs is known.
+    let all_calls = app.known.procedures.clone()
+    if app.known.rpc is .Some(l) { for f in files { if f.text.contains("rpc.call(") { all_calls.push(rpc_sig(app, l, "", "", "/_clot/rpc/")); break } } }
+    let inside = targets(app, all_calls)
+    for d in 0..app.layers.len() { let total = layer_total(app, inside, d); app.known.layer_needs.push(total) }
+    let out: Vec<Output> = []
+    let deferred: Vec<u64> = []
+    let spaces: Vec<str> = []
+    let said: Vec<(u64, Call)> = []
+    let fallbacks: Vec<Sig> = []
+    let styles: Vec<Asset> = []
+    // Everything the browser can call.
+    let calls = app.known.procedures.clone()
+    for i in 0..files.len() {
+        let f = files[i]
+        let b: [u8] = f.text
+        let g = new_gen(b, app.known)
+        g.path = f.path.clone()
+        g.first_fallback = fallbacks.len()
+        try {
+            let _ = code(mut g, b, app, b.len(), false)?
+            flush(mut g)
+            for d in g.deferred { if !deferred.contains(d) { deferred.push(d) } }
+            let text = g.out.to_str() ?? ""
+            for proc in g.rpc { text.push(rpc_answer(app, g.known.space, proc, mut calls)) }
+            for one in g.files { let there = false; for a in styles { there = there || a.name == one.name }; if !there { styles.push(one.clone()) } }
+            for one in g.fallbacks { text.push(one.text); fallbacks.push(one.sig.clone()) }
+            for c in g.calls { said.push((i, c.clone())) }
+            out.push(Output { path: f.path.replace(".clot", ".blood"), text })
+            spaces.push(namespace_of(b))
+        } catch { Bad { at, message } => problems.push(problem(f.path, b, Bad { at, message })) }
+    }
+    if problems.is_empty() { for found in [layer_problems(app, deferred), late_problems(app, deferred), context_problems(app, deferred), meta_problems(app)] { for (file, bad) in found { problems.push(problem(files[file].path, files[file].text, bad)) } } }
+    if !problems.is_empty() { return .Err(problems) }
+    // The arguments of what is rendered elsewhere go in its own namespace, where their types resolve.
+    let placed: Vec<u64> = []
+    let sent = deferred.clone()
+    for d in 0..app.sigs.len() { if app.sigs[d].live && !(app.sigs[d].role is .Page(_)) && !sent.contains(d) { sent.push(d) } }
+    for i in 0..out.len() {
+        for d in sent {
+            let s = app.sigs[d]
+            if !has_args(s) || space_of(s) != spaces[i] || placed.contains(d) { continue }
+            placed.push(d)
+            let all = waiting(s).map { p => "pub ${p.name}: ${typed(p.ty)}" }
+            if takes_locale(s) { all.push("pub clot_locale: l10n.Locale") }
+            let fields = std.text.join(all, ", ")
+            out[i].text.push("\n@derive(std.Json)\npub struct ClotArgs$d { $fields }\n")
+        }
+    }
+    // So does what turns a browser's request for a shard into a call.
+    for d in 0..app.sigs.len() {
+        let s = app.sigs[d]
+        let made = if s.role is .Shard(_) { again(s, d) } else if takes_request(s) { around(app, s, d) } else { "" }
+        if s.live { made.push(live_entry(s, d)) }
+        for i in 0..out.len() { if spaces[i] == space_of(s) { out[i].text.push(made); break } }
+    }
+    for d in 0..app.routes.len() { out[app.routes[d].file].text.push(answered(app, app.routes[d], d)) }
+    for d in 0..app.layers.len() { out[app.layers[d].file].text.push(layer_entry(app, d)) }
+    for d in 0..app.known.procedures.len() {
+        let s = app.known.procedures[d]
+        for i in 0..out.len() { if spaces[i] == space_of(s) { out[i].text.push(asked(s)); out[i].text.push(again(s, d)); break } }
+    }
+    // Files on another host stay out of the program, and only the fonts' own stylesheets are in it.
+    if app.extras.host.is_none() { for a in app.extras.assets { styles.push(a.clone()) } }
+    out.push(Output { path: "clot_app.blood", text: "${app_file(app, deferred, calls, fallbacks, styles)}${router_function(app, files)}" })
+    if !styles.is_empty() { out.push(Output { path: "clot_files.blood", text: files_file(app, styles) }) }
+    .Ok(Compiled { translations: check_sets(app, files, said), files: out })
+}
+
+/// What the browser's calls of a procedure are checked against. It is never run.
+priv fn asked(s: Sig) -> str {
+    let params = std.text.join(s.params.map { p => "_${p.name}: ${typed(p.ty)}" }, ", ")
+    "\npub fn clot_ask_${s.name}($params) -> ${if s.returns.is_empty() { "()" } else { typed(s.returns) }} { clotweb.unanswered() }\n"
+}
+
+/// The function that renders shard `d`, or calls procedure `d`, with the arguments a browser sent.
+priv fn again(s: Sig, d: u64) -> str {
+    let needs = if s.needs.is_empty() { "" } else { " needs { ${one_line(s.needs)} }" }
+    let fails = if s.fails.is_empty() { "" } else { ", ${typed(one_line(s.fails))}" }
+    let body = ""
+    let args = ""
+    let sent: u64 = 0
+    for i in 0..s.params.len() {
+        let p = s.params[i]
+        if s.req_at == .Some(i) { args.push(", clot_req") }
+        if is_request(p.ty) { args.push(", clot_req"); continue }
+        body.push("    let ${p.name}: ${typed(p.ty)} = clotweb.argument(clot_sent, $sent)?\n")
+        args.push(", ${p.name}")
+        sent += 1
+    }
+    if s.req_at == .Some(s.params.len()) { args.push(", clot_req") }
+    body = "    clot_sent.expect($sent)?\n$body"
+    let q = if s.fails.is_empty() { "" } else { "?" }
+    let run = if s.role is .Shard(_) { "${if s.live { "clot_live$d" } else { s.name }}(mut clot_o$args)$q" }
+        else { "clotweb.give(mut clot_o, ${s.name}(${if args.is_empty() { "" } else { args[2..args.len()].clone() }})$q)" }
+    "\npub fn ${again_name(s, d)}(mut clot_o: clotweb.Out, clot_sent: clotweb.Sent${if reads_request(s) { ", clot_req: http.Request" } else { "" }})$needs fails { clotweb.Unfit$fails } {\n$body    $run\n}\n"
+}
+
+/// Does what the browser asks for take the request too?
+priv fn reads_request(s: Sig) -> bool {
+    if s.role is .Rpc(_) || s.req_at.is_some() { return true }
+    for p in s.params { if is_request(p.ty) { return true } }
+    false
+}
+/// The call that answers the browser script for shard `d` or call `d`, given the arguments it sent.
+priv fn browser_call(s: Sig, d: u64, args: str) -> str {
+    told(s, failures(s).0, "${space_of(s)}.${again_name(s, d)}(mut clot_o, $args${if reads_request(s) { ", req" } else { "" }})?", "clotweb.Unfit { .. } => fail clotweb.Unfit {}, ")
+}
+
+priv fn again_name(s: Sig, d: u64) -> str { match s.role { .Shard(_) => "clot_shard$d", .Rpc(_) => s.name.clone(), _ => "clot_procedure$d" } }
+
+/// The function that answers the browser's calls of blood-rpc constant `proc`, which a file in
+/// `space` makes. The layer lives as long as the call.
+priv fn rpc_answer(app: App, space: str, proc: str, mut calls: Vec<Sig>) -> str {
+    let layer = app.known.rpc ?? return ""
+    let url = rpc_url(space, proc)
+    // Two files of one namespace can call the same constant.
+    for c in calls { if c.role is .Rpc(u) && u == url { return "" } }
+    let name = "clot_rpc${calls.len()}"
+    let sig = rpc_sig(app, layer, space, name, url)
+    calls.push(sig.clone())
+    "\npub fn $name(mut clot_o: clotweb.Out, clot_sent: clotweb.Sent, clot_req: http.Request) needs { ${sig.needs} } fails { clotweb.Unfit } {\n    provide { ${layer.full}, ${app.known.serving.observer} } { clotrpc.answer(mut clot_o, $proc, clot_sent, clot_req)? }\n}\n"
+}
+
+priv fn rpc_sig(app: App, layer: Sig, space: str, name: str, url: str) -> Sig {
+    let needs: Vec<str> = []
+    add_needs(mut needs, layer)
+    add_needs(mut needs, observer_sig(app.known.serving))
+    Sig { name: name.clone(), full: "$space.$name", role: .Rpc(url.clone()), params: [], needs: std.text.join(needs, ", "), fails: "", stateful: false, calls: [] }
+}
+
+/// The two functions of the app's layer that answer the browser script, for its shards or its
+/// procedures.
+priv fn answers(app: App, sigs: Vec<Sig>, what: str, mut all: Vec<str>, mut beside: str) -> str {
+    let (routes, arms, asks) = ("", "", false)
+    let needs: Vec<str> = []
+    for d in 0..sigs.len() {
+        let s = sigs[d]
+        let url = match s.role { .Shard(u) => u.clone(), .Procedure(u) => u.clone(), .Rpc(u) => u.clone(), _ => { continue } }
+        routes.push("        clotweb.Route { pattern: ${quoted(url)}, id: $d },\n")
+        let around = layers_at(app, url)
+        if around.is_empty() {
+            let own: Vec<str> = []
+            add_needs(mut own, s)
+            arms.push("                $d => ${without_context(app, own, browser_call(s, d, "args"))}\n")
+            asks = asks || reads_request(s)
+            also(mut needs, beyond_context(app, own))
+        } else {
+            let first = (if s.role is .Shard(_) { SHARD_TARGETS } else { CALL_TARGETS }) + d
+            arms.push("                $d => { return .Reply(${enter_layer(app, around[0], first, ", args: args.clone()")}) }\n")
+            asks = true
+            also(mut needs, app.known.layer_needs[around[0]])
+        }
+    }
+    if arms.is_empty() { return "" }
+    also(mut all, asked_of_app(needs))
+    let body = "        try {\n            match id {\n$arms                _ => { clotweb.anything()?; return .Failed }\n            }\n            .Done\n        } catch {\n            clotweb.Unfit { .. } => .Refused${catches(true, true, "            ")}\n        }\n"
+    "    fn ${what}s() -> Vec<clotweb.Route> { [\n$routes    ] }\n${answering(what, "id: u64, args: clotweb.Sent", if asks { "req" } else { "_req" }, body, needs, mut beside)}"
+}
+
+/// Does a layout at `layout` go around the page at `page`?
+priv fn covers(layout: str, page: str) -> bool {
+    layout == "/" || layout == page || page.starts_with("$layout/")
+}
+
+/// The namespace all of `spaces` are in: `shop` for `shop.cart` and `shop.home`.
+priv fn shared_space(spaces: Vec<str>) -> str {
+    if spaces.is_empty() { return "app" }
+    let shared = spaces[0].split(".")
+    for s in spaces {
+        let parts = s.split(".")
+        let same: u64 = 0
+        while same < shared.len() && same < parts.len() && shared[same] == parts[same] { same += 1 }
+        shared.truncate(same)
+    }
+    if shared.is_empty() { spaces[0].clone() } else { std.text.join(shared, ".") }
+}
+
+/// The namespace a component is in.
+priv fn space_of(s: Sig) -> str { s.full[..s.full.len() - s.name.len() - 1].clone() }
+
+/// The type that carries the arguments of deferred component `d`.
+priv fn args_type(app: App, d: u64) -> str { "${space_of(app.sigs[d])}.ClotArgs$d" }
+
+/// Adds what `s` needs.
+priv fn add_needs(mut all: Vec<str>, s: Sig) {
+    for n in s.needs.split(",") {
+        let one = n.trim()
+        if one.is_empty() { continue }
+        let full = full_need(space_of(s), one)
+        if !all.contains(full) { all.push(full) }
+    }
+}
+
+/// Page `d` in its layouts, as code: whether it can fail, whether it reads the request, and what it needs.
+priv struct PageCall { priv body: str, priv known: bool, priv asks: bool, priv needs: Vec<str> }
+priv fn page_call(app: App, d: u64, path: str) -> PageCall {
+    let s = app.sigs[d]
+    let needs: Vec<str> = []
+    add_needs(mut needs, s)
+    let layouts: Vec<(str, u64)> = []
+    for i in 0..app.sigs.len() { if app.sigs[i].role is .Layout(at) { if covers(at, path) { layouts.push((at.clone(), i)) } } }
+    layouts.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => a.0.len().cmp(b.0.len()) }
+    // From the inside out, noting whether anything so far can fail.
+    let asks = takes_request(s)
+    let (known, other) = failures(s)
+    known = known || asks
+    let body = told(s, known, if asks { "${if s.live { entry_of(s) } else { "${space_of(s)}.clot_page$d" }}(mut clot_o, req)?" } else { "${entry_of(s)}(mut clot_o)${if known || other { "?" } else { "" }}" })
+    known = known || other
+    for i in 0..layouts.len() {
+        let (_at, n) = layouts[layouts.len() - 1 - i]
+        let l = app.sigs[n]
+        let (a, b) = failures(l)
+        add_needs(mut needs, l)
+        let slot = "{ mut clot_o => $body; }"
+        if has_guarded(l) {
+            // The layout deals with what the page fails with.
+            if known { slot = "{ mut clot_o => ${keeping("$body; ")}}" }
+            known = false
+        }
+        known = known || a || takes_request(l)
+        asks = asks || takes_request(l)
+        body = told(l, known, if takes_request(l) { "${space_of(l)}.clot_layout$n(mut clot_o, req, $slot)?" } else { "${l.full}(mut clot_o, $slot)${if known || b { "?" } else { "" }}" })
+        known = known || b
+    }
+    let (first, fallible) = describing(app, s, layouts.map { l => l.1 }, mut needs)
+    let (whole, failing, asking) = with_context(app, s, layouts.map { l => l.1 }, "$first$body", mut needs)
+    PageCall { body: whole, known: known || fallible || failing, asks: asks || asking || !first.is_empty(), needs }
+}
+
+/// The file that joins an app together: its routes, each page inside its layouts, and the
+/// components that render after a page is sent.
+priv fn app_file(app: App, deferred: Vec<u64>, calls: Vec<Sig>, fallbacks: Vec<Sig>, styles: Vec<Asset>) -> str {
+    let needs: Vec<str> = []
+    let routes = ""
+    let pages = ""
+    let (known, asks) = (false, false)
+    let id: u64 = 0
+    for d in 0..app.sigs.len() {
+        let s = app.sigs[d]
+        let .Page(path) = s.role else { continue }
+        routes.push("        clotweb.Route { pattern: ${quoted(pattern(path))}, id: $id${if s.any { ", any: true" } else { "" }} },\n")
+        let page = page_call(app, d, path)
+        let around = layers_at(app, path)
+        if around.is_empty() {
+            pages.push("            $id => { ${page.body}; }\n")
+            known = known || page.known
+            asks = asks || page.asks
+            also(mut needs, page.needs)
+        } else {
+            pages.push("            $id => { return .Reply(${enter_layer(app, around[0], id, "")}) }\n")
+            known = true
+            asks = true
+            also(mut needs, app.known.layer_needs[around[0]])
+        }
+        id += 1
+    }
+    // What only the pages need so far.
+    let page_needs = std.mem.replace(mut needs, asked_of_app(needs))
+    let beside = ""
+    let parts = ""
+    let part_needs: Vec<str> = []
+    for d in deferred {
+        let mine: Vec<str> = []
+        add_needs(mut mine, app.sigs[d])
+        // Its locale comes with its arguments.
+        also(mut part_needs, mine.filter { n => n != HERE })
+        parts.push("            $d => { ${from_args(app, d, entry_of(app.sigs[d]))}; }\n")
+    }
+    let later = ""
+    let later_needs: Vec<str> = []
+    for i in 0..fallbacks.len() {
+        add_needs(mut later_needs, fallbacks[i])
+        later.push("            $i => ${told(fallbacks[i], true, "${fallbacks[i].full}(mut clot_o, move error)?")}\n")
+    }
+    also(mut needs, part_needs)
+    also(mut needs, later_needs)
+    let again = lives(app, mut needs)
+    needs = asked_of_app(needs)
+    again.push(answers(app, app.sigs, "shard", mut needs, mut beside))
+    again.push(answers(app, calls, "procedure", mut needs, mut beside))
+    again.push(endpoints(app, mut needs, mut beside))
+    again.push(mounts(app, mut needs))
+    if !later.is_empty() { again.push("    fn fallback(kind: u64, move error: clotweb.Error, mut clot_o: clotweb.Out, ${lines_for(later_needs)}) -> Option<clotweb.Error> {\n${streaming(later_needs, ".None", what_failed("kind", later))}    }\n") }
+    let inside = ""
+    let all = targets(app, calls)
+    for d in 0..app.layers.len() { inside.push(next_function(app, all, d)) }
+    // Every page's answer: the page itself, or what it failed with.
+    let choose = "match id {\n$pages            _ => { return .Failed }\n        }\n        .Done\n"
+    let page = if pages.is_empty() { "        let _ = id\n        .Failed\n" } else if known { "        try {\n        $choose        } catch {${catches(true, false, "            ")}\n        }\n" } else { "        $choose" }
+    let files = ""
+    for i in 0..styles.len() { files.push("            ${quoted(styles[i].name)} => .Some(clotweb.File { content_type: ${quoted(styles[i].content_type)}, text: FILE_$i.clone(), packed: ${text_in(styles[i]).is_none()} })\n") }
+    "// GENERATED by clot. Do not edit.\nnamespace ${app.known.app}\n\n/// This app's pages.\npub layer Live: clotweb.Pages${wants(needs)} {\n    fn routes() -> Vec<clotweb.Route> { [\n$routes    ] }\n${answering("page", "id: u64", if asks { "req" } else { "_req" }, page, page_needs, mut beside)}    fn part(kind: u64, args: str, mut clot_o: clotweb.Out, ${lines_for(part_needs)}) -> Option<clotweb.Error> {\n        let _ = args\n${streaming(part_needs, ".None", what_failed("kind", parts))}    }\n    fn file(name: str) -> Option<clotweb.File> {\n        match name {\n$files            _ => .None\n        }\n    }\n$again}\n$beside$inside${context_services(app)}"
+}
+
+/// What a file says, when it's text rather than, say, an image.
+priv fn text_in(a: Asset) -> Option<str> {
+    if a.data.contains(0) { return .None }
+    (try std.text.from_utf8_slice(a.data)).ok()
+}
+/// The files the app serves, apart from the rest of it as they can be large. What isn't text is written in
+/// base64: Blood takes megabytes of that in its stride, and an app stays one file.
+priv fn files_file(app: App, files: Vec<Asset>) -> str {
+    let out = "// GENERATED by clot. Do not edit.\nnamespace ${app.known.app}\n"
+    for i in 0..files.len() {
+        out.push("\n// ${files[i].name}\npriv const FILE_$i: str = ")
+        out.push(quoted(text_in(files[i]) ?? std.enc.base64_str(files[i].data, .Standard)))
+        out.push("\n")
+    }
+    out
+}
+
+/// The last parameter of what may keep something open.
+priv fn lines_for(needs: Vec<str>) -> str { if needs.contains(STREAMS) { "l: view clotweb.Lines" } else { "_l: view clotweb.Lines" } }
+
+/// `match on { arms }`, answering with what it failed with, if it did.
+priv fn what_failed(on: str, arms: str) -> str {
+    if arms.is_empty() { return "        let _ = $on\n        .None\n" }
+    "        try {\n            match $on {\n$arms                _ => clotweb.either()?\n            }\n            .None\n        } catch {\n            $KNOWN_ARM .Some($SAME_ERROR)\n            _ => .Some(clotweb.internal_server_error())\n        }\n"
+}

@@ -1,0 +1,141 @@
+namespace clotweb
+
+// Event streams and topics. What an event looks like has the cases of Topcoat's own tests.
+
+priv fn on_the_line(e: SseEvent) -> str {
+    let out = std.bytes.Bytes.new()
+    if write_event(e, mut out) is .Some(why) { return "refused: $why" }
+    out.into_str_lossy()
+}
+@derive(std.Json)
+priv struct Progressing { pub percent: u64 }
+
+test "an event is written as browsers read it" {
+    assert on_the_line(SseEvent.new().event("tick").data("42").id("7").retry(std.time.seconds(1))) == "event: tick\ndata: 42\nid: 7\nretry: 1000\n\n"
+    assert on_the_line(SseEvent.new().json_data(Progressing { percent: 10 })) == "data: {\"percent\":10}\n\n"
+    // A field for each line, whichever way lines end.
+    assert on_the_line(SseEvent.new().data("a\nb\r\nc\rd")) == "data: a\ndata: b\ndata: c\ndata: d\n\n"
+    assert on_the_line(SseEvent.new().data("")) == "data: \n\n"
+    assert on_the_line(SseEvent.new().comment("still here")) == ": still here\n\n"
+    assert on_the_line(SseEvent.new()) == "\n"
+    assert on_the_line(SseEvent.new().event("a\nb")) == "refused: invalid server-sent event: the event type contains a line break"
+    assert on_the_line(SseEvent.new().id("a\rb")) == "refused: invalid server-sent event: the event id contains a line break or null character"
+}
+
+/// `/ticks` streams, `/none` answers with a 404, `/broken` fails after two events, `/wait` waits for a topic.
+priv layer Ticking: Pages needs { Stacks, Topics } {
+    fn routes() -> Vec<Route> { [] }
+    fn page(_id: u64, _req: http.Request, mut _o: Out, _l: view Lines) -> Answer { .Failed }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+    fn has_live() -> bool { true }
+    fn is_many() -> bool { Stacks.is_many() }
+    fn on_stack(stack: u64, who: u64, job: () -> ()) -> u64 { Stacks.run(stack, who, job) }
+    fn nap(l: view Lines, id: RunId, until: Option<u64>) { l.nap(id, until) }
+    fn endpoints() -> Vec<Endpoint> { ["/ticks", "/none", "/broken", "/wait", "/quiet"].to_vec().map { p => Endpoint { method: .Get, pattern: p.clone(), keeps: .Events } } }
+    fn endpoint(id: u64, req: http.Request, l: view Lines, run: Option<RunId>) -> Answer {
+        provide { Streams.Of(l, run) } {
+            let made: Result<http.Response, Error> = try stream_of(id, req)
+            .Reply(match made { .Ok(r) => r, .Err(e) => respond(e) })
+        }
+    }
+}
+priv fn stream_of(id: u64, req: http.Request) -> http.Response needs { Streams, Topics } fails { Error } {
+    if id == 1 { fail not_found() }
+    let from = std.num.parse_u64(last_event_id(req) ?? "0") ?? 0
+    let on = Topics.subscribe("news")
+    let sse = Sse.here()
+    if id == 4 { sse = sse.keep_alive(KeepAlive.new().interval(std.time.millis(1)).text("on")) }
+    sse.stream() { mut events =>
+        if id == 3 {
+            for _i in 0..2 { events.wait_for(mut on)?; events.send(SseEvent.new().data("news"))? }
+            return
+        }
+        if id == 4 { events.pause(std.time.seconds(20))? }
+        for i in from..from + 3 {
+            events.send(SseEvent.new().data("$i"))?
+            if id == 2 && i == 1 { fail broken("no more") }
+        }
+        if from == 7 { while true { events.send(SseEvent.new().data("on"))? } }
+    }?
+}
+priv fn request_with(headers: str, path: str) -> Option<http.Request> {
+    let rx = text_of("GET $path HTTP/1.1\r\nHost: here\r\n$headers\r\n")
+    let scan: u64 = 0
+    match http.next_request_with_limits(rx, mut scan, http.ConnLimits { max_body: 0 }) { .Whole { req } => .Some(http.Request.from_wire(req, move rx)), _ => .None }
+}
+/// Asks for route `id`: its status, the type of its answer, and the response it's sent in.
+priv fn tune_in(l: view Lines, id: u64, headers: str = "") -> (u16, str, Reply) needs { Pages, std.sys.Stdio } {
+    let flight = Reply { connection: 2, request: std.sync.next_unique_id() }
+    let .Some(req) = request_with(headers, "/") else { return (0, "", flight) }
+    match stream(id, req, l, Way { flight }, "the route") {
+        .Reply(r) => (r.status, r.content_type.clone(), flight)
+        .Pull { head, .. } => (head.status, head.headers.get("content-type") ?? "?", flight)
+        _ => (0, "", flight)
+    }
+}
+
+test "a route streams events until it ends or the visitor leaves" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics.Memory } {
+        provide { Stacks.Threads, Ticking } {
+            with_threads(1) { l =>
+                let (status, kind, flight) = tune_in(l, 0)
+                assert status == 200 && kind == "text/event-stream"
+                assert rest_of(l, flight) == "data: 0\n\ndata: 1\n\ndata: 2\n\n"
+                assert all_over(l)
+                // One that comes back goes on where it was.
+                assert rest_of(l, tune_in(l, 0, "Last-Event-ID: 41\r\n").2).starts_with("data: 41\n\n")
+                assert all_over(l)
+                let endless = tune_in(l, 0, "Last-Event-ID: 7\r\n").2
+                assert rest_of(l, endless, 5).ends_with("data: on\n\n")
+                assert tune_in(l, 0).0 == 503
+                l.forget(endless)
+                assert all_over(l)
+                // It hasn't started to stream when it answers with something else.
+                assert tune_in(l, 1).0 == 404
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert rest_of(l, tune_in(l, 2).2) == "data: 0\n\ndata: 1\n\n"
+                assert all_over(l)
+                assert std.sys.Stdio.Capture.stderr_text()? == "clot: the route GET /broken failed: no more\n"
+            }
+        }
+    }
+}
+test "a stream waits for a topic, and a quiet one is kept alive" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics.Memory } {
+        provide { Stacks.Threads, Ticking } {
+            with_threads(1) { l =>
+                let news = tune_in(l, 3).2
+                assert sent(l, news) == ("", false)
+                Topics.publish("weather")
+                Topics.publish("news")
+                assert rest_of(l, news, 1) == "data: news\n\n"
+                Topics.publish("news")
+                assert rest_of(l, news) == "data: news\n\n"
+                assert all_over(l)
+                let quiet = tune_in(l, 4).2
+                rest_a_little()
+                l.beat(std.sync.wait_clock_ns() + 10_000_000)
+                l.beat(std.sync.wait_clock_ns() + 90_000_000)
+                assert sent(l, quiet) == (": on\n\n", false)
+                l.forget(quiet)
+                assert all_over(l)
+                l.beat(std.sync.wait_clock_ns() + 90_000_000_000)
+                assert l.board.with { mut b => b.beating.is_empty() }
+            }
+        }
+    }
+}
+test "an app's own tests get what a route streams at first" {
+    provide { std.sys.Stdio.Capture, Topics.Memory } {
+        provide { Stacks.Threads, Ticking } {
+            let ticks = ask(http.TestReq.get("/ticks"))
+            assert ticks.status == 200 && ticks.body_text()? == "data: 0\n\ndata: 1\n\ndata: 2\n\n"
+            assert ticks.header("cache-control") == .Some("no-cache")
+            assert ask(http.TestReq.get("/none")).status == 404
+            assert ask(http.TestReq.get("/broken")).status == 500
+            // One that never ends is cut off.
+            assert ask(http.TestReq.get("/ticks").header("Last-Event-ID", "7")).body_text()?.split("\n\n").len() == TRIAL_EVENTS + 1
+        }
+    }
+}

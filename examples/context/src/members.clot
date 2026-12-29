@@ -1,0 +1,24 @@
+namespace contextdemo
+
+// Nothing under /members runs for a visitor who isn't one: not the pages, and not the route.
+#[layer("/members")]
+fn members_only(req: Request, next: Next<CurrentMember>) -> Response needs { Members } fails { Error } {
+    let token = (req.header("authorization") ?? "").replace("Bearer ", "")
+    let member = Members.named(token) ?? fail unauthorized()
+    let answer = provide { CurrentMember.Is(member) } { next.run(req)? }
+    // Nor may a shared cache keep what it sent.
+    answer.with_header("Cache-Control", "private, no-store")
+}
+
+#[page("/members")]
+fn members() -> View needs { CurrentMember } {
+    view! {
+        <h1>
+            "Welcome back, "
+            (CurrentMember.name())
+        </h1>
+    }
+}
+
+#[route(GET "/members/name")]
+fn member_name() -> str needs { CurrentMember } { CurrentMember.name() }

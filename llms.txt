@@ -1,0 +1,123 @@
+# Clot
+
+> Server-rendered web framework for Blood, modelled on Topcoat (Rust). `.clot` files hold Blood plus `#[attributes]` and macros such as `view! { }`; the command `clot` compiles them to Blood in `gen/`. `$(...)` runs on the server and, as JavaScript, in the browser. No client WASM, no `async`, no `cx`. Experimental, on a pre-alpha language.
+
+The linked guides describe the APIs in this checkout, and every code block in them compiles. See `examples/<feature>/src/` for runnable examples and `demos/admin/` for a whole app. Read the guide or the source for details.
+
+## Start
+
+Needs Blood 0.0.23. `./scripts/dev.sh` makes `bin/clot`; then `clot new app --recommended`, `cd app`, `clot dev` (build, run, reload; port 3000, or `HOST`/`PORT`). `--minimal` is a small app without a database; without either, `clot new` asks. Edit `src/app.clot` and `src/app/`, never `gen/`. Compile only: `clot build`, then `blood check`, `blood test` or `blood build app.main`. Layout: `package.blood`, `workspace.blood`, `main.blood`, `src/*.clot`, `styles.css`, `clot/` (the app's copy of the packages). `clot add [htmx|datastar|alpine_ajax|openapi|l10n|mail|worker|rpc]` copies an optional package in and names it in `package.blood`. See [manual setup](docs/manual_setup.md), [creating an app](docs/cli/new.md).
+
+A `.clot` file starts with `namespace app` or `namespace app.part`:
+
+```blood
+module_router!()
+
+#[page]
+fn home() -> View {
+    let count = signal(0)
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head><title>"Hello"</title> dev.script() runtime.script()</head>
+            <body>
+                greeting(name: "World")
+                <button @click=$(|_e| count.increment())>$(count.get())</button>
+            </body>
+        </html>
+    }
+}
+
+#[component]
+fn greeting(name: str) -> View { view! { <h1>"Hello, " (name) "!"</h1> } }
+```
+
+`main.blood`, where `APP` is the app's namespace:
+
+```blood main
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, APP.clotapp.Live } { clotweb.start(3000)? }
+}
+```
+
+`provide` lists every service the app uses, `APP.clotapp.Live` last. A page's `needs { ... }` that nobody provides is a compile error. There is nothing to register: pages, routes, shards, procedures, assets and fonts are found when clot compiles. In a `.clot` file, clot's names (`Request`, `Json`, `not_found`, `signal`, `Url`, `StatusCode` ...) need no prefix and can't be redefined; in `.blood` files they are `clotweb.Json` and so on.
+
+Format macros with `clot fmt` (`--check`, `--stdin`): it leaves the Blood around them alone.
+
+## Blood, for those who know Rust
+
+- `let` can be changed, without `mut`. Strings are `str` and interpolate `$name` and `${expr}`; `$$` is a dollar. No `&`, no lifetimes: parameters are borrowed.
+- `fn f(x: T) -> U needs { Service } fails { Error }`; `f()?` passes a failure on, `f() ?? other` replaces it, `f() ?? fail not_found()`, `fail e`. `Option` is `.Some(x)`/`.None`; `if x is .Some(v)`; `x ?? other`.
+- Arithmetic that overflows, a bad index or a division by zero outside `$(...)` **ends the whole program**. Limit numbers from visitors with `std.num.clamp`, use `get_view`/`get_cloned` for lists.
+- There is no `async`: code that waits holds a thread. See [threads](docs/threads.md).
+
+## Routing and HTTP
+
+- [Module routing](docs/router/module.md): `module_router!()` in one file makes that file `/`; the folder of the same name holds the rest. File and folder names become segments with hyphens; `_name` groups files without a segment. [`segment!(rename: "...")`](docs/router/segment.md) or `kind: Static|Group|Param|CatchAll` changes one. [`module_param!(post_id)`](docs/router/module_param.md) in `posts/id.clot` makes `/posts/{post_id}`. Give each file its own namespace.
+- [`#[page]`](docs/router/page.md) `fn x() -> View` answers GET. `#[page("/a/{id}")]` is a whole address, `#[page("./edit")]` continues the file's. [`#[route(POST "/a")]`](docs/router/route.md) takes `GET`, `[PUT, PATCH]` or `*`. GET also answers HEAD. `/a/` leads to `/a`.
+- [`#[layout]`](docs/router/layout.md) `fn x(slot: Slot) -> View` wraps pages below its address and shows them with `(slot)`. [`#[layer]`](docs/router/layer.md) `fn x(req: Request, next: Next<CurrentUser>) -> Response fails { Error }` goes around pages, routes, shards and procedures, and calls `provide { CurrentUser.Is(user) } { next.run(req)? }`; plain `Next` provides nothing. Shards and procedures without an address of their own are below `/` only.
+- [Path parameters](docs/router/path_param.md) are parameters with the same name: `/posts/{id}` and `id: u32`. `#[path_param(error = not_found)] id: u32` replaces the 400 for a bad one. `{*rest}` is a `Vec<str>`.
+- [Query](docs/router/query_params.md): `#[query_params(error = redirect("?"))] struct Filter { page: Option<u32> }`, taken as `filter: Filter`.
+- [Links](docs/router/href.md): always `href!(handler, id: 42)`, with `.with("page", "2")`, `.query(filter)`, `.fragment("top")`, `.absolute()`, `.is_current(req)`, `.resolve()`. Another file's page is `href!(app.posts.show, id: 1)`. Works in `redirect(...)` and `see_other(...)`.
+- [Bodies](docs/router/content.md): a handler takes `Json(x): Json<T>`, `Form(x): Form<T>` (from the query in a page or GET route), `RawForm`, `Multipart`, `Bytes`, `str`, `Request`, or an `Option` of one. Derive `std.Json` for JSON and `http.Query` for forms. It returns `str`, `Json`, `Form`, `Html`, `Bytes`, `View`, `StatusCode`, `Response` or nothing, with status and headers in front: `(StatusCode.CREATED, [("Location", "/a")], Json(x))`. Own types: `FromRequest`, `IntoResponse`, `IntoResponseParts`. Limit 2 MB; `with(BodyLimit.max(n))` on the route.
+- [Errors](docs/router/error.md): `fail not_found()`, `bad_request("why")` (shown to the visitor), `unauthorized()`, `forbidden()`, `redirect(a)` (307), `see_other(a)` (303, after a POST), `rewrite("/other")` (another page under this address; a value can go along). Other failures are a 500, with the reason in the terminal only. `not_found!()` gives every unknown address a page inside your layouts.
+- Requests that change something and come from another website get a 403; `with(OriginPolicy.trust_origins(["https://..."]))` on the route allows some. That isn't a sign-in check.
+- [`with(...)`](docs/context.md#values-from-pages-and-layouts) on a page or layout holds values made once for each request: `with(Section.Orders)`. Read the closest with `context<Section>()` and `needs { Context<Section> }`; `try_context`/`iter_context` need `Context<Option<Section>>`.
+
+## Views and state
+
+- [`view!`](docs/view/view.md): text is bare or `"quoted"` (quote text with brackets), `(expr)` shows a value safely, `(unescaped(html))` doesn't make it safe. Close every element except void ones. `if`, `if let`, `for`, `match`, `let x = ...;` work between elements and in tags.
+- Attributes: `disabled=(bool)` and `title=(Option)` may leave the attribute out; `disabled="false"` is still disabled; `aria-expanded` needs `"true"`/`"false"`. `x=(("a", b, "c"))` joins values. `(attrs)` puts [`attributes! { ... }`](docs/view/attributes.md) in; the last of two wins.
+- [Classes](docs/view/class.md): `class=(class!("base", optional, "on" if active else "off"))`.
+- [Components](docs/view/component.md): `panel(title: "Hi", <p>"Content"</p>)`: named arguments, a comma, then content without commas. Content is `#[default] child: Child`. `#[default]` or `#[default(80)]` makes an argument optional. A struct can hold [shared props](docs/view/props.md). Components are rendered in order; `all { a(), b() }` runs queries at the same time.
+- `#[key(item.id)] for item in items { ... }` is needed when something in the loop has a signal, shard or live part. `element_id()` gives an id for `for=`/`aria-*`.
+- `(StatusCode.GONE)` and `(("Cache-Control", "no-store"))` in a view set status and headers; the first in the page wins.
+- [`#[memoize]`](docs/context/memoize.md) `fn user() -> Option<User> needs { Users, Memo }` runs once for a request.
+- Blood's `html"<p>$name</p>"` strings work as pages and values too, without components, signals or `$(...)`.
+
+## Browser runtime and streaming
+
+- [Setup](docs/runtime.md): `runtime.script()` in `<head>`. `signal(first)` makes state for the browser: `get`, `set`, `toggle`, `increment`, `decrement`, `push_str`. Say the type when the first value doesn't: `let xs: Signal<Vec<str>> = signal([])`.
+- `$(...)` shows a value, `:attr=$(...)` binds an attribute, `@event=$(|e: Event| ...)` handles an event and `@event="js()"` is plain JavaScript. A child takes `Signal<T>` or `Expr<T>`.
+- [Expressions](docs/runtime/expr.md) know numbers, `bool`, `str`, `Option`, `Result`, `Vec`, tuples and records, with few methods: strings `len is_empty trim* starts_with ends_with contains to_owned`; options `is_some is_none`; lists `len is_empty [i] clone`. Not there: `&&`, `||`, `??`, `match`, loops, `unwrap`, string interpolation. A bare whole number is an `i64`. `raw!("js(${name})", server_value)` is the way out.
+- A signal read outside `$(...)` makes the server render the page or shard again when it changes; `get_untracked()` doesn't. Signal values come from the visitor: check them.
+- [Shards](docs/runtime/shard.md): `#[shard] fn results(query: str) -> View`, used as `results(query: $(query.get()))`. [Procedures](docs/runtime/procedure.md): `#[procedure] fn save(x: str) -> bool`, called with `$(async |_e| done.set(save(text.get()).await))`. Both have public addresses that the page's checks don't cover, so **check who is asking inside each**. [`#[record]`](docs/runtime/record.md) makes a struct usable on both sides.
+- [Links](docs/runtime/link.md): `link(href: href!(page), "Page")` changes pages without a full load and loads early on hover; `prefetch: .Viewport | .Never`.
+- [`suspense(fallback: view! { ... }, slow())`](docs/view/live.md#suspense) sends the page first. `error_boundary(fallback: |error| view! { ... }, child())` shows something for a failure. `(live! { emit! { ... } ... emit! { ... } })` replaces a part again and again; wait in it with `pause(...)`. What these show can't use cookies, sessions or what a layer provides: pass it in as arguments.
+- Staying open: `clotweb.Stacks.Small` and `clotweb.Topics.Memory` in `main`, and `allow_ffi: true` on the `clotweb` `Dep`. In a `#[shard]`: `let news = Topics.subscribe("board")`, emit, `if !connected() { break }`, `wait_for(mut news)`; elsewhere `Topics.publish("board")`.
+- [Event streams](docs/router/content/sse.md): `sse: Sse`, then `sse.keep_alive(KeepAlive.new()).stream() { mut events => events.send(SseEvent.new().data("x"))? }?`. [WebSockets](docs/router/content/websocket.md): `upgrade: WebSocketUpgrade`, then `upgrade.on_upgrade() { mut socket => while socket.recv() is .Some(m) { socket.send(m)? } }?`.
+
+## Data and services
+
+- [Services](docs/context.md): `pub service Users { fn all() -> Vec<User>; }`, `pub layer Users.Db: Users { ... }`, used in functions with `needs { Users }`, provided in `main`, a `#[layer]` or a test.
+- [Databases](docs/database.md): package `sql` with `sql.sqlite` or `sql.pg`. `sql"SELECT ... WHERE id = $id".query_as<Post>()?` with `@derive(sql.Row)`; also `query_one`, `query_opt`, `scalar`, `exec`, `returning_one`. `$x` is always sent as a value. `sql.tx_write(|mut tx| ...)`; `sql.migrate(migrations())` in `main`. Pages need `sql.Db` and fail with `sql.Error`.
+- [Cookies](docs/cookie.md): `clotweb.cookies()`, `signed_cookies()`, `private_cookies()` with `get`, `add(Cookie.new("theme", "dark"))`, `remove(("theme", ""))`; `needs { Cookies }`, plus `CookieKey` for the last two. `cookie_store<T>(jar, "cart")` keeps a typed value.
+- [Sessions](docs/session.md): `clotweb.SessionOptions.Usual` in `main`. `Sessions.start()?` after checking a password gives `token_hash` and `expires_at` to store with the user; `Sessions.token_hash()?` has to be looked up and may have expired; `stop`, `refresh`, `rotate`.
+- [Titles and link previews](docs/metadata.md): `#[page("/a", with(Metadata.new().title("A")))]`, and `metadata.tags()` in `<head>`. Whole addresses need `clotweb.BaseUrl.Is("https://...")` in `main`.
+- [Files](docs/asset.md): `asset!("./logo.png")` builds the file into the program and gives its address; `include_str!`, `include_bytes!`.
+- [Tailwind](docs/tailwind.md): `href=(tailwind.stylesheet!())`. [UI](docs/ui.md): `clot ui add button`, then `ui.button(variant: .Outline, "Save")` from the copy in `src/ui`. [Icons](docs/icon.md): `iconify.include!("feather")`, `icon(data: feather.TRASH_2, label: "Delete")`. [Fonts](docs/font.md): `const INTER: Font = fontsource_font!(INTER, weight: [400, 700], host: Asset)` and `font.link(font: INTER)`.
+- [Translations](docs/l10n.md): `messages!("./l10n/{locale}.ftl")`, `t!(greeting, name: "Ada")`, `needs { l10n.Here }`, provided with `l10n.In(lang)` in a layer. `clot l10n check` finds what is missing.
+- [Mail](docs/mail.md): `mail.send(mail.Mail.builder().from(...).to([...]).subject("...").html(view! { ... }).build()?)?` with `needs { mail.Transport }`; `mail.SmtpTransport`, `mail.FileTransport`, `mail.MemoryTransport`.
+- [OpenAPI](docs/openapi.md): `with(openapi.Operation.new().summary("..."))` on routes, and a route that returns `openapi.OpenApi.new("API", "1.0.0").generate(openapi.router())?`.
+- [blood-rpc](docs/rpc.md): `#[rpc]` on its layer opens the procedures at `/rpc` and lets pages call them with `rpc.call(ADD, input).await`.
+- [htmx](docs/htmx.md), [Datastar](docs/datastar.md), [Alpine AJAX](docs/alpine_ajax.md): helpers for their request and response headers.
+
+## Tests and going live
+
+`clotweb.ask` answers a request without a port. `std.sys.Stdio.Capture` takes what would go to the terminal.
+
+```blood ignore
+test "the home page greets" {
+    provide { std.sys.Stdio.Capture, app.clotapp.Live } {
+        assert clotweb.ask(http.TestReq.get("/")).body_text()?.contains("Hello")
+    }
+}
+```
+
+With something live, also provide `clotweb.Stacks.Threads` and `clotweb.Topics.Memory`; a `live!` ends at its first `emit!` there. The browser's side of `$(...)` isn't run by tests.
+
+[Going live](docs/going_live.md): `clot build`, `blood build app.main -o app`, `HOST=0.0.0.0 PORT=80 ./app`. The program holds everything. [`clotweb.Options`](docs/router.md#options) sets threads, limits and compression.
+
+## Not there
+
+Tower, HTTP middleware other than `#[layer]`, `#[page(POST)]`, serving a folder of files, sitemaps, generic components, closures as component state, Brotli. [PLAN.md](PLAN.md) has every difference from Topcoat.

@@ -1,0 +1,128 @@
+namespace harbor
+
+bundle App = { std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Clock.Test, harbor.clotapp.Live }
+
+/// Product `id`. Each costs a dollar more than the one before, and every third is a mug.
+priv fn item(id: u32) -> Product {
+    let day = std.num.min(id, 28)
+    Product {
+        summary: ProductSummary {
+            id, slug: "item-$id", name: "Item $id", category: if id % 3 == 0 { "mugs" } else { "tents" }
+            price_cents: id * 100, compare_at_cents: if id == 2 { .Some(400) } else { .None }, rating: 4.3, review_count: 1200 + id
+            stock: match id { 1 => 0, 2 => 4, _ => 50 }, color: .Sage, tagline: "For <days> & nights", featured: id < 3
+            created_at: day_in(0, "2026-03-${if day < 10 { "0$day" } else { "$day" }}") ?? Day { date: std.time.civil_from_days(0) }
+        }
+        description: "One.\n\nTwo.", specs: [Spec { label: "Weight", value: "2 kg" }], related: [1, 2]
+        reviews: [Review { author: "Ada", rating: 5, title: "Good", body: "<b>Very</b>", date: Day { date: std.time.civil_from_days(20_000) } }]
+    }
+}
+priv fn order(id: u32, status: OrderStatus, total_cents: u64) -> Order fails { std.json.Bad } {
+    Order { id, number: "HM-$id", customer: "Ada", email: "ada@example.com", placed_at: moment_in(0, "2026-03-04T04:05:59Z")?, status, items: 2, total_cents, country: "Norway" }
+}
+/// 40 products, 13 of them mugs, and a category without any.
+priv fn small() -> Store fails { BadData, std.json.Bad } {
+    let products: Vec<Product> = []
+    for id in 1..=40 { products.push(item(id.to_u32())) }
+    let categories: Vec<Category> = [
+        Category { slug: "tents", name: "Tents", description: "Sleep out." }
+        Category { slug: "mugs", name: "Mugs & Cups", description: "Drink up." }
+        Category { slug: "maps", name: "Maps", description: "Find it." }
+    ]
+    Store.of(move categories, move products, [order(1, .Paid, 1000)?, order(2, .Refunded, 500)?, order(3, .Delivered, 2001)?])?
+}
+
+priv fn got(path: str, cookie: str = "") -> http.TestRes needs { clotweb.Pages, std.sys.Stdio } { clotweb.ask(http.TestReq.get(path).header("Cookie", cookie)) }
+priv fn shown(path: str, cookie: str = "") -> str needs { clotweb.Pages, std.sys.Stdio } { got(path, cookie).body_text() ?? "" }
+/// The status of an answer and its text.
+priv fn sent(body: str) -> str needs { clotweb.Pages, std.sys.Stdio } {
+    let res = clotweb.ask(http.TestReq.post("/api/cart").header("Content-Type", "application/json").body_text(body))
+    "${res.status} ${res.body_text() ?? ""}"
+}
+
+test "the listing filters, sorts and counts" {
+    let store = small()?
+    provide { Shop.Of(store), App } {
+        let all = shown("/products")
+        assert all.contains("<title>All products | Harbor Market</title>") && all.contains("Showing 1 to 24 of 40 products") && all.contains("href=\"/products?page=2\"")
+        let mugs = shown("/products?category=mugs&sort=price-desc")
+        assert mugs.contains("<title>Mugs &amp; Cups | Harbor Market</title>") && mugs.contains("Showing 1 to 13 of 13 products")
+        assert (mugs.find("Item 39") ?? 0) < (mugs.find("Item 3<") ?? 0)
+        // Links keep what else was chosen, and leave out what is usual.
+        assert mugs.contains("href=\"/products?category=tents&amp;sort=price-desc\"") && mugs.contains("href=\"/products?category=mugs\"")
+        assert shown("/products?category=maps").contains("No products in this category yet.")
+        // An empty value counts as none.
+        assert shown("/products?category=&page=2").contains("Showing 25 to 40 of 40 products")
+    }
+}
+test "a mistake in the address shows an error page inside the layout" {
+    let store = small()?
+    provide { Shop.Of(store), App } {
+        for (path, status, title) in [
+            ("/products?category=boats", 404u16, "Page not found"), ("/products?page=3", 404, "Page not found"), ("/products?page=0", 422, "Invalid request")
+            ("/products?sort=price", 422, "Invalid request"), ("/products/41", 404, "Page not found"), ("/products/abc", 404, "Page not found"), ("/nowhere/at/all", 404, "Page not found")
+        ] {
+            let res = got(path)
+            let page = res.body_text()?
+            assert res.status == status && page.contains("<title>$title | Harbor Market</title>") && page.contains("Skip to content")
+        }
+    }
+}
+test "a product with its price, stock and reviews" {
+    let store = small()?
+    provide { Shop.Of(store), App } {
+        let page = shown("/products/2")
+        assert page.contains("<title>Item 2 | Harbor Market</title>") && page.contains("$$2.00") && page.contains("Save $$2.00 (50%)") && page.contains("Only 4 left in stock")
+        assert page.contains("&lt;b&gt;Very&lt;/b&gt;") && page.contains("Rated 4.3 out of 5") && page.contains("1,202 reviews") && page.contains("Add to cart")
+        let gone = shown("/products/1")
+        assert gone.contains("Sold out") && !gone.contains("Add to cart")
+    }
+}
+test "the badge starts with what the cookie says" {
+    let store = small()?
+    provide { Shop.Of(store), App } {
+        for (cookie, badge) in [("", "0"), ("cart_count=7", "7"), ("cart_count=007", "7"), ("cart_count=99", "99"), ("cart_count=100", "99+"), ("cart_count=-1", "0"), ("cart_count=1234567890", "0")] {
+            assert shown("/about", cookie).contains("--\u{3e}$badge<!--::topcoat::expr::end")
+        }
+    }
+}
+test "orders come newest first, with their totals" {
+    let store = small()?
+    provide { Shop.Of(store), App } {
+        let page = shown("/admin/orders")
+        // Of orders placed at the same time, the last one comes first.
+        assert (page.find("HM-3") ?? 0) < (page.find("HM-1") ?? 0) && page.contains("Mar 4, 2026 04:05")
+        assert page.contains("$$30.01") && page.contains("$$15.01") && page.contains("$$5.00")
+    }
+}
+test "the API answers in JSON, mistakes too" {
+    let store = small()?
+    provide { Shop.Of(store), App } {
+        assert shown("/health") == "ok"
+        let page = shown("/api/products?category=mugs&page=1")
+        assert page.starts_with("{\"items\":[{\"id\":") && page.ends_with("\"page\":1,\"page_count\":1,\"total\":13}")
+        assert shown("/api/products/2").contains("\"related\":[1,2]") && shown("/api/products/2").contains("\"created_at\":\"2026-03-02\"")
+        for (path, status, why) in [
+            ("/api/products?category=x", 404u16, "category not found"), ("/api/products?page=9", 404, "page not found"), ("/api/products?sort=x", 422, "invalid sort")
+            ("/api/products?page=x", 422, "invalid page"), ("/api/products/0", 404, "product not found"), ("/api/products/x", 404, "product not found")
+        ] {
+            let res = got(path)
+            assert res.status == status && res.body_text()? == "{\"error\":\"$why\"}"
+        }
+    }
+}
+test "the cart prices a line, and says what is wrong with one" {
+    let store = small()?
+    provide { Shop.Of(store), App } {
+        assert sent("{\"product_id\":2,\"quantity\":3}") == "200 {\"product_id\":2,\"name\":\"Item 2\",\"quantity\":3,\"unit_price_cents\":200,\"line_total_cents\":600}"
+        for (body, why) in [
+            ("[1, 2]", "invalid request body"), ("{\"product_id\":2}", "invalid request body"), ("{\"product_id\":-1,\"quantity\":1}", "product not found")
+            ("{\"product_id\":1,\"quantity\":1}", "product is sold out"), ("{\"product_id\":2,\"quantity\":5}", "quantity must be between 1 and 4")
+        ] { assert sent(body) == "422 {\"error\":\"$why\"}" }
+    }
+}
+test "data that doesn't fit together is refused" {
+    let lonely = try Store.of([], [item(1)], [])
+    assert lonely is .Err(e) && e.why == "product 1 has unknown category"
+    let gap = try Store.of([Category { slug: "tents", name: "T", description: "" }], [item(2)], [])
+    assert gap is .Err(e) && e.why == "product ids must be 1..=1"
+}

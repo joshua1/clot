@@ -1,0 +1,237 @@
+namespace clotweb
+
+// Attributes and classes.
+
+/// What an attribute can hold: `name=(value)`. `false` and `.None` leave the attribute out.
+pub trait Attr { fn attr(v: Self, mut o: Out, open: str) }
+
+/// Writes ` name="value"`; `open` is everything up to the value.
+@inline
+pub fn attr<T: Attr>(mut o: Out, open: str, v: T) { T.attr(v, mut o, open) }
+
+impl Attr for str { fn attr(v: Self, mut o: Out, open: str) { o.raw(open); escape_attribute(v, mut o.buf); o.raw("\"") } }
+impl Attr for bool { fn attr(v: Self, mut o: Out, open: str) { if v { o.raw(open); o.raw("\"") } } }
+impl Attr for i64 { fn attr(v: Self, mut o: Out, open: str) { o.raw(open); o.buf.push_i64(v); o.raw("\"") } }
+impl Attr for i32 { fn attr(v: Self, mut o: Out, open: str) { Attr.attr(v.to_i64(), mut o, open) } }
+impl Attr for u64 { fn attr(v: Self, mut o: Out, open: str) { o.raw(open); o.buf.push_u64(v); o.raw("\"") } }
+impl Attr for u32 { fn attr(v: Self, mut o: Out, open: str) { Attr.attr(v.to_u64(), mut o, open) } }
+impl Attr for u16 { fn attr(v: Self, mut o: Out, open: str) { Attr.attr(v.to_u64(), mut o, open) } }
+impl Attr for u8 { fn attr(v: Self, mut o: Out, open: str) { Attr.attr(v.to_u64(), mut o, open) } }
+impl Attr for f64 { fn attr(v: Self, mut o: Out, open: str) { Attr.attr(number_text(v), mut o, open) } }
+impl Attr for Class { fn attr(v: Self, mut o: Out, open: str) { if !v.text.is_empty() { Attr.attr(v.text, mut o, open) } } }
+impl<T: Attr> Attr for Option<T> { fn attr(v: Self, mut o: Out, open: str) { if v is .Some(x) { T.attr(x, mut o, open) } } }
+impl<T: Attr> Attr for Expr<T> { fn attr(v: Self, mut o: Out, open: str) { T.attr(v.value, mut o, open); if v.wrong { o.broke(beyond()) } } }
+
+/// Writes one value of several that make up an attribute together, and says whether the attribute is there by now.
+priv fn piece<T: Attr>(mut o: Out, open: str, v: T, started: bool) -> bool {
+    let before = o.buf.len()
+    T.attr(v, mut o, if started { "" } else { open })
+    if o.buf.len() == before { return started }
+    // Its closing quote comes after the last one.
+    o.buf.truncate(o.buf.len() - 1)
+    true
+}
+priv fn closed(mut o: Out, started: bool) { if started { o.raw("\"") } }
+// Several values in a row, as in `data-on:click=(("@post('", href!(save), "')"))`.
+impl<T0: Attr, T1: Attr> Attr for (T0, T1) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr> Attr for (T0, T1, T2) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr, T3: Attr> Attr for (T0, T1, T2, T3) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); s = piece(mut o, open, v.3, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr, T3: Attr, T4: Attr> Attr for (T0, T1, T2, T3, T4) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); s = piece(mut o, open, v.3, s); s = piece(mut o, open, v.4, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr, T3: Attr, T4: Attr, T5: Attr> Attr for (T0, T1, T2, T3, T4, T5) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); s = piece(mut o, open, v.3, s); s = piece(mut o, open, v.4, s); s = piece(mut o, open, v.5, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr, T3: Attr, T4: Attr, T5: Attr, T6: Attr> Attr for (T0, T1, T2, T3, T4, T5, T6) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); s = piece(mut o, open, v.3, s); s = piece(mut o, open, v.4, s); s = piece(mut o, open, v.5, s); s = piece(mut o, open, v.6, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr, T3: Attr, T4: Attr, T5: Attr, T6: Attr, T7: Attr> Attr for (T0, T1, T2, T3, T4, T5, T6, T7) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); s = piece(mut o, open, v.3, s); s = piece(mut o, open, v.4, s); s = piece(mut o, open, v.5, s); s = piece(mut o, open, v.6, s); s = piece(mut o, open, v.7, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr, T3: Attr, T4: Attr, T5: Attr, T6: Attr, T7: Attr, T8: Attr> Attr for (T0, T1, T2, T3, T4, T5, T6, T7, T8) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); s = piece(mut o, open, v.3, s); s = piece(mut o, open, v.4, s); s = piece(mut o, open, v.5, s); s = piece(mut o, open, v.6, s); s = piece(mut o, open, v.7, s); s = piece(mut o, open, v.8, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr, T3: Attr, T4: Attr, T5: Attr, T6: Attr, T7: Attr, T8: Attr, T9: Attr> Attr for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); s = piece(mut o, open, v.3, s); s = piece(mut o, open, v.4, s); s = piece(mut o, open, v.5, s); s = piece(mut o, open, v.6, s); s = piece(mut o, open, v.7, s); s = piece(mut o, open, v.8, s); s = piece(mut o, open, v.9, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr, T3: Attr, T4: Attr, T5: Attr, T6: Attr, T7: Attr, T8: Attr, T9: Attr, T10: Attr> Attr for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); s = piece(mut o, open, v.3, s); s = piece(mut o, open, v.4, s); s = piece(mut o, open, v.5, s); s = piece(mut o, open, v.6, s); s = piece(mut o, open, v.7, s); s = piece(mut o, open, v.8, s); s = piece(mut o, open, v.9, s); s = piece(mut o, open, v.10, s); closed(mut o, s) } }
+impl<T0: Attr, T1: Attr, T2: Attr, T3: Attr, T4: Attr, T5: Attr, T6: Attr, T7: Attr, T8: Attr, T9: Attr, T10: Attr, T11: Attr> Attr for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11) { fn attr(v: Self, mut o: Out, open: str) { let s = false; s = piece(mut o, open, v.0, s); s = piece(mut o, open, v.1, s); s = piece(mut o, open, v.2, s); s = piece(mut o, open, v.3, s); s = piece(mut o, open, v.4, s); s = piece(mut o, open, v.5, s); s = piece(mut o, open, v.6, s); s = piece(mut o, open, v.7, s); s = piece(mut o, open, v.8, s); s = piece(mut o, open, v.9, s); s = piece(mut o, open, v.10, s); s = piece(mut o, open, v.11, s); closed(mut o, s) } }
+
+/// Attributes whose value is an address the browser may go to.
+priv const ADDRESSES: [str; 6] = ["href", "src", "action", "formaction", "data", "xlink:href"]
+
+/// Like [[attr]], for one of [[ADDRESSES]]. An address that is a script, `javascript:...`, would run
+/// as this page if someone followed it, so it becomes `about:invalid`.
+pub fn address<T: Attr>(mut o: Out, open: str, v: T) {
+    let from = o.buf.len() + open.len()
+    T.attr(v, mut o, open)
+    if !is_script(o.buf.view_of(), from) { return }
+    o.buf.truncate(from)
+    o.raw("about:invalid\"")
+}
+
+/// Does an address that starts at `from` name a script? Browsers skip what comes before the first
+/// letter up to a space, and line breaks and tabs anywhere.
+priv fn is_script(b: [u8], from: u64) -> bool {
+    let i = from
+    while i < b.len() && b[i] <= ' ' { i += 1 }
+    let word: [u8] = "javascript:"
+    for c in word {
+        while i < b.len() && (b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+        if i >= b.len() || (b[i] != c && (b[i] < 'A' || b[i] > 'Z' || b[i] + 32 != c)) { return false }
+        i += 1
+    }
+    true
+}
+/// Attribute `name`, found out while rendering.
+priv fn attr_or_address<T: Attr>(mut o: Out, name: str, v: T) {
+    for a in ADDRESSES { if a == name { return address(mut o, " $name=\"", v) } }
+    T.attr(v, mut o, " $name=\"")
+}
+
+/// `(name)=(value)`. A name that isn't a valid attribute name writes nothing.
+pub fn attr_named<T: Attr>(mut o: Out, name: str, v: T) {
+    if !is_attribute_name(name) { return }
+    o.drop(name)
+    let size = o.buf.len()
+    attr_or_address(mut o, name, v)
+    if o.buf.len() == size { o.gone.push(name.clone()) }
+}
+
+priv fn is_attribute_name(name: str) -> bool {
+    let raw: [u8] = name
+    for c in raw { if c <= ' ' || c == '"' || c == '\'' || c == '>' || c == '<' || c == '/' || c == '=' || c == '&' { return false } }
+    !name.is_empty()
+}
+
+/// Attributes built apart from the element that shows them. The class is separate, so a
+/// component can take it out and join it to its own.
+pub struct Attributes {
+    priv class: Option<str> = .None
+    priv html: str = ""
+    /// Given but absent. They show nothing, and still replace a value from before.
+    priv gone: Vec<str> = []
+}
+
+pub fn Attributes.new() -> Attributes { Attributes {} }
+pub fn Attributes.of(o: Out, class: Option<str>) -> Attributes {
+    Attributes { class: class.clone(), html: o.buf.to_str() ?? "", gone: o.gone.clone() }
+}
+
+/// Where ` key="..."` starts and ends in `b`, looking from `start`, where an attribute starts.
+priv fn find_attribute(b: [u8], start: u64, key: str) -> Option<(u64, u64)> {
+    let want: [u8] = key
+    let i = start
+    while i < b.len() {
+        let e = i + 1
+        while e < b.len() && b[e] != '=' { e += 1 }
+        let end = e + 2
+        while end < b.len() && b[end] != '"' { end += 1 }
+        let same = e - i - 1 == want.len()
+        if same { for k in 0..want.len() { if b[i + 1 + k] != want[k] { same = false; break } } }
+        if same { return .Some((i, std.num.min(end + 1, b.len()))) }
+        i = end + 1
+    }
+    .None
+}
+
+pub fn Attributes.contains_key(a: Attributes, key: str) -> bool {
+    if key == "class" { a.class.is_some() } else { find_attribute(a.html, 0, key).is_some() || a.gone.contains(key) }
+}
+
+/// Takes an attribute out. The class comes back as it was given; other values come back escaped.
+pub fn Attributes.remove(mut a: Attributes, key: str) -> Option<str> {
+    if key == "class" { return std.mem.replace(mut a.class, .None) }
+    if !a.gone.is_empty() { a.gone = a.gone.filter { n => n != key } }
+    let (from, to) = find_attribute(a.html, 0, key) ?? return .None
+    let value = a.html[from + key.len() + 3..to - 1].clone()
+    a.html = "${a.html[0..from]}${a.html[to..a.html.len()]}"
+    .Some(value)
+}
+
+/// Adds an attribute, or replaces the one with the same name.
+pub fn Attributes.insert<T: Attr>(mut a: Attributes, key: str, v: T) {
+    let _ = a.remove(key)
+    if !is_attribute_name(key) { return }
+    let o = Out.value()
+    if key == "class" {
+        T.attr(v, mut o, "")
+        let text = o.into_text()
+        if !text.is_empty() { a.class = .Some(text[0..text.len() - 1].clone()) }
+        return
+    }
+    T.attr(v, mut o, " $key=\"")
+    let text = o.into_text()
+    if text.is_empty() { a.gone.push(key.clone()) } else { a.html.push(text) }
+}
+
+/// `(attrs)` in a tag.
+pub fn spread(mut o: Out, a: Attributes) {
+    replace_old(mut o, a)
+    if a.class is .Some(c) { o.drop("class"); Attr.attr(c, mut o, " class=\"") }
+    o.raw(a.html)
+}
+/// `(attrs)` in `attributes! { }`.
+pub fn spread_into(mut o: Out, mut class: Option<str>, a: Attributes) {
+    replace_old(mut o, a)
+    if a.class.is_some() { class = a.class.clone() }
+    for n in a.gone { o.gone.push(n.clone()) }
+    o.raw(a.html)
+}
+
+/// Removes what `a` gives again from the tag or set being written.
+priv fn replace_old(mut o: Out, a: Attributes) {
+    if o.buf.len() == o.tag { return }
+    for n in a.gone { o.drop(n) }
+    let b: [u8] = a.html
+    let i: u64 = 0
+    while i < b.len() {
+        let e = i + 1
+        while e < b.len() && b[e] != '=' { e += 1 }
+        o.drop(a.html[i + 1..e])
+        i = e + 2
+        while i < b.len() && b[i] != '"' { i += 1 }
+        i += 1
+    }
+}
+
+/// A list of classes made while rendering.
+pub struct Class { priv text: str = "" }
+pub fn Class.new() -> Class { Class {} }
+pub fn Class.add<T: ClassPart>(mut c: Class, v: T) { T.join(v, mut c.text) }
+
+/// What a `class!` entry can be. Empty and absent entries add nothing.
+pub trait ClassPart {
+    fn join(v: Self, mut text: str)
+    fn write(v: Self, mut o: Out, sure: bool)
+}
+impl ClassPart for str {
+    fn join(v: Self, mut text: str) {
+        if v.is_empty() { return }
+        if !text.is_empty() { text.push(" ") }
+        text.push(v)
+    }
+    fn write(v: Self, mut o: Out, sure: bool) {
+        if v.is_empty() { return }
+        if sure || o.buf.len() > o.mark { o.buf.push_byte(' ') }
+        escape_attribute(v, mut o.buf)
+    }
+}
+impl ClassPart for Class {
+    fn join(v: Self, mut text: str) { ClassPart.join(v.text, mut text) }
+    fn write(v: Self, mut o: Out, sure: bool) { ClassPart.write(v.text, mut o, sure) }
+}
+impl<T: ClassPart> ClassPart for Option<T> {
+    fn join(v: Self, mut text: str) { if v is .Some(x) { T.join(x, mut text) } }
+    fn write(v: Self, mut o: Out, sure: bool) { if v is .Some(x) { T.write(x, mut o, sure) } }
+}
+impl<T: ClassPart> ClassPart for Expr<T> {
+    fn join(v: Self, mut text: str) { T.join(v.value, mut text) }
+    fn write(v: Self, mut o: Out, sure: bool) { T.write(v.value, mut o, sure) }
+}
+
+priv const CLASS_OPEN: str = " class=\""
+pub fn Out.class_begin(mut o: Out) { o.raw(CLASS_OPEN); o.mark = o.buf.len() }
+/// Adds an entry when nothing before it is certain.
+pub fn Out.class_add<T: ClassPart>(mut o: Out, v: T) { T.write(v, mut o, false) }
+/// Adds an entry after a class that is always there.
+pub fn Out.class_more<T: ClassPart>(mut o: Out, v: T) { T.write(v, mut o, true) }
+/// Closes the attribute, or removes it when it stayed empty.
+pub fn Out.class_end(mut o: Out) {
+    if o.buf.len() == o.mark { o.buf.truncate(o.mark - CLASS_OPEN.len()) } else { o.buf.push_byte('"') }
+}
+/// `class=(value)`.
+pub fn class_attr<T: ClassPart>(mut o: Out, v: T) { o.class_begin(); T.write(v, mut o, false); o.class_end() }
+pub fn class_text<T: ClassPart>(v: T) -> Option<str> {
+    let text = ""
+    T.join(v, mut text)
+    if text.is_empty() { .None } else { .Some(text) }
+}

@@ -1,0 +1,83 @@
+namespace harbor
+
+/// The site footer with link columns.
+#[component]
+fn footer() -> View {
+    view! {
+        <footer class="mt-24 bg-stone-900 text-stone-400">
+            <div class="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
+                <div class="grid gap-12 md:grid-cols-5">
+                    <div class="md:col-span-2">
+                        <a
+                            href=(href!(home))
+                            class="flex items-center gap-2.5 text-lg font-semibold tracking-tight text-white"
+                        >
+                            logo()
+                            "Harbor Market"
+                        </a>
+                        <p class="mt-4 max-w-xs text-sm leading-6">
+                            "Well-made gear for every harbor day. Shipped from Portland, Oregon since 2016."
+                        </p>
+                    </div>
+                    footer_column(
+                        title: "Shop",
+                        footer_link(href: href!(listing), label: "All products")
+                        footer_link(
+                            href: category_link("outdoor"),
+                            label: "Outdoor & Camping"
+                        )
+                        footer_link(
+                            href: category_link("kitchen"),
+                            label: "Kitchen & Dining"
+                        )
+                        footer_link(href: category_link("audio"), label: "Audio")
+                        footer_link(href: category_link("toys"), label: "Toys & Games")
+                    )
+                    footer_column(
+                        title: "Help",
+                        footer_link(
+                            href: href!(about).fragment("shipping"),
+                            label: "Shipping & returns"
+                        )
+                        footer_link(
+                            href: href!(about).fragment("warranty"),
+                            label: "Warranty & repairs"
+                        )
+                        footer_link(
+                            href: href!(about).fragment("contact"),
+                            label: "Contact us"
+                        )
+                    )
+                    footer_column(
+                        title: "Company",
+                        footer_link(href: href!(about), label: "About us")
+                        footer_link(href: href!(orders), label: "Order admin")
+                        footer_link(href: href!(list_products), label: "Product API")
+                    )
+                </div>
+                <div
+                    class="mt-12 flex flex-col gap-2 border-t border-stone-800 pt-8 text-xs sm:flex-row sm:justify-between"
+                >
+                    <p>"Copyright 2026 Harbor Market. All rights reserved."</p>
+                    <p>"A demo storefront for comparing web frameworks."</p>
+                </div>
+            </div>
+        </footer>
+    }
+}
+
+/// A titled column of footer links.
+#[component]
+fn footer_column(title: str, child: Child) -> View {
+    view! {
+        <div>
+            <h2 class="text-sm font-semibold text-white">(title)</h2>
+            <ul class="mt-4 space-y-3 text-sm">(child)</ul>
+        </div>
+    }
+}
+
+#[component]
+fn footer_link(href: clotweb.Href, label: str) -> View {
+    view! { <li><a href=(href) class="hover:text-white">(label)</a></li> }
+}

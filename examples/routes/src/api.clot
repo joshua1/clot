@@ -1,0 +1,125 @@
+namespace routesdemo
+
+// --- JSON requests and responses -------------------------------------------
+
+@derive(std.Json)
+struct User { name: str }
+
+// Json<T> parses an application/json request body and serializes the response.
+#[route(POST "/api/users")]
+fn create_user(Json(user): Json<User>) -> Json<User> { Json(user) }
+
+// Option<Json<T>> is None when the request carries no JSON body, and still
+// errors when a malformed body is present.
+#[route(POST "/api/maybe-user")]
+fn maybe_user(user: Option<Json<User>>) -> str {
+    match user {
+        Some(Json(user)) => "got user ${user.name}"
+        None => "no user provided"
+    }
+}
+
+// --- Forms ------------------------------------------------------------------
+
+@derive(std.Json, http.Query)
+struct Search { q: str, limit: Option<u8> }
+
+@derive(std.Json)
+struct SearchResult { query: str, limit: u8 }
+
+// For GET and HEAD requests, Form<T> reads URL-encoded values from the query string.
+#[route(GET "/api/search")]
+fn search(Form(input): Form<Search>) -> Json<SearchResult> { Json(SearchResult { query: input.q, limit: input.limit ?? 10 }) }
+
+// For other methods, Form<T> reads and writes application/x-www-form-urlencoded bodies.
+#[route(POST "/api/form-echo")]
+fn form_echo(Form(input): Form<Search>) -> Form<Search> { Form(input) }
+
+// RawForm yields the urlencoded bytes without deserializing them.
+#[route(POST "/api/raw-form")]
+fn raw_form(RawForm(bytes): RawForm) -> str { "received ${bytes.len()} bytes of form data" }
+
+// Multipart holds multipart/form-data fields, commonly used for file uploads.
+#[route(POST "/api/files")]
+fn files(multipart: Multipart) -> str {
+    let total: u64 = 0
+    for field in multipart.fields { total += field.bytes.len() }
+    "received $total bytes across all fields"
+}
+
+// --- Bytes ------------------------------------------------------------------
+
+// Bytes holds the whole request body.
+#[route(POST "/api/bytes")]
+fn read_bytes(body: Bytes) -> str { "received ${body.len()} bytes" }
+
+// A larger limit than the usual 2 MB, for this route only.
+#[route(POST "/api/upload", with(BodyLimit.max(8 * 1024 * 1024)))]
+fn upload(body: Bytes) -> str { "received ${body.len()} bytes" }
+
+// --- Custom responses -------------------------------------------------------
+
+struct Csv { text: str }
+
+impl IntoResponse for Csv {
+    fn into_response(move csv: Self) -> Response { Response.text(200, csv.text).with_content_type("text/csv; charset=utf-8") }
+}
+
+// Returning a custom IntoResponse type lets the handler choose headers and body.
+#[route(GET "/api/report.csv")]
+fn report() -> Csv { Csv { text: "name,total\nAda,42\nGrace,64\n" } }
+
+// --- Custom request parsing -------------------------------------------------
+
+// SignedJson<T> is an example parser that validates a header before parsing JSON.
+struct SignedJson<T> { value: T }
+
+impl<T: std.Json> FromRequest for SignedJson<T> {
+    fn from_request(req: Request) -> Self fails { Error } {
+        let signature = req.header("x-signature") ?? fail bad_request("missing x-signature header")
+        if signature != "topcoat-demo" { fail bad_request("invalid x-signature header") }
+        let Json(value) = clotweb.taken<Json<T>>(req)?
+        SignedJson { value }
+    }
+}
+
+#[route(POST "/api/signed")]
+fn signed(SignedJson(user): SignedJson<User>) -> Json<User> { Json(user) }
+
+// --- Status codes, headers and errors ---------------------------------------
+
+@derive(std.Json)
+struct Note { id: u64, text: str }
+
+#[route(GET "/api/notes/{id}")]
+fn note(id: u64) -> Json<Note> fails { Error } {
+    if id > 2 { fail not_found() }
+    Json(Note { id, text: "Note $id" })
+}
+
+#[route(POST "/api/notes")]
+fn add_note(text: str) -> (StatusCode, Vec<(str, str)>, Json<Note>) fails { Error } {
+    if text.is_empty() { fail bad_request("a note needs some text") }
+    (StatusCode.CREATED, [("Location", "/api/notes/3")], Json(Note { id: 3, text: text.clone() }))
+}
+
+#[route([PUT, DELETE] "/api/notes/{id}")]
+fn change_note(id: u64, req: Request) -> StatusCode {
+    let _ = (id, req.method())
+    StatusCode.NO_CONTENT
+}
+
+// Every other method. A more specific route wins.
+#[route(* "/api/notes/{id}")]
+fn other_note(id: u64) -> (StatusCode, str) { (StatusCode.IM_A_TEAPOT, "nothing else to do with note $id") }
+
+// A form on the page above sends the browser back to it. Both live at one address.
+#[route(POST "/posts")]
+fn publish(Form(input): Form<Search>) -> str fails { Error } { fail see_other(href!(posts).query(input)) }
+
+// Requests from other websites are refused with a 403, unless a route says otherwise.
+#[route(POST "/hooks/paid", with(OriginPolicy.dangerous_disable()))]
+fn paid(body: str) -> StatusCode {
+    let _ = body
+    StatusCode.ACCEPTED
+}

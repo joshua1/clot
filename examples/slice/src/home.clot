@@ -1,0 +1,96 @@
+namespace slice
+
+#[layout]
+fn shell(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+                <meta charset="utf-8">
+                <title>clot</title>
+                <link rel="icon" href="data:,">
+                runtime.script()
+                <style>
+                    body { font: 16px/1.5 system-ui, sans-serif; margin: 3rem auto; max-width: 40rem; }
+                    .card { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+                    .big { font-size: 1.5rem }
+                </style>
+            </head>
+            <body>(slot)</body>
+        </html>
+    }
+}
+
+/// A box with a title. Anything between the brackets goes inside.
+#[component]
+fn card(title: str, #[default] big: bool, child: Child) -> View {
+    view! {
+        <section class=(class!("card", "big" if big))>
+            <h2>(title)</h2>
+            (child)
+        </section>
+    }
+}
+
+#[component]
+fn counter(#[default(1)] step: i64) -> View {
+    let count = signal(0)
+    view! {
+        <p>
+            <button @click=$(|_e| count.set(count.get() - step))>-</button>
+            " "
+            <output>$(count.get())</output>
+            " "
+            <button @click=$(e => count.set(count.get() + step))>+</button>
+            <small :hidden=$(count.get() < 5)> That's enough!</small>
+        </p>
+    }
+}
+
+#[component]
+fn quote(author: str) -> View needs { Quotes } {
+    view! {
+        <blockquote>
+            (Quotes.by(author))
+            " "
+            <cite>- (author)</cite>
+        </blockquote>
+    }
+}
+
+#[page("/")]
+fn home() -> View {
+    let name = signal("world")
+    view! {
+        <h1>hello $(name.get())</h1>
+        <p>Don't panic: this is <em>just</em> HTML &amp; Blood :)</p>
+        <input
+            value="world"
+            aria-label="Your name"
+            @input=$(|e| name.set(e.target.value))
+        >
+        card(
+            title: "Counters",
+            counter()
+            counter(step: 10)
+        )
+        card(
+            title: "A slow part",
+            big: true,
+            suspense(fallback: view! { <p>Loading...</p> }, quote(author: "Ada"))
+        )
+        <ul>
+            for item in ["one", "two", "three"] {
+                <li>
+                    (item)
+                    if item == "two" {
+                        " "
+                        <b>here</b>
+                    } else {
+                        " is not"
+                    }
+                </li>
+            }
+        </ul>
+    }
+}

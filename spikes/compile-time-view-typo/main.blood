@@ -1,0 +1,12 @@
+namespace app
+
+@derive(clot.View)
+@clot.View(src: """
+    <p>Next: $( cuont.get() + step )</p>
+    """)
+pub struct Counter { count: clot.Signal, step: i64 }
+
+test "one parse gives the value and the javascript" {
+    let v = Counter { count: clot.Signal { id: "s1", value: 41 }, step: 1 }
+    assert v.render() == "<p>Next: <!--expr:cx.signal('s1').get() + 1-->42<!--/expr--></p>"
+}

@@ -1,0 +1,36 @@
+// clot keeps the session's token in a cookie. The database has its hash, the user and until when it lasts.
+namespace admin
+
+pub fn sign_in(user: User) needs { Sessions, sql.Db } fails { Error, sql.Error } {
+    let session = Sessions.start()?
+    let hash = "${session.token_hash}"
+    let _ = sql"INSERT INTO sessions(token_hash, user_id, expires_at) VALUES($hash, ${user.id}, ${session.expires_at.ns})".exec()?
+}
+
+pub fn sign_out() needs { Sessions, sql.Db } fails { Error, sql.Error } {
+    if Sessions.stop()? is .Some(hash) { let _ = sql"DELETE FROM sessions WHERE token_hash = ${"$hash"}".exec()? }
+}
+
+/// Who is signed in, or `None` when there is no session or it's over. It's looked up once for a request.
+#[memoize]
+pub fn current_user() -> Option<User> needs { Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let hash = Sessions.token_hash()? ?? return .None
+    let now = std.sys.Clock.wall().ns
+    sql"""
+        SELECT u.id, u.name, u.email, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ${"$hash"} AND s.expires_at > $now
+        """.query_opt<User>()?
+}
+
+/// Who is signed in. Visitors who aren't go to the sign-in page.
+/// Call this from pages, shards and routes that aren't for everyone.
+pub fn require_user() -> User needs { Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    current_user()? ?? fail redirect(href!(login.page))
+}
+
+/// Who is signed in, if they may change things.
+pub fn require_editor() -> User needs { Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let user = require_user()?
+    if !user.role.can_edit() { fail forbidden() }
+    user
+}

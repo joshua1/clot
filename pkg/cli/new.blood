@@ -1,0 +1,350 @@
+namespace clotcli
+
+// `clot new`: makes an app. It asks what the app should have, unless flags say so.
+
+/// What an app can have, in the order of the questions. `None` is still open.
+@derive(Copy, Eq, Show)
+pub enum Part { Module, Database, Runtime, Ui, Tailwind, Icons, Font, Example }
+priv const PARTS: Vec<Part> = [.Module, .Database, .Runtime, .Ui, .Tailwind, .Icons, .Font, .Example]
+/// Where an answer came from: components bring some with them.
+@derive(Copy, Eq, Show)
+pub enum Origin { Said, Preset, Brought, Asked }
+pub struct Choices {
+    pub answers: Map<str, (bool, Origin)> = Map.new<str, (bool, Origin)>()
+    /// The font's id at Fontsource, such as `jetbrains-mono`.
+    pub family: Option<str> = .None
+    /// The browser library in place of clot's own runtime, by the name of its package.
+    pub library: Option<str> = .None
+}
+priv const LIBRARIES: Vec<(str, str)> = [("htmx", "htmx: hx-* attributes and HTML fragments"), ("datastar", "Datastar: signals and streamed patches"), ("alpine_ajax", "Alpine AJAX: Alpine with AJAX form targets")]
+
+/// What the templates call a part.
+pub fn Part.word(p: Part) -> str {
+    match p { .Module => "module", .Database => "database", .Runtime => "runtime", .Ui => "ui", .Tailwind => "tailwind", .Icons => "icons", .Font => "font", .Example => "example" }
+}
+/// The flag that turns a part on or off.
+pub fn Part.flag(p: Part, on: bool) -> str {
+    match p {
+        .Module => if on { "--routing module" } else { "--routing explicit" }
+        .Database => if on { "--database sqlite" } else { "--database none" }
+        .Runtime => if on { "--interaction runtime" } else { "--interaction none" }
+        .Ui => if on { "--ui" } else { "--no-ui" }
+        .Tailwind => if on { "--tailwind" } else { "--no-tailwind" }
+        .Icons => if on { "--icons iconify" } else { "--icons none" }
+        .Font => if on { "--font fontsource" } else { "--font none" }
+        .Example => if on { "--example" } else { "--no-example" }
+    }
+}
+/// What a flag can have after it.
+priv fn Part.values(p: Part) -> str {
+    if p == .Runtime { "`runtime`, `htmx`, `datastar`, `alpine-ajax` or `none`" } else { "`${p.flag(true).split(" ")[1]}` or `${p.flag(false).split(" ")[1]}`" }
+}
+/// What the wizard asks, and what each answer means.
+priv fn Part.question(p: Part) -> (str, str, str) {
+    match p {
+        .Module => ("Addresses of pages", "from the files: src/app/about.clot is /about", "explicit: each page says its own")
+        .Database => ("Database", "SQLite, in a file", "none")
+        .Runtime => ("Browser interaction", "clot's runtime: signals, shards and procedures", "none: plain links and forms")
+        .Ui => ("Interface components, with Tailwind CSS, Lucide icons and the Geist font", "yes", "no")
+        .Tailwind => ("Tailwind CSS", "yes", "no, a plain stylesheet")
+        .Icons => ("Icons", "Iconify, built into the pages", "none")
+        .Font => ("Font", "one of Fontsource's", "the system's")
+        .Example => ("A todo list as an example", "yes", "no")
+    }
+}
+
+pub fn Choices.of(c: Choices, p: Part) -> Option<bool> { if c.answers.lookup(p.word()) is .Some(a) { .Some(a.0) } else { .None } }
+/// Answers a question that is still open.
+pub fn Choices.fill(mut c: Choices, p: Part, on: bool, origin: Origin) { if !c.answers.contains(p.word()) { c.answers.insert(p.word(), (on, origin)) } }
+pub fn Choices.preset(mut c: Choices, recommended: bool) { for p in PARTS { c.fill(p, recommended || p == .Module, .Preset) } }
+/// The components need Tailwind and icons, and look best in their own font.
+pub fn Choices.infer(mut c: Choices) {
+    if c.of(.Ui) == .Some(true) { for p in [Part.Tailwind, Part.Icons, Part.Font] { c.fill(p, true, .Brought) } }
+    if c.of(.Tailwind) == .Some(false) || c.of(.Icons) == .Some(false) { c.fill(.Ui, false, .Brought) }
+}
+pub fn Choices.open_parts(c: Choices) -> Vec<Part> { PARTS.filter { p => c.of(p).is_none() } }
+
+/// What the flags of `clot new` say.
+priv fn choices(t: Told) -> Choices fails { Trouble } {
+    let c = Choices { family: t.value("--font-family") }
+    let way = t.value("--interaction") ?? "runtime"
+    for l in LIBRARIES { if way == l.0.replace("_", "-") { c.library = .Some(l.0.clone()); c.fill(.Runtime, false, .Said) } }
+    for p in PARTS {
+        for on in [true, false] {
+            let parts = p.flag(on).split(" ")
+            let said = if parts.len() == 1 { t.has(parts[0]) } else { t.value(parts[0]) == .Some(parts[1].clone()) }
+            if !said { continue }
+            if c.of(p).is_some() { fail Trouble { message: "`${p.flag(true)}` and `${p.flag(false)}` can't go together" } }
+            c.fill(p, on, .Said)
+        }
+        let name = p.flag(true).split(" ")[0].clone()
+        if t.value(name) is .Some(v) && c.of(p).is_none() { fail Trouble { message: "`$name` is ${p.values()}, not `$v`" } }
+    }
+    if t.has("--recommended") && t.has("--minimal") { fail Trouble { message: "`--recommended` and `--minimal` can't go together" } }
+    if t.has("--recommended") || t.has("--minimal") { c.preset(t.has("--recommended")) }
+    c.infer()
+    c
+}
+/// Refuses what can't go together, and returns what is worth telling.
+priv fn settle(mut c: Choices) -> Vec<str> fails { Trouble } {
+    let open = c.open_parts()
+    if !open.is_empty() { fail Trouble { message: "I need to know more: pass ${std.text.join(open.map { p => if p == .Runtime { "`--interaction` with ${p.values()}" } else { "`${p.flag(true)}` or `${p.flag(false)}`" } }, ", ")}, or use `--recommended` or `--minimal` for the rest" } }
+    for p in [Part.Tailwind, Part.Icons] {
+        if c.of(.Ui) == .Some(true) && c.of(p) == .Some(false) { fail Trouble { message: "the components need ${if p == .Tailwind { "Tailwind" } else { "icons" }}: use `--no-ui`, or `${p.flag(true)}`" } }
+    }
+    if c.of(.Font) == .Some(false) && c.family.is_some() { fail Trouble { message: "`--font-family` needs `--font fontsource`" } }
+    let notes: Vec<str> = []
+    let asked = c.answers.lookup("ui") is .Some(ui) && ui.1 == .Asked
+    for (p, why) in [(Part.Tailwind, "Tailwind is on because the components need it"), (Part.Icons, "Icons are on because the components need them"), (Part.Font, "The components look best in the Geist font, so it's included")] {
+        if !asked && c.answers.lookup(p.word()) is .Some(a) && a == (true, Origin.Brought) { notes.push(why.clone()) }
+    }
+    if c.of(.Ui) == .Some(true) && c.of(.Font) == .Some(false) { notes.push("The components' theme expects the Geist font, and uses the system's without it") }
+    notes
+}
+/// The font of a new app, by its id.
+priv fn chosen_family(c: Choices) -> clotc.Family fails { Trouble } {
+    let id = c.family.clone() ?? if c.of(.Ui) == .Some(true) { "geist" } else { "inter" }
+    let (found, missing) = families_for([std.text.ascii_upper_str(id.replace("-", "_").replace(" ", "_"))])
+    if found.is_empty() { fail Trouble { message: missing[0].1.clone() } }
+    found[0].clone()
+}
+
+/// The lines of a template that apply: `//? NAME` starts some for when `NAME` holds, up to a `//? else` or
+/// `//? end` of their own.
+priv fn picked_lines(text: str, holds: Vec<str>) -> str {
+    let out: Vec<str> = []
+    // Whether each condition around this line holds.
+    let around: Vec<bool> = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("//? ") { if !around.contains(false) { out.push(line.clone()) }; continue }
+        let word = t[4..]
+        if word == "end" { let _ = around.pop() ?? true }
+        else if word == "else" { let was = around.pop() ?? true; around.push(!was) }
+        else { around.push(holds.contains(word.clone())) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The files of a new app called `title`, by path.
+priv fn app_files(title: str, name: str, c: Choices) -> Vec<(str, str)> fails { Trouble } {
+    let holds: Vec<str> = []
+    for p in PARTS { if c.of(p) == .Some(true) { holds.push(p.word()) } }
+    let has = holds.clone()
+    let (tailwind, module) = (has.contains("tailwind"), has.contains("module"))
+    // The theme of the components sets its font itself.
+    if has.contains("font") && !has.contains("ui") { holds.push("own_font") }
+    let library_name = c.library.clone() ?? ""
+    if !library_name.is_empty() { holds.push(library_name.clone()) }
+    let words: Vec<(str, str)> = [("ROOT_LAYOUT", if module { "#[layout]" } else { "#[layout(\"/\")]" }), ("HOME_PAGE", if module { "#[page]" } else { "#[page(\"/\")]" })]
+    words.push(("TODOS_PAGE", if module { "#[page]" } else { "#[page(\"/todos\")]" }))
+    words.push(("CREATE_ROUTE", if module { "#[route(POST)]" } else { "#[route(POST \"/todos\")]" }))
+    words.push(("TOGGLE_ROUTE", if module { "#[route(POST \"./toggle\")]" } else { "#[route(POST \"/todos/{todo_id}/toggle\")]" }))
+    words.push(("DELETE_ROUTE", if module { "#[route(POST \"./delete\")]" } else { "#[route(POST \"/todos/{todo_id}/delete\")]" }))
+    words.push(("PATCH_TODO", if module { "#[route(PATCH)]" } else { "#[route(PATCH \"/todos/{todo_id}\")]" }))
+    words.push(("DELETE_TODO", if module { "#[route(DELETE)]" } else { "#[route(DELETE \"/todos/{todo_id}\")]" }))
+    let stored = has.contains("database")
+    words.push(("ROUTE_NEEDS", if stored { " needs { sql.Db } fails { Error, sql.Error }" } else { " needs { NAME.Todos } fails { Error }" }))
+    words.push(("NEEDS", if stored { " needs { sql.Db } fails { sql.Error }" } else { " needs { NAME.Todos }" }))
+    words.push(("LIST", if stored { "NAME.Todo" } else { "NAME.Todos" }))
+    words.push(("FAIL", if stored { "?" } else { "" }))
+    // The classes of the plain elements, each with the space before it.
+    for (word, class) in [("MT4", "mt-4"), ("SPACED", "mt-4 space-y-2"), ("ROW", "flex items-center gap-2"), ("MAIN", "mx-auto max-w-2xl px-4 py-16"), ("HEADING", "text-3xl font-bold"), ("BUTTON", "rounded border px-3 py-1")] {
+        words.push((word.clone(), if tailwind { " class=\"$class\"" } else { "" }))
+    }
+    words.push(("TODO_AT", "NAME.todos.one"))
+    words.push(("SPARKLES", "lucide:sparkles"))
+    words.push(("TOOLCHAIN", TOOLCHAIN.clone()))
+    words.push(("THE_STYLES", if has.contains("ui") { "The theme: Tailwind CSS and the colors of the components." } else if tailwind { "What Tailwind CSS starts from." } else { "The stylesheet." }))
+    if has.contains("font") {
+        let f = chosen_family(c)?
+        let weights = [400u64, 700u64].to_vec().filter { w => f.weights.contains(w) }
+        words.push(("fontsource_font!(FONT, weight: [400, 700], style: Normal)", "fontsource_font!(${f.constant}${if weights.is_empty() { "" } else { ", weight: [${std.text.join(weights.map { w => "$w" }, ", ")}]" }}${if f.styles.contains("normal") { ", style: Normal" } else { "" }})"))
+        words.push(("FAMILY", f.name))
+        words.push(("const FONT:", "const ${f.constant}:"))
+        words.push(("FONT.family()", "${f.constant}.family()"))
+        words.push(("font: FONT)", "font: ${f.constant})"))
+    }
+    words.push(("TITLE", title.clone()))
+    words.push(("NAME", name.clone()))
+    let files: Vec<(str, str)> = []
+    for (from_path, text) in templates() {
+        let path = from_path.clone()
+        // The to-do list is another one for each library. Alpine AJAX works with plain forms and what answers those.
+        if from_path.starts_with("interaction/") {
+            let parts = from_path.split("/")
+            if parts[1] != library_name { continue }
+            path = if parts[2] == "todos.clot" { "src/app/todos.clot" } else { "src/app/todos/${parts[2]}" }
+        } else if path == "src/app/todos.clot" && !library_name.is_empty() || path == "src/app/todos/todo_id.clot" && (library_name == "htmx" || library_name == "datastar") { continue }
+        if !has.contains("example") && (path == "todo.blood" || path.starts_with("src/app/")) { continue }
+        if path.starts_with("src/app/todos/") && has.contains("runtime") { continue }
+        if path == "styles.css" && (tailwind || has.contains("ui")) { continue }
+        let made = picked_lines(text, holds)
+        // Longer words first where one starts with another: they are pushed in that order.
+        for (word, with) in words { made = made.replace(word, with) }
+        // Names differ in length, and so where lines break.
+        if path.ends_with(".clot") { if clotc.format(clotc.Source { path: path.clone(), text: made.clone() }, all_macros()) is .Ok(laid_out) { made = laid_out } }
+        files.push((if path == "gitignore" { ".gitignore" } else { path.clone() }, made))
+    }
+    if tailwind && !has.contains("ui") { files.push(("styles.css", "@import \"tailwindcss\" source(\"./src\");\n")) }
+    for (path, text) in library() { files.push(("clot/web/$path", text.clone())) }
+    if !library_name.is_empty() {
+        let extra = extra_named(library_name)?
+        for i in 0..files.len() { if files[i].0 == "package.blood" { files[i].1 = with_deps(files[i].1, extra) ?? files[i].1.clone() } }
+        for (path, text) in files_of(extra) { files.push(("clot/$path", text.clone())) }
+    }
+    files
+}
+
+priv const RESERVED: Vec<str> = ["alpine_ajax", "app", "as", "break", "catch", "clot", "clotc", "clotrpc", "clotweb", "const", "continue", "datastar", "defer", "else", "enum", "errdefer", "fail", "fails", "false", "fluent", "fn", "for", "html", "htmx", "http", "if", "impl", "in", "is", "l10n", "layer", "let", "linear", "loop", "mail", "match", "move", "mut", "namespace", "needs", "openapi", "priv", "provide", "pub", "return", "rpc", "scope", "service", "sql", "std", "struct", "test", "trait", "true", "try", "type", "view", "where", "while", "worker"]
+/// The name of the app in Blood code, from its folder's: `my-app` is `my_app`.
+priv fn package_name(said: str) -> str fails { Trouble } {
+    let name = std.text.ascii_lower_str(said.replace("-", "_").replace(" ", "_"))
+    let b = std.bytes.of_str(name)
+    let help = "pass `--name` to give the app another name than its folder"
+    if name.is_empty() { fail Trouble { message: "an app needs a name" } }
+    if !b.all({ x => x >= 'a' && x <= 'z' || x >= '0' && x <= '9' || x == '_' }) { fail Trouble { message: "`$said` can't be the name of an app: use letters, digits, `-` and `_`, or $help" } }
+    if b[0] >= '0' && b[0] <= '9' { fail Trouble { message: "`$said` can't be the name of an app, as it starts with a digit: $help" } }
+    if RESERVED.contains(name) { fail Trouble { message: "`$said` means something else in Blood: $help" } }
+    name
+}
+priv fn last_part(path: str) -> str { let parts = path.split("/").filter { p => !p.is_empty() }; if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() } }
+/// Refuses a folder that can't become an app.
+priv fn check_place(path: str, name: Option<str>) -> str needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    if path.is_empty() { fail Trouble { message: "I need a folder to make the app in" } }
+    let package = package_name(name ?? last_part(path))?
+    if std.sys.Fs.exists(path)? { fail Trouble { message: "$path exists already" } }
+    package
+}
+
+priv fn new_app(t: Told) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let c = choices(t)?
+    let preset = t.has("--recommended") || t.has("--minimal")
+    let asks = !preset && !t.has("--no-interactive") && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
+    let screen = Screen.open()
+    let named = t.value("--name")
+    let path = t.words.get_cloned(1) ?? ""
+    if path.is_empty() {
+        if !asks { fail Trouble { message: "I need a folder to make the app in, like `clot new my-app`" } }
+        loop {
+            path = ask_text(mut screen, "Folder", "my-app")?
+            let _ = check_place(path, named) catch { Trouble { message } => { screen.line("   $message"); continue }, _ => ? }
+            break
+        }
+    }
+    let name = check_place(path, named)?
+    if asks { ask_all(mut c, mut screen)? }
+    let notes = settle(mut c)?
+    let title = named ?? last_part(path)
+    let files = app_files(title, name, c)?
+    // It appears once it's whole, so nothing half made is left behind.
+    let part = "$path.${std.sys.Process.pid()}.part"
+    try {
+        for (at, text) in files {
+            let full = std.path.join(part, at)
+            std.sys.Fs.make_dir_all(std.path.parent(full) ?? part)?
+            std.sys.write_text(full, text)?
+        }
+        if c.of(.Ui) == .Some(true) { install(part, ["button", "card", "input"], false, true)? }
+        std.sys.Fs.rename(part, path)?
+    } catch { e => { std.sys.Fs.remove_tree(part) ?? (); fail e } }
+    screen.line("${screen.paint("32", "◆")}  Created ${screen.paint("1", title)}${if last_part(path) == path { "" } else { " in $path" }}")
+    for n in notes { screen.line("${screen.paint("36", "●")}  $n") }
+    if !t.has("--no-git") { screen.line(git_init(path)) }
+    let locked = lock(path)
+    if !locked.is_empty() { screen.line("${screen.paint("33", "▲")}  I couldn't fetch Blood's packages, so run `blood pkg lock` in the app's folder first:\n   $locked") }
+    screen.line("\nNext:\n\n  cd ${quoted_path(path)}\n  clot dev\n")
+    0
+}
+/// Notes the exact packages the app is built with, which downloads them once. Returns what went wrong.
+priv fn lock(path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    try { let _ = run_program(blood_program(), ["pkg", "lock"], path)?; "" } catch { Trouble { message } => message }
+}
+priv fn git_init(path: str) -> str needs { std.sys.Process } {
+    let inside: Option<str> = try run_program("git", ["rev-parse", "--is-inside-work-tree"], path)
+    if inside is .Some(said) && said.trim() == "true" { return "◆  Added to the Git repository around it" }
+    try { let _ = run_program("git", ["init", "--quiet"], path)?; "◆  Made a Git repository" } catch { Trouble { message } => "▲  I couldn't make a Git repository: $message" }
+}
+/// A path as a shell takes it.
+priv fn quoted_path(path: str) -> str {
+    let plain = std.bytes.of_str(path).all { x => x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' || x == '_' || x == '-' || x == '.' || x == '/' }
+    if plain { path.clone() } else { "'${path.replace("'", "'\\''")}'" }
+}
+
+// The questions.
+
+priv fn ask_all(mut c: Choices, mut screen: Screen) needs { std.sys.Stdio, std.sys.Process } fails { Trouble } {
+    loop {
+        let open = c.open_parts()
+        if open.is_empty() { break }
+        let (question, yes, no) = open[0].question()
+        if open[0] == .Runtime {
+            let ways: Vec<str> = ["$yes ${screen.paint("2", "(recommended)")}"]
+            for l in LIBRARIES { ways.push(l.1.clone()) }
+            ways.push(no)
+            let way = choose(mut screen, question, ways)?
+            c.answers.insert(open[0].word(), (way == 0, .Asked))
+            if way > 0 && way <= LIBRARIES.len() { c.library = .Some(LIBRARIES[way - 1].0.clone()) }
+            continue
+        }
+        c.answers.insert(open[0].word(), (choose(mut screen, question, ["$yes ${screen.paint("2", "(recommended)")}", no])? == 0, .Asked))
+        c.infer()
+    }
+    if c.answers.lookup("font") is .Some(f) && f == (true, Origin.Asked) && c.family.is_none() {
+        loop {
+            c.family = .Some(ask_text(mut screen, "Font family", "inter")?)
+            let _ = chosen_family(c) catch { Trouble { message } => { screen.line("   $message"); continue } }
+            break
+        }
+    }
+}
+/// Lets someone pick with the arrow keys. Returns which.
+priv fn choose(mut screen: Screen, question: str, answers: Vec<str>) -> u64 needs { std.sys.Stdio, std.sys.Process } fails { Trouble } {
+    screen.line("${screen.paint("36", "◆")}  ${screen.paint("1", question)}")
+    let before = stty(["-g"])
+    // Ctrl-C comes as a key too, so the terminal is always put back.
+    let _ = stty(["-icanon", "-echo", "-isig", "min", "1"])
+    let picked = try pick(mut screen, answers)
+    if before is .Some(b) { let _ = stty([b.trim().clone()]) }
+    picked?
+}
+priv fn pick(mut screen: Screen, answers: Vec<str>) -> u64 needs { std.sys.Stdio } fails { Trouble } {
+    let at: u64 = 0
+    loop {
+        for i in 0..answers.len() { screen.line(if i == at { "   ${screen.paint("36", "❯")} ${answers[i]}" } else { "     ${answers[i]}" }) }
+        let key = read_key()
+        // Back up to the first answer, and away with all of them.
+        std.sys.Stdio.write_err_bytes("\x1b[${answers.len()}A\x1b[0J") ?? ()
+        match key {
+            .Stop => fail Trouble { message: "stopped, and nothing was made" }
+            .Enter => { screen.line("   ${answers[at]}"); return at }
+            .Up => at = (at + answers.len() - 1) % answers.len()
+            .Down => at = (at + 1) % answers.len()
+            .Other => {}
+        }
+    }
+}
+@derive(Copy, Eq, Show)
+pub enum Key { Up, Down, Enter, Stop, Other }
+/// Waits for a key. It reads no further, so keys typed ahead are there for the next question.
+priv fn read_key() -> Key needs { std.sys.Stdio } {
+    // An arrow is three bytes: escape, `[` and a letter.
+    let before: u64 = 0
+    loop {
+        let one = std.bytes.Bytes.new()
+        if (std.sys.Stdio.read_in_max(mut one, 1) ?? 0) == 0 { return .Stop }
+        let b = one.view_of()[0]
+        if b == 0x1b { before = 1; continue }
+        if before == 1 && b == '[' { before = 2; continue }
+        if before == 2 { return if b == 'A' { .Up } else if b == 'B' { .Down } else { .Other } }
+        return match b { 3 | 4 => .Stop, '\r' | '\n' => .Enter, 'k' => .Up, 'j' | '\t' => .Down, _ => .Other }
+    }
+}
+/// Asks for a line of text.
+priv fn ask_text(mut screen: Screen, question: str, usual: str) -> str needs { std.sys.Stdio } fails { Trouble } {
+    std.sys.Stdio.write_err_bytes("${screen.paint("36", "◆")}  ${screen.paint("1", question)} ${screen.paint("2", "($usual)")}: ") ?? ()
+    let line = std.bytes.Bytes.new()
+    if (std.sys.Stdio.read_in(mut line) ?? 0) == 0 { fail Trouble { message: "stopped, and nothing was made" } }
+    let said = (line.to_str() ?? "").trim().clone()
+    if said.is_empty() { usual.clone() } else { said }
+}

@@ -1,0 +1,29 @@
+namespace harbor
+
+/// A breadcrumb trail of `crumb` links ending in the current page.
+#[component]
+fn breadcrumbs(current: str, child: Child) -> View {
+    view! {
+        <nav aria-label="Breadcrumb" class="text-sm">
+            <ol class="flex flex-wrap items-center gap-1.5 text-stone-500">
+                (child)
+                <li>
+                    <span aria-current="page" class="font-medium text-stone-900">
+                        (current)
+                    </span>
+                </li>
+            </ol>
+        </nav>
+    }
+}
+
+/// One link in a breadcrumb trail.
+#[component]
+fn crumb(href: clotweb.Href, label: str) -> View {
+    view! {
+        <li class="flex items-center gap-1.5">
+            <a href=(href) class="hover:text-stone-900">(label)</a>
+            icon(icon: CHEVRON_RIGHT)
+        </li>
+    }
+}

@@ -1,0 +1,112 @@
+namespace clotweb
+
+// Arithmetic and `list[i]` in `$(...)`. The numbers in there can come from a visitor, who can send any that fit
+// their type, and Blood ends the whole program when one is too large or an index is out of range. Topcoat fails that
+// request alone, and so do these: they note in `wrong` that the result can't be right, and what shows it calls
+// [[Out.broke]].
+
+/// What the operators in `$(...)` do. Where there is no right answer they give the left side back.
+pub trait Calc {
+    fn add(a: Self, b: Self, mut wrong: bool) -> Self
+    fn sub(a: Self, b: Self, mut wrong: bool) -> Self
+    fn mul(a: Self, b: Self, mut wrong: bool) -> Self
+    fn div(a: Self, b: Self, mut wrong: bool) -> Self
+    /// The type of a result, where only that counts. It isn't run.
+    fn like(a: Self, _b: Self) -> Self
+}
+/// `%`, which the browser script only has for whole numbers.
+pub trait Remains { fn rem(a: Self, b: Self, mut wrong: bool) -> Self }
+pub trait Signed { fn neg(a: Self, mut wrong: bool) -> Self }
+impl Calc for u8 {
+    fn add(a: Self, b: Self, mut wrong: bool) -> Self { std.u8.checked_add(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn sub(a: Self, b: Self, mut wrong: bool) -> Self { std.u8.checked_sub(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn mul(a: Self, b: Self, mut wrong: bool) -> Self { std.u8.checked_mul(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn div(a: Self, b: Self, mut wrong: bool) -> Self { std.u8.checked_div(a, b) catch { std.DivByZero {} => { wrong = true; a } } }
+    fn like(a: Self, _b: Self) -> Self { a }
+}
+impl Remains for u8 { fn rem(a: Self, b: Self, mut wrong: bool) -> Self { std.u8.checked_rem(a, b) catch { std.DivByZero {} => { wrong = true; a } } } }
+impl Calc for u16 {
+    fn add(a: Self, b: Self, mut wrong: bool) -> Self { std.u16.checked_add(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn sub(a: Self, b: Self, mut wrong: bool) -> Self { std.u16.checked_sub(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn mul(a: Self, b: Self, mut wrong: bool) -> Self { std.u16.checked_mul(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn div(a: Self, b: Self, mut wrong: bool) -> Self { std.u16.checked_div(a, b) catch { std.DivByZero {} => { wrong = true; a } } }
+    fn like(a: Self, _b: Self) -> Self { a }
+}
+impl Remains for u16 { fn rem(a: Self, b: Self, mut wrong: bool) -> Self { std.u16.checked_rem(a, b) catch { std.DivByZero {} => { wrong = true; a } } } }
+impl Calc for u32 {
+    fn add(a: Self, b: Self, mut wrong: bool) -> Self { std.u32.checked_add(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn sub(a: Self, b: Self, mut wrong: bool) -> Self { std.u32.checked_sub(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn mul(a: Self, b: Self, mut wrong: bool) -> Self { std.u32.checked_mul(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn div(a: Self, b: Self, mut wrong: bool) -> Self { std.u32.checked_div(a, b) catch { std.DivByZero {} => { wrong = true; a } } }
+    fn like(a: Self, _b: Self) -> Self { a }
+}
+impl Remains for u32 { fn rem(a: Self, b: Self, mut wrong: bool) -> Self { std.u32.checked_rem(a, b) catch { std.DivByZero {} => { wrong = true; a } } } }
+impl Calc for u64 {
+    fn add(a: Self, b: Self, mut wrong: bool) -> Self { std.u64.checked_add(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn sub(a: Self, b: Self, mut wrong: bool) -> Self { std.u64.checked_sub(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn mul(a: Self, b: Self, mut wrong: bool) -> Self { std.u64.checked_mul(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn div(a: Self, b: Self, mut wrong: bool) -> Self { std.u64.checked_div(a, b) catch { std.DivByZero {} => { wrong = true; a } } }
+    fn like(a: Self, _b: Self) -> Self { a }
+}
+impl Remains for u64 { fn rem(a: Self, b: Self, mut wrong: bool) -> Self { std.u64.checked_rem(a, b) catch { std.DivByZero {} => { wrong = true; a } } } }
+impl Calc for i8 {
+    fn add(a: Self, b: Self, mut wrong: bool) -> Self { std.i8.checked_add(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn sub(a: Self, b: Self, mut wrong: bool) -> Self { std.i8.checked_sub(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn mul(a: Self, b: Self, mut wrong: bool) -> Self { std.i8.checked_mul(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn div(a: Self, b: Self, mut wrong: bool) -> Self { std.i8.checked_div(a, b) catch { std.DivByZero {} => { wrong = true; a }, std.Overflow {} => { wrong = true; a } } }
+    fn like(a: Self, _b: Self) -> Self { a }
+}
+impl Remains for i8 { fn rem(a: Self, b: Self, mut wrong: bool) -> Self { std.i8.checked_rem(a, b) catch { std.DivByZero {} => { wrong = true; a }, std.Overflow {} => { wrong = true; a } } } }
+impl Signed for i8 { fn neg(a: Self, mut wrong: bool) -> Self { std.i8.checked_neg(a) catch { std.Overflow {} => { wrong = true; a } } } }
+impl Calc for i16 {
+    fn add(a: Self, b: Self, mut wrong: bool) -> Self { std.i16.checked_add(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn sub(a: Self, b: Self, mut wrong: bool) -> Self { std.i16.checked_sub(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn mul(a: Self, b: Self, mut wrong: bool) -> Self { std.i16.checked_mul(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn div(a: Self, b: Self, mut wrong: bool) -> Self { std.i16.checked_div(a, b) catch { std.DivByZero {} => { wrong = true; a }, std.Overflow {} => { wrong = true; a } } }
+    fn like(a: Self, _b: Self) -> Self { a }
+}
+impl Remains for i16 { fn rem(a: Self, b: Self, mut wrong: bool) -> Self { std.i16.checked_rem(a, b) catch { std.DivByZero {} => { wrong = true; a }, std.Overflow {} => { wrong = true; a } } } }
+impl Signed for i16 { fn neg(a: Self, mut wrong: bool) -> Self { std.i16.checked_neg(a) catch { std.Overflow {} => { wrong = true; a } } } }
+impl Calc for i32 {
+    fn add(a: Self, b: Self, mut wrong: bool) -> Self { std.i32.checked_add(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn sub(a: Self, b: Self, mut wrong: bool) -> Self { std.i32.checked_sub(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn mul(a: Self, b: Self, mut wrong: bool) -> Self { std.i32.checked_mul(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn div(a: Self, b: Self, mut wrong: bool) -> Self { std.i32.checked_div(a, b) catch { std.DivByZero {} => { wrong = true; a }, std.Overflow {} => { wrong = true; a } } }
+    fn like(a: Self, _b: Self) -> Self { a }
+}
+impl Remains for i32 { fn rem(a: Self, b: Self, mut wrong: bool) -> Self { std.i32.checked_rem(a, b) catch { std.DivByZero {} => { wrong = true; a }, std.Overflow {} => { wrong = true; a } } } }
+impl Signed for i32 { fn neg(a: Self, mut wrong: bool) -> Self { std.i32.checked_neg(a) catch { std.Overflow {} => { wrong = true; a } } } }
+impl Calc for i64 {
+    fn add(a: Self, b: Self, mut wrong: bool) -> Self { std.i64.checked_add(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn sub(a: Self, b: Self, mut wrong: bool) -> Self { std.i64.checked_sub(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn mul(a: Self, b: Self, mut wrong: bool) -> Self { std.i64.checked_mul(a, b) catch { std.Overflow {} => { wrong = true; a } } }
+    fn div(a: Self, b: Self, mut wrong: bool) -> Self { std.i64.checked_div(a, b) catch { std.DivByZero {} => { wrong = true; a }, std.Overflow {} => { wrong = true; a } } }
+    fn like(a: Self, _b: Self) -> Self { a }
+}
+impl Remains for i64 { fn rem(a: Self, b: Self, mut wrong: bool) -> Self { std.i64.checked_rem(a, b) catch { std.DivByZero {} => { wrong = true; a }, std.Overflow {} => { wrong = true; a } } } }
+impl Signed for i64 { fn neg(a: Self, mut wrong: bool) -> Self { std.i64.checked_neg(a) catch { std.Overflow {} => { wrong = true; a } } } }
+impl Calc for f64 {
+    fn add(a: Self, b: Self, mut _wrong: bool) -> Self { a + b }
+    fn sub(a: Self, b: Self, mut _wrong: bool) -> Self { a - b }
+    fn mul(a: Self, b: Self, mut _wrong: bool) -> Self { a * b }
+    fn div(a: Self, b: Self, mut _wrong: bool) -> Self { a / b }
+    fn like(a: Self, _b: Self) -> Self { a }
+}
+impl Signed for f64 { fn neg(a: Self, mut _wrong: bool) -> Self { -a } }
+
+/// `list[i]`. Past the end it's the last one, or an empty value when there is none.
+pub fn at<T: Js + std.Clone>(list: [T], i: u64, mut wrong: bool) -> T {
+    if i >= list.len() { wrong = true }
+    pick(list, i)
+}
+/// The same without a note.
+pub fn pick<T: Js + std.Clone>(list: [T], i: u64) -> T {
+    // Only a record with a field whose type has a rule that an empty value breaks has no empty value. Then this still
+    // ends the program.
+    if list.is_empty() { return Js.blank<T>() catch { Unfit {} => list[i].clone() } }
+    list[std.num.min(i, list.len() - 1)].clone()
+}
+/// Why a page fails whose `$(...)` had no right answer.
+pub fn beyond() -> Error {
+    broken("a `$$(...)` in it has no result: a number is too large or too small for its type, something is divided by zero, or a list has nothing at that index")
+}

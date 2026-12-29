@@ -1,0 +1,14 @@
+namespace slice
+
+/// Where quotes come from. A page asks for it with `needs { Quotes }`.
+pub service Quotes { fn by(author: str) -> str }
+
+/// Takes a second, like a slow database.
+pub layer slice.Quotes.Slow: Quotes {
+    fn by(author: str) -> str {
+        let wait = std.sync.WaitFlag.new()
+        let _ = wait.wait_timeout(1_000_000_000)
+        wait.close()
+        match author { "Ada" => "That brain of mine is something more than <merely> mortal.", _ => "No quote." }
+    }
+}

@@ -1,0 +1,30 @@
+namespace harbor
+
+/// The body of an add-to-cart request.
+@derive(std.Json)
+struct CartRequest { product_id: i64, quantity: i64 }
+
+/// A priced cart line.
+@derive(std.Json)
+struct CartLine { product_id: u32, name: str, quantity: u32, unit_price_cents: u32, line_total_cents: u64 }
+
+/// `POST /api/cart`: validates a cart line and prices it. Nothing is stored.
+#[route(POST)]
+fn add_to_cart(req: Request) -> Json<CartLine> needs { Shop } fails { Error } {
+    // Read here rather than as a parameter, so that a bad body is a 422 like every other mistake here.
+    let Json(asked) = clotweb.taken<Json<CartRequest>>(req) catch { _ => fail invalid("invalid request body") }
+    if asked.product_id < 1 || asked.product_id > std.u32.MAX.to_i64() { fail invalid("product not found") }
+    let found = Shop.product(asked.product_id.to_u32()) ?? fail invalid("product not found")
+    let product = found.summary
+    if product.is_sold_out() { fail invalid("product is sold out") }
+    let max = product.max_quantity()
+    if asked.quantity < 1 || asked.quantity > max.to_i64() { fail invalid("quantity must be between 1 and $max") }
+    let quantity = asked.quantity.to_u32()
+    Json(CartLine {
+        product_id: product.id
+        name: product.name.clone()
+        quantity
+        unit_price_cents: product.price_cents
+        line_total_cents: product.price_cents.to_u64() * quantity.to_u64()
+    })
+}

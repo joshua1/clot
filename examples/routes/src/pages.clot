@@ -1,0 +1,81 @@
+namespace routesdemo
+
+#[layout]
+fn root_layout(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head></head>
+            <body>(slot)</body>
+        </html>
+    }
+}
+
+#[page("/")]
+fn home() -> View {
+    view! {
+        <h1>"Path and query params"</h1>
+        <ul>
+            // `href!` makes the address of the page it names. A page that moves takes its links along.
+            <li>
+                <a href=(href!(posts).with("page", "2").with("q", "blood"))>
+                    "query params: /posts?page=2&q=blood"
+                </a>
+            </li>
+            <li><a href=(href!(post, post_id: 42))>"path param: /posts/42"</a></li>
+            <li>
+                <a href=(href!(document, doc_path: ["guides", "getting-started"]))>
+                    "catch-all param: /docs/guides/getting-started"
+                </a>
+            </li>
+        </ul>
+    }
+}
+
+// A value that does not parse redirects to the page with the query cleared.
+#[query_params(error = redirect("?"))]
+struct PostsQuery {
+    page: Option<u32>
+    q: Option<str>
+}
+
+#[page("/posts")]
+fn posts(query: PostsQuery) -> View {
+    view! {
+        <h1>"Posts"</h1>
+        <p>
+            "page: "
+            (query.page ?? 1)
+        </p>
+        <p>
+            "search: "
+            (query.q ?? "all")
+        </p>
+        <p><a href=(href!(home))>"back home"</a></p>
+    }
+}
+
+#[page("/posts/{post_id}")]
+fn post(#[path_param(error = bad_request("Post ID must be a number!"))] post_id: u32) -> View {
+    view! {
+        <h1>
+            "Post "
+            (post_id)
+        </h1>
+        <p>"parsed from the {post_id} path segment"</p>
+        <p><a href=(href!(posts).with("page", "1"))>"all posts"</a></p>
+    }
+}
+
+#[page("/docs/{*doc_path}")]
+fn document(doc_path: Vec<str>) -> View {
+    view! {
+        <h1>"Documentation path"</h1>
+        <ul>
+            for segment in doc_path {
+                <li>(segment)</li>
+            }
+        </ul>
+        <p><a href=(href!(home))>"back home"</a></p>
+    }
+}

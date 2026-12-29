@@ -1,0 +1,13 @@
+namespace cookiedemo
+
+test "the counter goes up, and starts again for a cookie somebody changed" {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Live, clotweb.CookieKey.Is(clotweb.Key.derive_from([7u8; 32])?), cookiedemo.clotapp.Live } {
+        let first = clotweb.ask(http.TestReq.get("/"))
+        let line = (first.header("Set-Cookie") ?? "").to_owned()
+        assert (first.body_text() ?? "").contains("this page 1 times.")
+        assert line.starts_with("visits=") && line.ends_with("; HttpOnly; Secure; Path=/")
+        let mine = line.split(";")[0].clone()
+        assert (clotweb.ask(http.TestReq.get("/").header("Cookie", mine)).body_text() ?? "").contains("this page 2 times.")
+        assert (clotweb.ask(http.TestReq.get("/").header("Cookie", "${mine}9")).body_text() ?? "").contains("this page 1 times.")
+    }
+}

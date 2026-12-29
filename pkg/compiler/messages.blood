@@ -1,0 +1,320 @@
+namespace clotc
+
+// Translations. `messages!("./l10n/{locale}.ftl")` brings in the Fluent files of an app's languages, and
+// `t!(greeting, name: "Ada")` is a message in the language of whoever asks. As with other files, whoever calls the
+// compiler finds and reads them.
+
+/// A part of a [[Wanted.messages]] path, between its slashes.
+@derive(Eq, Show)
+pub enum PathPart {
+    Name(str)
+    /// `*` stands for any letters.
+    Wild(str)
+    /// `**`: any number of folders, also none.
+    Folders
+    /// What's before and after `{locale}`.
+    Locale { before: str, after: str }
+}
+/// The parts of a path that [[wanted]] gave.
+pub fn path_parts(path: str) -> Vec<PathPart> { let out: Vec<PathPart> = []; for p in path.split("/") { let (part, _why) = path_part(p); out.push(part) }; out }
+/// And why it's wrong, or nothing.
+priv fn path_part(p: str) -> (PathPart, str) {
+    let wrong = ""
+    for c in ["?", "[", "]"] { if p.contains(c) { wrong = "`?`, `[` and `]` don't work in this path" } }
+    if p == "**" { return (.Folders, wrong) }
+    if p.contains("**") { wrong = "`**` stands for whole folders, so write it between slashes" }
+    let at: Option<u64> = try p.find(LOCALE)
+    if at is .Some(i) {
+        let before = p[0..i].clone()
+        let after = p[i + LOCALE.len()..p.len()].clone()
+        if "$before$after".contains("*") { wrong = "`*` can't be in the same part of the path as `$LOCALE`" }
+        if "$before$after".contains("{") || "$before$after".contains("}") { wrong = BRACES.clone() }
+        return (.Locale { before, after }, wrong)
+    }
+    if p.contains("{") || p.contains("}") { wrong = BRACES.clone() }
+    (if p.contains("*") { .Wild(p.clone()) } else { .Name(p.clone()) }, wrong)
+}
+priv const LOCALE: str = "{locale}"
+priv const BRACES: str = "in this path, braces are only for `{locale}`"
+
+/// The files that a path of [[Wanted.messages]] finds, in the order of their locales and then of their paths.
+pub struct Messages { pub path: str, pub files: Vec<MessageFile> }
+pub struct MessageFile {
+    /// Relative to the app's folder, or absolute.
+    pub path: str
+    /// What stands where the path has `{locale}`.
+    pub locale: str
+    pub text: str
+}
+
+/// A `messages!`: the texts that the `t!` of a module knows.
+priv struct Set {
+    priv space: str
+    priv public: bool
+    /// The file it's in, where the macro starts, and the path as it's written.
+    priv file: u64
+    priv at: u64
+    priv written: str
+    priv locales: Vec<fluent.Locale>
+    /// The paths of the files of each locale.
+    priv paths: Vec<Vec<str>>
+    priv packed: str
+}
+/// The constant with the messages of a module.
+priv const MESSAGES: str = "CLOT_MESSAGES"
+
+/// Reads `("./l10n/{locale}.ftl")` or `(pub "...")`: whether it's public, the path from the app's folder, the path
+/// as it's written and where that is.
+priv fn messages_ask(b: [u8], open: u64, source: str) -> (bool, str, str, u64) fails { Bad } {
+    let i = skip_blank(b, open + 1)
+    let public = is_the_word(b, i, "pub")
+    if public { i = skip_blank(b, i + 3); if at(b, i) == '(' { i = skip_blank(b, skip_group(b, i)?) } }
+    if at(b, i) != '"' && !is_raw_string(b, i) { fail Bad { at: i, message: "write the path as text, like `messages!(\"./l10n/{locale}.ftl\")`" } }
+    let (path, after) = literal(b, i)?
+    if skip_blank(b, after) != skip_group(b, open)? - 1 { fail Bad { at: after, message: "`messages!` takes a path and nothing else" } }
+    let there = path.split(LOCALE).len() - 1
+    if there != 1 { fail Bad { at: i, message: if there == 0 { "I expected `$LOCALE` in the path, where the files have the name of their language" } else { "the path can have only one `$LOCALE`" } } }
+    let parts = path.split("/")
+    for k in 0..parts.len() { if k == 0 && parts[k] == "{mod}" { continue }; let why = path_part(parts[k]).1; if !why.is_empty() { fail Bad { at: i, message: why } } }
+    if is_address(path) { fail Bad { at: i, message: "this takes files on this machine" } }
+    (public, resolved(source, path, i)?, path, i)
+}
+
+/// Reads the `messages!` of all files, and says what's wrong with them.
+priv fn read_messages(mut app: App, files: Vec<Source>) -> Vec<(u64, Bad)> {
+    let wrong: Vec<(u64, Bad)> = []
+    for f in 0..files.len() {
+        let b: [u8] = files[f].text
+        let i: u64 = 0
+        while i < b.len() {
+            let e = word_end(b, i)
+            if e == i { i += 1; continue }
+            if at(b, e) == '!' && at(b, e + 1) != '=' && text_of(b, i, e) == "messages" && !in_comment(b, i) {
+                try { read_set(mut app, b, f, files[f].path, i, skip_blank(b, e + 1), mut wrong)? } catch { Bad { at, message } => wrong.push((f, Bad { at, message })) }
+            }
+            i = e
+        }
+    }
+    wrong
+}
+priv fn read_set(mut app: App, b: [u8], file: u64, source: str, from: u64, open: u64, mut wrong: Vec<(u64, Bad)>) fails { Bad } {
+    if at(b, open) != '(' && at(b, open) != '[' && at(b, open) != '{' { return }
+    let (public, path, written, place) = messages_ask(b, open, source)?
+    let space = namespace_of(b)
+    for s in app.sets { if s.space == space { fail Bad { at: from, message: "a module can have only one `messages!`. Put this one in another module, or let one path find all the files, as in `./l10n/{locale}/*.ftl`" } } }
+    let set = Set { space, public, file, at: from, written: written.clone(), locales: [], paths: [], packed: "" }
+    let found: Vec<MessageFile> = []
+    for m in app.extras.messages { if m.path == path { found = m.files.clone() } }
+    if found.is_empty() { fail Bad { at: place, message: "no files match `$written`" } }
+    let spelled = ""
+    let before = wrong.len()
+    for f in found {
+        let read: Option<fluent.Tag> = (try fluent.Tag.parse(f.locale)).ok()
+        let tag = read ?? fail Bad { at: place, message: "`${f.locale}` in `${f.path}` isn't a locale" }
+        if !tag.extensions.is_empty() { fail Bad { at: place, message: "`${f.locale}` in `${f.path}` isn't a locale" } }
+        let one = fluent.parse(f.text)
+        for p in one.problems { let (line, column) = one.position(p.at); wrong.push((file, Bad { at: place, message: "${f.path}:$line:$column: ${p.why}" })) }
+        if f.locale == spelled && !set.locales.is_empty() {
+            let last = set.locales.len() - 1
+            set.locales[last].files.push(one)
+            set.paths[last].push(f.path.clone())
+            continue
+        }
+        spelled = f.locale.clone()
+        for k in 0..set.locales.len() {
+            if set.locales[k].tag.form() == tag.form() { fail Bad { at: place, message: "`${set.paths[k][0]}` and `${f.path}` are for the same locale. Use one spelling" } }
+        }
+        set.locales.push(fluent.Locale { tag, files: [one] })
+        set.paths.push([f.path.clone()])
+    }
+    for k in 0..set.locales.len() {
+        for t in set.locales[k].twice() {
+            let (one, two) = (set.paths[k][t.first].clone(), set.paths[k][t.second].clone())
+            wrong.push((file, Bad { at: place, message: if one == two { "`${t.name}` is defined twice in `$one`" } else { "`${t.name}` is defined in both `$one` and `$two`" } }))
+        }
+    }
+    if wrong.len() > before { return }
+    // In the order of their names, for `t.locales()`.
+    let order: Vec<(str, u64)> = []
+    for k in 0..set.locales.len() { order.push(("${set.locales[k].tag}", k)) }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    set.locales = order.map { o => set.locales[o.1].clone() }
+    set.paths = order.map { o => set.paths[o.1].clone() }
+    set.packed = fluent.pack(set.locales)
+    app.sets.push(set)
+}
+
+/// A `t!`, or the `t` of `t.locales()`, at `i`, which may have the name of a module in front, as in `admin.t!(title)`:
+/// that name, and the end of the `t`.
+priv fn t_at(b: [u8], i: u64) -> Option<(str, u64)> {
+    let from = i
+    let before = ""
+    while true {
+        let e = word_end(b, from)
+        if e == from { return .None }
+        if e == from + 1 && b[from] == 't' {
+            let fits = (at(b, e) == '!' && at(b, e + 1) != '=') || has(b, e, ".locales()") || has(b, e, "::locales()")
+            return if fits { .Some((before, e)) } else { .None }
+        }
+        if !before.is_empty() { before.push(".") }
+        before.push(text_of(b, from, e))
+        from = if has(b, e, "::") { e + 2 } else if at(b, e) == '.' { e + 1 } else { return .None }
+    }
+    .None
+}
+/// The messages that a `t!` in `space` means: those of its own module or else of the nearest one above it. With
+/// `named`, those of that module.
+priv fn set_for(app: App, space: str, named: str, place: u64) -> Set fails { Bad } {
+    let module = if named.starts_with("crate.") { named[6..named.len()].clone() } else { named.clone() }
+    if !module.is_empty() {
+        for s in app.sets {
+            if s.space != module && !s.space.ends_with(".$module") { continue }
+            if !s.public && space != s.space && !space.starts_with("${s.space}.") { fail Bad { at: place, message: "the messages of `$module` are its own. Write `messages!(pub ...)` there to use them here" } }
+            return s.clone()
+        }
+        fail Bad { at: place, message: "the module `$module` has no `messages!`" }
+    }
+    let above = space.clone()
+    while true {
+        for s in app.sets { if s.space == above { return s.clone() } }
+        let dot = above.rfind(".") ?? break
+        above = above[0..dot].clone()
+    }
+    if app.sets.len() == 1 && app.sets[0].public { return app.sets[0].clone() }
+    if app.sets.is_empty() { fail Bad { at: place, message: "`t!` needs messages: write `messages!(\"./l10n/{locale}.ftl\")` in the app's first file, and put the texts in files such as `l10n/en.ftl` beside it" } }
+    fail Bad { at: place, message: "no module above this one has a `messages!`. Name the one you mean, as in `admin.t!(title)`" }
+}
+
+/// What a `t!` asks for: the key, where it is, and the arguments, each with the code of its value.
+priv struct Said { key: str, at: u64, args: Vec<(str, u64, u64, u64)> }
+priv fn said_in(b: [u8], open: u64) -> Said fails { Bad } {
+    let end = skip_group(b, open)? - 1
+    let from = skip_blank(b, open + 1)
+    let key = ""
+    let k = from
+    if at(b, from) == '"' || is_raw_string(b, from) { let (text, after) = literal(b, from)?; key = text; k = skip_blank(b, after) }
+    else {
+        // A formatter may have put spaces around the lines of `search-field`.
+        while k < end && b[k] != ',' {
+            if is_space(b[k]) {
+                let next = skip_blank(b, k)
+                if is_word(b[k - 1]) && next < end && is_word(b[next]) { fail Bad { at: next, message: "I expected a comma here" } }
+                k = next
+                continue
+            }
+            if !is_word(b[k]) && b[k] != '-' && b[k] != '.' { fail Bad { at: k, message: "write the name of a message here, like `t!(greeting)`, or in quotes: `t!(\"search-field.placeholder\")`" } }
+            key.push(text_of(b, k, k + 1))
+            k += 1
+        }
+    }
+    if !is_key(key) { fail Bad { at: from, message: "write the name of a message, like `t!(greeting)`, or of one of its attributes, like `t!(search.placeholder)`" } }
+    let said = Said { key, at: from, args: [] }
+    while k < end {
+        if b[k] != ',' { fail Bad { at: k, message: "I expected a comma here" } }
+        k = skip_blank(b, k + 1)
+        if k >= end { break }
+        let place = k
+        let quoted_name = at(b, k) == '"'
+        let name = ""
+        if quoted_name { let (text, after) = literal(b, k)?; name = text; k = after } else { while k < end && (is_word(b[k]) || b[k] == '-') { name.push(text_of(b, k, k + 1)); k += 1 } }
+        if !is_key(name) || name.contains(".") { fail Bad { at: place, message: "write an argument with the name it has in the message, like `name: \"Ada\"`" } }
+        for a in said.args { if a.0 == name { fail Bad { at: place, message: "the argument `$name` is here twice" } } }
+        k = skip_blank(b, k)
+        if at(b, k) == ':' && !has(b, k, "::") {
+            let start = skip_blank(b, k + 1)
+            k = start
+            while k < end && b[k] != ',' { k = if b[k] == '(' || b[k] == '[' || b[k] == '{' { skip_group(b, k)? } else { skip_token(b, k)? } }
+            let (f, t) = trimmed(b, start, std.num.min(k, end))
+            if f == t { fail Bad { at: start, message: "I expected a value for `$name`" } }
+            said.args.push((name, place, f, t))
+        } else {
+            if quoted_name || name.contains("-") { fail Bad { at: place, message: "write this as `$name: value`" } }
+            said.args.push((name.clone(), place, place, place + name.len()))
+        }
+    }
+    said
+}
+/// Is this the name of a message, with or without an attribute?
+priv fn is_key(key: str) -> bool {
+    let parts = key.split(".")
+    if parts.len() > 2 { return false }
+    for p in parts {
+        let b: [u8] = p
+        if b.len() == 0 || !((b[0] >= 'a' && b[0] <= 'z') || (b[0] >= 'A' && b[0] <= 'Z')) { return false }
+        for c in b { if !is_word(c) && c != '-' { return false } }
+    }
+    true
+}
+
+/// Writes a `t!(...)`, whose bracket is at `open`. It's the text itself, unless what follows asks for more.
+priv fn t_value(mut g: Gen, b: [u8], app: App, named: str, open: u64) -> bool fails { Bad } {
+    let set = set_for(app, g.known.space, named, g.p)?
+    let c = at(b, open)
+    if c != '(' && c != '[' && c != '{' { fail Bad { at: g.p, message: "`t!` needs brackets after it" } }
+    let end = skip_group(b, open)? - 1
+    let said = said_in(b, open)?
+    g.calls.push(Call { space: set.space.clone(), key: said.key.clone(), args: said.args.map { a => a.0.clone() }, at: said.at })
+    say(mut g, "l10n.Translation.clot_new(${set.space}.$MESSAGES, ${quoted(said.key)}, [")
+    let can_fail = false
+    for i in 0..said.args.len() {
+        let (name, place, from, to) = said.args[i]
+        if i > 0 { say(mut g, ", ") }
+        sync(mut g, place)
+        say(mut g, "l10n.arg(${quoted(name)}, ")
+        sync(mut g, from)
+        g.p = from
+        can_fail = code(mut g, b, app, to, false)? || can_fail
+        say(mut g, "${number_type(b[from..to])})")
+    }
+    sync(mut g, end)
+    say(mut g, "])")
+    g.p = end + 1
+    let k = skip_blank(b, end + 1)
+    let further = false
+    for word in [".resolve(", ".resolve_in(", ".translation("] { if has(b, k, word) { further = true } }
+    if !further { say(mut g, ".resolve()") }
+    can_fail
+}
+/// The type that a bare number needs.
+priv fn number_type(text: [u8]) -> str {
+    let (digits, point) = (0u64, false)
+    for i in 0..text.len() {
+        if is_digit(text[i]) { digits += 1; continue }
+        if text[i] == '.' && !point { point = true; continue }
+        if text[i] == '_' || (text[i] == '-' && i == 0) { continue }
+        return ""
+    }
+    if digits == 0 { "" } else if point { "f64" } else { "i64" }
+}
+
+/// Is `place` within the braces or brackets of something?
+priv fn is_enclosed(b: [u8], place: u64) -> bool {
+    let i: u64 = 0
+    while i < place {
+        let group = b[i] == '{' || b[i] == '(' || b[i] == '['
+        let after: Option<u64> = if group { try skip_group(b, i) } else { try skip_token(b, i) }
+        let e = after ?? return false
+        if group && e > place { return true }
+        i = std.num.max(e, i + 1)
+    }
+    false
+}
+
+/// `messages!(...)` and `locale!("de-CH")`.
+priv fn l10n_value(mut g: Gen, b: [u8], app: App, word: str, open: u64, end: u64) fails { Bad } {
+    if word == "messages" {
+        if is_enclosed(b, open) { fail Bad { at: g.p, message: "`messages!` goes outside functions, as it makes the `t!` of the whole module" } }
+        for s in app.sets { if s.space == g.known.space { say(mut g, "pub const $MESSAGES: str = ${quoted(s.packed)}") } }
+    } else {
+        let i = skip_blank(b, open + 1)
+        if at(b, i) != '"' && !is_raw_string(b, i) { fail Bad { at: i, message: "write the locale as text, like `locale!(\"de-CH\")`" } }
+        let (text, after) = literal(b, i)?
+        if skip_blank(b, after) != end { fail Bad { at: after, message: "`locale!` takes a locale and nothing else" } }
+        let read: Result<fluent.Tag, fluent.BadTag> = try fluent.Tag.parse(text)
+        match read {
+            .Ok(tag) => say(mut g, "l10n.Locale.clot_known(${quoted("$tag")})")
+            .Err(e) => fail Bad { at: i, message: "`$text` isn't a locale: ${e.why}" }
+        }
+    }
+    sync(mut g, end)
+}

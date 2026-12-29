@@ -1,0 +1,120 @@
+namespace clotweb
+
+// `fail rewrite("/other")`: the request is answered by another address of the app, and the browser
+// doesn't notice. Layers run again, as they may be others.
+
+/// These go from an [[Error]] to the server in its headers, and never out.
+priv const REWRITE_MARK: str = "X-Clot-Rewrite"
+priv const REWRITE_METHOD: str = "X-Clot-Method"
+priv const REWRITE_GIVEN: str = "X-Clot-Given"
+/// In front of what a rewrite hands on, where a request keeps the address it matched. That never comes
+/// from a visitor.
+priv const GIVEN_MARK: str = "clot-given\t"
+/// How often one request may be sent on.
+priv const REWRITE_LIMIT: u64 = 8
+
+/// Answers the request at another address of the app, such as `/beta?from=home`, with the same method,
+/// headers and body. The browser keeps the address it asked for.
+pub fn rewrite<T: Address>(to: T) -> Error {
+    let path = T.text(to)
+    Error { headers: [(REWRITE_MARK, path.clone())], ..refused(0, "rewrite to $path") }
+}
+/// For a [[rewrite]]: has it answered as a request with this method. A form that isn't filled in right goes back to
+/// its page with `.method(.Get)`, which also leaves the body behind.
+pub fn Error.method(move e: Error, method: http.Method) -> Error { e.hand_on(REWRITE_METHOD, verb(method)) }
+/// For a [[rewrite]]: hands `value` to what answers instead, which reads it as `try_context<T>()`. In a `.clot` file
+/// the compiler fills in `key`, the name of its type.
+pub fn Error.with<T: std.Json>(move e: Error, key: str, value: T) -> Error { e.hand_on(REWRITE_GIVEN, "$key ${header_json(std.json.encode(value))}") }
+/// Only a rewrite stays inside: what any other error has goes out with it.
+priv fn Error.hand_on(move e: Error, name: str, text: str) -> Error {
+    if e.status.code != 0 { return e }
+    for h in mut e.headers { if h.0 == name { h.1 = if name == REWRITE_GIVEN { "${h.1}\t$text" } else { text.clone() }; return e } }
+    e.headers.push((name.clone(), text.clone()))
+    e
+}
+/// What a [[rewrite]] handed on under `key`, if anything.
+pub fn handed<T: std.Json>(req: http.Request, key: str) -> Option<T> {
+    if !req.pattern.starts_with(GIVEN_MARK) { return .None }
+    for one in req.pattern.split("\t") {
+        if one.starts_with("$key ") { return (try std.json.decode<T>(one[key.len() + 1..one.len()].clone())).ok() }
+    }
+    .None
+}
+
+/// What comes first of all, if there is anything, before the rest. For generated code.
+pub fn before<T>(move first: Option<T>, move rest: Vec<T>) -> Vec<T> {
+    let all: Vec<T> = []
+    if move first is .Some(x) { all.push(x) }
+    all.append_move(move rest)
+    all
+}
+
+/// Where an answer says to go instead, and how. `to` is empty when it isn't a place, which no answer may end as.
+priv struct Onward { priv to: str, priv method: str, priv given: str }
+priv fn sent_on(out: http.Outcome) -> Option<Onward> {
+    if out is http.Outcome.Reply(r) {
+        if r.status == 0 { return .Some(Onward { to: r.header(REWRITE_MARK) ?? "", method: r.header(REWRITE_METHOD) ?? "", given: r.header(REWRITE_GIVEN) ?? "" }) }
+    }
+    .None
+}
+priv fn method_called(name: str) -> Option<http.Method> {
+    for m in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Delete, http.Method.Patch, http.Method.Options] { if verb(m) == name { return .Some(m) } }
+    .None
+}
+
+/// The request as if it had been for that address, or how that is answered when nothing is there.
+priv fn moved_to(t: Table, req: http.Request, on: Onward) -> Result<http.Request, http.Response> {
+    let to = on.to.clone()
+    let raw: [u8] = to
+    let cut = std.bytes.find_byte(raw, 0, raw.len(), '?')
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let .Some(router) = t.public else { return .Err(respond(internal_server_error())) }
+    // The browser script asks for a page again with POST.
+    let other = method_called(on.method)
+    let method = other ?? if from_script(req) { http.Method.Get } else { req.method() }
+    match router.match_bytes(method, raw[0..cut], mut spans) {
+        .Found { index, param_count } => {
+            let rx = std.bytes.Bytes.with_capacity(req.rx.len() + to.len())
+            rx.push_bytes(req.rx)
+            let start = rx.len().to_u32()
+            rx.push_str(to)
+            let head = req.head
+            head.target = std.bytes.Span { off: start, len: to.len().to_u32() }
+            head.path_len = cut.to_u32()
+            // Without another method, a page the browser script asks for stays a POST.
+            if other is .Some(m) { head.method = m }
+            // Reading has no body.
+            let bare = other == .Some(http.Method.Get) || other == .Some(http.Method.Head)
+            if bare { head.content_length = 0; head.chunked = false }
+            let body_span = if bare { std.bytes.Span { off: 0, len: 0 } } else { req.body_span }
+            let pattern = if on.given.is_empty() { "" } else { "$GIVEN_MARK${on.given}" }
+            let params = [std.bytes.Span { off: 0, len: 0 }; 16]
+            for i in 0..param_count.to_u64() { params[i] = std.bytes.Span { off: spans[i].off + start, len: spans[i].len } }
+            .Ok(http.Request { head, body_span, trailers: req.trailers, params, param_count, route_id: index.to_u32(), match_status: 200, pattern, rx })
+        }
+        .WrongMethod { allow } => .Err(respond(method_not_allowed(allow.to_owned())))
+        .NotFound => .Err(respond(not_found()))
+    }
+}
+
+/// Follows a rewrite, and those it leads to.
+priv fn follow(meta: http.RequestMeta, req: http.Request, t: Table, l: view Lines, way: Way, first: Onward) -> http.Outcome needs { Pages, std.sys.Stdio } {
+    let at = req.head.target
+    let path = std.text.from_utf8_slice(req.rx.view_range(at.off.to_u64(), at.off.to_u64() + at.len.to_u64())) ?? "?"
+    // The same address answers another method in another way.
+    let seen: Vec<(str, str)> = [(verb(req.method()), path)]
+    let (on, now) = (first.clone(), req.clone())
+    loop {
+        let step = (if on.method.is_empty() { verb(now.method()) } else { on.method.clone() }, on.to.clone())
+        let again = seen.contains(step)
+        seen.push(step)
+        if again || seen.len() > REWRITE_LIMIT + 1 || !on.to.starts_with("/") { break }
+        now = match moved_to(t, now, on) { .Ok(r) => r, .Err(r) => { return http.Outcome.Reply(r) } }
+        let there = http.RequestMeta { route_id: now.route_id, ..meta }
+        if refusal(route_of(there, now, t.endpoints), now, t.endpoints) is .Some(no) { return http.Outcome.Reply(respond(no)) }
+        let out = answer_once(there, now, t, l, way)
+        on = sent_on(out) ?? return out
+    }
+    std.sys.Stdio.eprintln("clot: these rewrites lead nowhere: ${std.text.join(seen.map { s => s.1.clone() }, " -> ")}")
+    http.Outcome.Reply(respond(internal_server_error()))
+}

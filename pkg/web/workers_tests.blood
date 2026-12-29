@@ -1,0 +1,55 @@
+namespace clotweb
+
+priv fn claimed(by: u64) -> bool needs { http.WorkerLane } { http.WorkerLane.claim_reactor(by, http.OffloadWake.none()) }
+priv fn taken_in_turn(pages: view Lane, mounts: view Lane, l: view Lines) {
+    provide { Lanes(pages, mounts, l) } {
+        // The server that has the lanes may ask again.
+        assert claimed(1) && claimed(1) && !claimed(2)
+        // Another can't let go of what isn't its own.
+        http.WorkerLane.release_reactor(2)
+        assert !claimed(2) && http.WorkerLane.in_flight() == 0 && !http.WorkerLane.is_closed()
+        http.WorkerLane.release_reactor(1)
+        assert claimed(2)
+        http.WorkerLane.release_reactor(2)
+        // It's both or none.
+        close_lane(mounts)
+        assert !claimed(3) && !http.WorkerLane.is_closed()
+        close_lane(pages)
+        assert http.WorkerLane.is_closed() && !claimed(4)
+    }
+}
+test "one server at a time hands requests to the workers" {
+    let (pages, mounts) = (new_lane(4), new_lane(4))
+    let l = plain_lines()
+    taken_in_turn(pages, mounts, l)
+    release_lines(move l)
+    release_lane(move pages)
+    release_lane(move mounts)
+}
+
+/// A service that threads can't be promised to share, as that of a database.
+priv service Counter { fn next() -> u64; }
+priv layer Counter.InMemory: Counter {
+    let n: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn next() -> u64 { n.with { mut n => n += 1; n } }
+}
+priv layer Counting: Pages needs { Counter } {
+    fn routes() -> Vec<Route> { [Route { pattern: "/", id: 0 }] }
+    fn page(_id: u64, _req: http.Request, mut o: Out, _l: view Lines) -> Answer { o.raw("${Counter.next()}"); .Done }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+}
+priv fn visit(times: u64) needs { Pages, std.sys.Stdio } { for _i in 0..times { assert ask(http.TestReq.get("/")).status == 200 } }
+test "pages use a service that isn't shareable, on several threads" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Counter.InMemory } {
+        provide { Counting } {
+            scope {
+                let a = fork { visit(50) }
+                let b = fork { visit(50) }
+                std.tasks.Task.join_ok(move a)
+                std.tasks.Task.join_ok(move b)
+            }
+        }
+        assert Counter.next() == 101
+    }
+}

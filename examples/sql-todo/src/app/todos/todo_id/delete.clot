@@ -1,0 +1,8 @@
+namespace sqltodo.todos.id.delete
+
+#[route(POST)]
+fn delete(todo_id: i64) needs { sql.Db } fails { Error, sql.Error } {
+    sql"DELETE FROM todos WHERE id = $todo_id".exec()?
+
+    fail see_other(href!(sqltodo.home))
+}

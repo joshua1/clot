@@ -1,0 +1,59 @@
+namespace clotweb
+
+@derive(http.Query)
+priv struct Filter { priv page: u32, priv q: Option<str> = .None }
+
+priv fn whole_address(h: Href, base: str) -> str needs { std.sys.Stdio } { try { provide { BaseUrl.Is(base) } { h.clone().absolute().resolve() } } catch { BadBaseUrl { why, .. } => why } }
+priv fn to_post(id: str) -> Href { Href.clot_to("/posts/").clot_part(id) }
+
+test "a value stays inside its part of the address" {
+    assert to_post("42").resolve() == "/posts/42"
+    assert Href.clot_to("/posts/").clot_part(42u64).clot_then("/edit").resolve() == "/posts/42/edit"
+    assert to_post("a/b c?d#e%f").resolve() == "/posts/a%2Fb%20c%3Fd%23e%25f"
+    assert to_post("é\\\"<>`{}\n").resolve() == "/posts/%C3%A9%5C%22%3C%3E%60%7B%7D%0A"
+    assert to_post("a+b&c=d;e").resolve() == "/posts/a+b&c=d;e"
+    assert Href.clot_to("/docs/").clot_rest(["guides", "a/b", "é"]).resolve() == "/docs/guides/a%2Fb/%C3%A9"
+}
+test "a value that would lead to another address leads nowhere" {
+    // Topcoat panics here, which would end a clot server for everyone.
+    for bad in ["", ".", ".."] {
+        assert to_post(bad).resolve() == "about:invalid"
+        assert Href.clot_to("/docs/").clot_rest(["a", bad.clone()]).resolve() == "about:invalid"
+        assert provide { std.sys.Stdio.Capture } { whole_address(to_post(bad).with("a", "b"), "https://a.example") } == "about:invalid"
+    }
+    let none: Vec<str> = []
+    assert Href.clot_to("/docs/").clot_rest(none).resolve() == "about:invalid"
+    assert to_post("...").resolve() == "/posts/..."
+}
+test "a link has a query and a fragment" {
+    let posts = Href.clot_to("/posts")
+    assert posts.clone().with("page", 2u64).with("q", "a b&c=é*").resolve() == "/posts?page=2&q=a+b%26c%3D%C3%A9*"
+    assert posts.clone().query(Filter { page: 2 }).resolve() == "/posts?page=2"
+    assert posts.clone().query(Filter { page: 2, q: .Some("x") }).with("sort", true).fragment("top").resolve() == "/posts?page=2&q=x&sort=true#top"
+    assert provide { std.sys.Stdio.Capture } { whole_address(posts, "https://a.example/") } == "https://a.example/posts"
+}
+test "a link in a page is escaped like any other value" {
+    let o = Out.new(64)
+    address(mut o, " href=\"", Href.clot_to("/a").with("x", "1").with("y", "\"<b>"))
+    node(mut o, Href.clot_to("/a").with("x", "1").with("y", "2"))
+    assert o.into_text() == " href=\"/a?x=1&amp;y=%22%3Cb%3E\"/a?x=1&amp;y=2"
+}
+priv layer Nav(link: Href): Pages {
+    fn routes() -> Vec<Route> { [Route { pattern: "/*rest", id: 0 }] }
+    fn page(_id: u64, req: http.Request, mut o: Out, _l: view Lines) -> Answer { o.raw(if link.is_current(req) { "yes" } else { "no" }); .Done }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+}
+priv fn current(link: Href, at: str) -> bool { provide { std.sys.Stdio.Capture, Nav(link.clone()) } { answer_to(http.TestReq.get(at)).1 == "yes" } }
+test "a link knows when it leads to the page being shown" {
+    let posts = Href.clot_to("/posts")
+    assert current(posts, "/posts") && current(posts, "/posts?page=2") && !current(posts, "/posts/7") && !current(posts, "/")
+    let second = posts.clone().with("page", 2u64).with("q", "a b").fragment("x")
+    assert current(second, "/posts?q=a%20b&page=2")
+    assert !current(second, "/posts?page=2") && !current(second, "/posts") && !current(second, "/posts?page=2&q=a+b&x=1")
+    assert current(to_post("a b"), "/posts/a%20b")
+}
+test "a redirect takes a link" {
+    assert see_other(Href.clot_to("/posts").with("n", 1u64)).headers == [("Location", "/posts?n=1")]
+    assert redirect("/x").headers == [("Location", "/x")]
+}

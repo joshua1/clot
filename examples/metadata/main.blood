@@ -1,0 +1,6 @@
+namespace metadatademo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, clotweb.BadBaseUrl } {
+    // Where the app is on the internet: a link to a page is shown elsewhere, so it has to be whole.
+    provide { std.sys.Host, std.tasks.PoolTasks, clotweb.BaseUrl.Is("http://localhost:4810"), metadatademo.clotapp.Live } { clotweb.start(4810)? }
+}

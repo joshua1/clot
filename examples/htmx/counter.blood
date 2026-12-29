@@ -1,0 +1,9 @@
+namespace htmxdemo
+
+/// How often the button was pressed since the app started, by anyone.
+pub service Counter { fn count() -> u64; fn increment() -> u64; }
+pub layer Counter.FromZero: Counter {
+    let pressed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn count() -> u64 { pressed.load(std.sync.Ordering.Relaxed) }
+    fn increment() -> u64 { pressed.fetch_add(1, std.sync.Ordering.Relaxed) + 1 }
+}

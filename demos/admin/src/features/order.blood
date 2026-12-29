@@ -1,0 +1,159 @@
+namespace admin
+
+@derive(sql.Row, Eq)
+pub struct Order {
+    pub id: u64,
+    pub customer_id: u64,
+    pub customer_name: str,
+    pub customer_email: str,
+    pub status: OrderStatus,
+    /// Kept with the order, so that a list doesn't have to add up its items.
+    pub total: Money,
+    pub placed_at: Moment,
+    /// How many things were ordered, over all items.
+    pub units: u64,
+}
+
+/// The columns of an [[Order]], with its customer and how much is in it, in one query.
+fn orders() -> sql.Query { sql.frag("""
+    SELECT o.id, o.customer_id, c.name AS customer_name, c.email AS customer_email, o.status, o.total, o.placed_at,
+        (SELECT COALESCE(SUM(i.quantity), 0) FROM order_items i WHERE i.order_id = o.id) AS units
+    FROM orders o JOIN customers c ON c.id = o.customer_id
+    """) }
+
+pub fn Order.find(id: u64) -> Option<Order> needs { sql.Db } fails { sql.Error } { sql"${orders()} WHERE o.id = $id".query_opt<Order>()? }
+
+/// The orders of a customer, newest first.
+pub fn Order.of_customer(id: u64) -> Vec<Order> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    latency()
+    sql"${orders()} WHERE o.customer_id = $id ORDER BY o.id DESC".query_as<Order>()?
+}
+
+/// Up to `limit` orders that are pending or paid, oldest first.
+pub fn Order.awaiting_action(limit: u64) -> Vec<Order> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    latency()
+    sql"${orders()} WHERE o.status IN ('pending', 'paid') ORDER BY o.placed_at LIMIT $limit".query_as<Order>()?
+}
+
+/// Moves the order on, if it can go from where it is to `status`. Gives whether it did.
+///
+/// The update looks at the status again, so when two people do this at once, only one of them succeeds.
+pub fn Order.advance(o: Order, status: OrderStatus) -> bool needs { sql.Db } fails { sql.Error } {
+    if !o.status.next().contains(status) { return false }
+    sql"UPDATE orders SET status = $status WHERE id = ${o.id} AND status = ${o.status}".exec()? == 1
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum OrderStatus {
+    /// Awaiting payment.
+    Pending,
+    /// Paid, and awaiting shipment.
+    Paid,
+    Shipped,
+    Delivered,
+    Cancelled,
+    Refunded,
+}
+pub const ORDER_STATUSES: [OrderStatus; 6] = [OrderStatus.Pending, OrderStatus.Paid, OrderStatus.Shipped, OrderStatus.Delivered, OrderStatus.Cancelled, OrderStatus.Refunded]
+
+pub fn OrderStatus.slug(s: OrderStatus) -> str {
+    match s { .Pending => "pending", .Paid => "paid", .Shipped => "shipped", .Delivered => "delivered", .Cancelled => "cancelled", .Refunded => "refunded" }
+}
+pub fn OrderStatus.parse(slug: str) -> Option<OrderStatus> {
+    for status in ORDER_STATUSES { if status.slug() == slug { return .Some(status) } }
+    .None
+}
+pub fn OrderStatus.is_reversal(s: OrderStatus) -> bool { s == .Cancelled || s == .Refunded }
+/// Where an order can go from here.
+pub fn OrderStatus.next(s: OrderStatus) -> Vec<OrderStatus> {
+    match s {
+        .Pending => [.Paid, .Cancelled],
+        .Paid => [.Shipped, .Refunded],
+        .Shipped => [.Delivered],
+        _ => [],
+    }
+}
+impl http.ParamValue for OrderStatus {
+    fn from_param(value: str) -> Self fails { http.ParamError } { OrderStatus.parse(value) ?? fail unknown(value, "an order's status") }
+    fn write_param(value: Self, mut out: str) { out.push(value.slug()) }
+}
+impl sql.ToVal for OrderStatus { fn to_val(s: Self) -> sql.Val fails { sql.Error } { .Text(s.slug()) } }
+impl sql.Param for OrderStatus { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
+impl sql.FromVal for OrderStatus { fn from_val(v: sql.Val) -> Self fails { sql.Error } { OrderStatus.parse(sql.FromVal.from_val<str>(v)?) ?? fail .Decode } }
+
+@derive(sql.Row, Eq)
+pub struct OrderItem {
+    pub id: u64,
+    pub product_name: str,
+    pub product_sku: str,
+    pub quantity: u32,
+    /// What one cost at the time. Later changes to the price don't touch it.
+    pub unit_price: Money,
+}
+
+/// What is in an order.
+pub fn OrderItem.of_order(order_id: u64) -> Vec<OrderItem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    latency()
+    sql"""
+        SELECT i.id, p.name AS product_name, p.sku AS product_sku, i.quantity, i.unit_price
+        FROM order_items i JOIN products p ON p.id = i.product_id
+        WHERE i.order_id = $order_id ORDER BY i.id
+        """.query_as<OrderItem>()?
+}
+pub fn OrderItem.subtotal(i: OrderItem) -> Money { Money { cents: i.unit_price.cents * i.quantity.to_i64() } }
+
+@derive(Copy, Eq, std.Json)
+pub enum OrderSort { Newest, Oldest, HighestTotal, LowestTotal }
+pub const ORDER_SORTS: [OrderSort; 4] = [OrderSort.Newest, OrderSort.Oldest, OrderSort.HighestTotal, OrderSort.LowestTotal]
+
+pub fn OrderSort.slug(s: OrderSort) -> str {
+    match s { .Newest => "newest", .Oldest => "oldest", .HighestTotal => "highest-total", .LowestTotal => "lowest-total" }
+}
+pub fn OrderSort.parse(slug: str) -> Option<OrderSort> {
+    for sort in ORDER_SORTS { if sort.slug() == slug { return .Some(sort) } }
+    .None
+}
+impl http.ParamValue for OrderSort {
+    fn from_param(value: str) -> Self fails { http.ParamError } { OrderSort.parse(value) ?? fail unknown(value, "an order for orders") }
+    fn write_param(value: Self, mut out: str) { out.push(value.slug()) }
+}
+
+@derive(std.Json)
+pub struct OrderSearch {
+    pub status: Option<OrderStatus>,
+    /// Searches the names and email addresses of customers, and order numbers.
+    /// Blank text finds all orders.
+    pub text: str,
+}
+
+/// One page of the orders that match. Pages count from 1.
+pub fn OrderSearch.page(s: OrderSearch, sort: OrderSort, page: u64, per_page: u64) -> Vec<Order> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    latency()
+    let order = match sort {
+        // The sample orders have their numbers in order of date.
+        .Newest => sql"o.id DESC",
+        .Oldest => sql"o.id",
+        .HighestTotal => sql"o.total DESC, o.id",
+        .LowestTotal => sql"o.total, o.id",
+    }
+    let skipped = std.num.max(page, 1) - 1
+    sql"${orders()}${s.filter()} ORDER BY $order LIMIT $per_page OFFSET ${skipped * per_page}".query_as<Order>()?
+}
+pub fn OrderSearch.count(s: OrderSearch) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM orders o JOIN customers c ON c.id = o.customer_id${s.filter()}".scalar<u64>()?
+}
+fn OrderSearch.filter(s: OrderSearch) -> sql.Query {
+    let parts: Vec<sql.Query> = []
+    if s.status is .Some(status) { parts.push(sql"o.status = $status") }
+    let text = s.text.trim()
+    if !text.is_empty() {
+        let pattern = contains_pattern(text)
+        let matches: Vec<sql.Query> = [sql"c.name LIKE $pattern ESCAPE '\\'", sql"c.email LIKE $pattern ESCAPE '\\'"]
+        let number = text.clone()
+        while number.starts_with("#") { number = number[1..number.len()].clone() }
+        let id: Option<i64> = try std.num.parse_i64(number)
+        if id is .Some(id) { matches.push(sql"o.id = $id") }
+        parts.push(sql.or_all(matches))
+    }
+    if parts.is_empty() { sql"" } else { sql" ${sql.where_all(parts)}" }
+}

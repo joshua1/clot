@@ -1,0 +1,204 @@
+namespace clotcli
+
+const USAGE: str = """
+    clot: pages in Blood, written as HTML
+
+      clot new [FOLDER]         make an app, after a few questions
+      clot dev                  run the app, and build it again whenever a file changes
+      clot build                compile src/*.clot, and what they use, into gen
+      clot check                report mistakes without writing anything
+      clot fmt [FILE...]        lay out view! and the other macros, in all .clot files or these
+      clot asset list           the files the app serves, and where they come from
+      clot asset bundle         write those files to a folder, for a CDN
+      clot asset clean          throw away that folder and downloaded files
+      clot add [NAME...]        add a package: htmx, datastar, alpine_ajax, openapi, l10n, mail,
+                                rpc or worker; without a name, say what each is for
+      clot l10n check           whether every language has all texts, with what t! gives them
+      clot ui list              the components you can add
+      clot ui add NAME...       copy components into src/ui, where they're yours to change
+      clot ui update            bring them up to date, except the ones you've changed
+      clot ui theme NAME        write a theme to styles.css: neutral, shadcn, stone, zinc,
+                                mauve, olive, mist, taupe or blood
+
+    Options:
+
+      --in FOLDER               work on the app in FOLDER instead of the current one
+      dev --release             build an optimized program, which takes longer
+      build --asset-host URL    where the browser gets the app's files from; also for asset
+      asset --out FOLDER        the folder for the files, instead of dist/assets
+      fmt --check               only say which files need it; fails if any does
+      fmt --stdin               lay out what comes in, for editors
+      fmt --macros view,class   only these macros
+      ui --force                replace files you've changed too; also for add
+      new --recommended         everything there is, without questions
+      new --minimal             as little as possible, without questions
+      new --name NAME           another name than the folder's
+      new --no-git              don't make a Git repository
+      new --no-interactive      never ask; what isn't said is a mistake
+
+    What a new app has, each asked for if you don't say:
+
+      --routing module|explicit        --database sqlite|none
+      --interaction runtime|htmx|datastar|alpine-ajax|none
+      --ui, --no-ui                    --tailwind, --no-tailwind
+      --icons iconify|none
+      --font fontsource|none           --font-family NAME
+      --example, --no-example
+
+    """
+
+/// What a command was told: its words, and the options with what follows them.
+pub struct Told { priv words: Vec<str> = [], priv options: Vec<(str, str)> = [] }
+pub fn Told.has(t: Told, name: str) -> bool { t.options.any { o => o.0 == name } }
+pub fn Told.value(t: Told, name: str) -> Option<str> {
+    for o in t.options { if o.0 == name { return .Some(o.1.clone()) } }
+    .None
+}
+/// The options of each command. One that ends in `=` has a value.
+priv const OPTIONS: Vec<(str, str)> = [
+    ("dev", "--in= --release"), ("build", "--in= --asset-host="), ("check", "--in="), ("asset", "--in= --asset-host= --out="), ("l10n", "--in="), ("add", "--in= --force"), ("ui", "--in= --force"), ("fmt", "--in= --check --stdin --macros=")
+    ("new", "--name= --no-git --no-interactive --recommended --minimal --routing= --database= --interaction= --ui --no-ui --tailwind --no-tailwind --icons= --font= --font-family= --example --no-example")
+]
+/// Reads the command line. An option can stand anywhere, as `--in FOLDER` or `--in=FOLDER`.
+priv fn told(args: Vec<str>) -> Told fails { Trouble } {
+    let t = Told {}
+    let given: Vec<(str, Option<str>)> = []
+    let i: u64 = 0
+    let valued: Vec<str> = []
+    for (_, all) in OPTIONS { for o in all.split(" ") { if o.ends_with("=") { valued.push(o[..o.len() - 1].clone()) } } }
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if !word.starts_with("--") { t.words.push(word); continue }
+        let at: Option<u64> = try word.find("=")
+        if at is .Some(n) {
+            let name: str = word[0..n].clone()
+            let value: str = word[n + 1..word.len()].clone()
+            given.push((name, .Some(value)))
+            continue
+        }
+        if !valued.contains(word) { given.push((word, .None)); continue }
+        given.push((word, .Some(args.get_cloned(i) ?? "")))
+        i += 1
+    }
+    let command = t.words.get_cloned(0) ?? ""
+    let known = ""
+    for (name, all) in OPTIONS { if name == command { known = all.clone() } }
+    for (name, value) in given {
+        if name == "--help" { t.words = ["help"]; return t }
+        if known.is_empty() { fail Trouble { message: "I don't know what `$name` is for here. `clot help` says what there is" } }
+        let takes = known.split(" ").contains("$name=")
+        if !takes && !known.split(" ").contains(name.clone()) { fail Trouble { message: "`clot $command` has no option `$name`. `clot help` lists them" } }
+        if takes != value.is_some() || value == .Some("") { fail Trouble { message: if takes { "`$name` needs something after it" } else { "`$name` takes no value" } } }
+        t.options.push((name.clone(), value.clone() ?? ""))
+    }
+    t
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(told(std.os.args())?)? } catch {
+            Trouble { message } => { std.sys.Stdio.eprintln("clot: $message"); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("clot: can't read or write $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("clot: one of the app's files isn't valid UTF-8 text"); 1 }
+        }
+    }
+}
+
+priv fn run(t: Told) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let folder = t.value("--in") ?? "."
+    let command = t.words.get_cloned(0) ?? "help"
+    let what = t.words.get_cloned(1) ?? ""
+    let rest = if t.words.len() > 2 { t.words.slice(2, t.words.len()) } else { [] }
+    if command == "new" { return new_app(t)? }
+    if command == "dev" { return dev(folder, t.has("--release"))? }
+    if command == "build" || command == "check" { return build(folder, command == "build", t.value("--asset-host"))? }
+    if command == "fmt" { return fmt(folder, t.words.slice(1, t.words.len()), t)? }
+    if command == "asset" && what == "list" { return list_assets(folder, t.value("--asset-host"))? }
+    if command == "asset" && what == "bundle" { return bundle_assets(folder, t.value("--asset-host"), t.value("--out"))? }
+    if command == "asset" && what == "clean" { return clean_assets(folder, t.value("--out"))? }
+    if command == "add" { return add_packages(folder, t.words.slice(1, t.words.len()), t.has("--force"))? }
+    if command == "l10n" && what == "check" { return check_l10n(folder)? }
+    if command == "ui" && what == "list" { list_components(); return 0 }
+    if command == "ui" && what == "add" && !rest.is_empty() { install(folder, rest, t.has("--force"))?; return 0 }
+    if command == "ui" && what == "update" { install(folder, [], t.has("--force"))?; return 0 }
+    if command == "ui" && what == "theme" { theme(folder, rest.get_cloned(0) ?? "neutral", t.has("--force"))?; return 0 }
+    say(USAGE)
+    if command == "help" { 0 } else { 2 }
+}
+
+/// `1 file`, `2 files`.
+priv fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(s) ?? () }
+
+/// The `.clot` files under `root`, as paths relative to it.
+priv fn find(root: str, below: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = if below.is_empty() { root.clone() } else { std.path.join(root, below) }
+    for e in std.sys.Fs.list(here)? {
+        let path = if below.is_empty() { e.name.clone() } else { "$below/${e.name}" }
+        if e.kind == .Dir { find(root, path, mut files)? } else if path.ends_with(".clot") { files.push(path) }
+    }
+}
+
+/// The names of the files clot wrote into `gen`, one on each line.
+priv const WRITTEN: str = "clot.files"
+
+/// Writes the compiled files into `gen`, and removes those it wrote before that have no source any more:
+/// a page that moved would be there twice. Returns how many changed.
+priv fn put(gen: str, files: Vec<clotc.Output>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changed: u64 = 0
+    let names: Vec<str> = []
+    for f in files {
+        let path = std.path.join(gen, f.path)
+        names.push(f.path.clone())
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? gen)?
+        // An unchanged file keeps its date, so Blood doesn't check it again.
+        let old: Option<str> = try std.sys.Fs.read_text(path)
+        if old is .Some(o) && o == f.text { continue }
+        std.sys.write_text(path, f.text)?
+        changed += 1
+    }
+    let list = std.path.join(gen, WRITTEN)
+    let before: str = std.sys.Fs.read_text(list) ?? ""
+    for name in before.lines() {
+        if names.contains(name) || !name.ends_with(".blood") || name.starts_with("/") || name.split("/").contains("..") { continue }
+        let path = std.path.join(gen, name)
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+    let now = "${std.text.join(names, "\n")}\n"
+    if now != before { std.sys.write_text(list, now)? }
+    changed
+}
+
+/// The app's `.clot` files.
+priv fn views_of(folder: str) -> Vec<clotc.Source> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let src = std.path.join(folder, "src")
+    let paths: Vec<str> = []
+    find(src, "", mut paths)?
+    paths.sort()
+    let sources: Vec<clotc.Source> = []
+    for p in paths { sources.push(clotc.Source { path: p.clone(), text: std.sys.Fs.read_text(std.path.join(src, p))? }) }
+    sources
+}
+/// Shows mistakes with the lines they are in.
+priv fn report(folder: str, sources: Vec<clotc.Source>, problems: Vec<clotc.Problem>) needs { std.sys.Stdio } {
+    for p in problems {
+        std.sys.Stdio.eprintln("${std.path.normalize(std.path.join(std.path.join(folder, "src"), p.path))}:${p.line}:${p.column}: ${p.message}")
+        for s in sources { if s.path == p.path { std.sys.Stdio.eprintln("  | ${(s.text.split("\n").get_cloned(p.line - 1) ?? "").trim()}") } }
+    }
+}
+
+priv fn build(folder: str, write: bool, host: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let sources = views_of(folder)?
+    let extras = gather(folder, sources, host)?
+    match clotc.compile_checked(sources, extras) {
+        .Err(problems) => { report(folder, sources, problems); 1 }
+        .Ok(made) => {
+            for w in translation_warnings(made.translations, folder) { std.sys.Stdio.eprintln(w) }
+            if !write { say("ok: ${counted(sources.len(), "file")}\n"); return 0 }
+            let changed = put(std.path.join(folder, "gen"), made.files)?
+            say("clot: ${counted(sources.len(), "file")} compiled, $changed changed\n")
+            0
+        }
+    }
+}

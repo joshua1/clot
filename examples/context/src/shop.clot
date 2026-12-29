@@ -1,0 +1,76 @@
+namespace contextdemo
+
+/// What the menu marks. The pages say where they belong: `with(Section.Orders)`.
+@derive(Eq)
+enum Section { Products, Orders }
+fn Section.label(s: Section) -> str { match s { .Products => "Products", .Orders => "Orders" } }
+
+/// The name of what a page is about, at the end of its path.
+struct Crumb { label: str }
+
+#[layout("/shop", with(Section.Products), with(Metadata.new().title(if try_context<Crumb>() is .Some(c) { c.label } else { context<Section>().label() })))]
+fn shop(slot: Slot) -> View needs { Context<Section>, Context<Option<Crumb>> } {
+    let trail = iter_context<Crumb>()
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>metadata.tag.title(metadata: metadata())</head>
+            <body>
+                <nav>
+                    for section in [Section.Products, Section.Orders] {
+                        <a aria-current=(then_some(context<Section>() == section, "page"))>(section.label())</a>
+                    }
+                </nav>
+                for crumb in trail { <p>(crumb.label)</p> }
+                (slot)
+            </body>
+        </html>
+    }
+}
+
+#[page("/shop")]
+fn products(req: Request) -> View needs { Context<Option<OrderRefused>> } {
+    let refused = try_context<OrderRefused>()
+    view! {
+        if refused is .Some(r) {
+            (StatusCode.UNPROCESSABLE_ENTITY)
+            <p role="alert">(r.why)</p>
+        }
+        <form method="post"><input name="amount" value=(refused.map { move r => r.amount })></form>
+    }
+}
+
+/// What the form is shown again with.
+@derive(std.Json)
+struct OrderRefused { amount: str, why: str }
+
+@derive(http.Query)
+struct NewOrder { amount: str }
+
+#[route(POST "/shop")]
+fn place(Form(order): Form<NewOrder>) -> Error fails { Error } {
+    let amount = std.num.parse_u64(order.amount) catch {
+        _ => fail rewrite(href!(products)).method(.Get).with(OrderRefused { amount: order.amount, why: "How many?" })
+    }
+    see_other(href!(order, id: amount))
+}
+
+/// Looks an order up once for a request, however many parts of the page ask for it.
+#[memoize]
+fn order_name(id: u64) -> str needs { Orders, Memo } fails { Error } { Orders.name(id) ?? fail not_found() }
+
+#[page("/shop/orders/{id}", with(Section.Orders), with({
+    let name = order_name(id)?
+    Crumb { label: name }
+}))]
+fn order(id: u64) -> View needs { Orders, Memo, Context<Section> } fails { Error } {
+    let name = order_name(id)?
+    view! {
+        <h1>(name)</h1>
+        order_note(id: id)
+        <small>(context<Section>().label())</small>
+    }
+}
+
+#[component]
+fn order_note(id: u64) -> View needs { Orders, Memo } fails { Error } { view! { <p>"Thanks for " (order_name(id)?)</p> } }

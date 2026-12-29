@@ -1,0 +1,18 @@
+namespace errordemo
+
+priv fn shown(path: str) -> (u16, str) {
+    provide { std.sys.Stdio.Capture, errordemo.clotapp.Live } {
+        let res = clotweb.ask(http.TestReq.get(path))
+        (res.status, res.body_text() ?? "")
+    }
+}
+const HOME: str = "<p><a href=\"/\">Home</a></p></body></html>"
+
+test "an error is shown by the layout, with its own status" {
+    assert shown("/posts/7") == (404, "<html><body><h1>Page not found</h1>$HOME")
+    assert shown("/no/such/page") == (404, "<html><body><h1>Page not found</h1>$HOME")
+    assert shown("/admin") == (403, "<html><body><h1>Access denied</h1>$HOME")
+    // The layout passes this one on.
+    assert shown("/posts/abc") == (400, "bad request: invalid value for path parameter \"post_id\"")
+}
+test "a rewrite shows another page at the same address" { assert shown("/rewrite") == (200, "<html><body><h1>The rewrite target</h1>$HOME") }

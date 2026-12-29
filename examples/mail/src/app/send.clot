@@ -1,0 +1,38 @@
+namespace maildemo.send
+
+#[route(POST)]
+fn send_welcome(Form(recipient): Form<maildemo.Recipient>) -> Response needs { mail.Transport } fails { mail.Error } {
+    let welcome = mail.Mail.builder()
+        .from(mail.Mailbox.named("Topcoat", "welcome@example.com")?)
+        .to([mail.Mailbox.named(recipient.name, recipient.address)?])
+        .reply_to([mail.Mailbox.new("support@example.com")?])
+        .subject("Welcome, ${recipient.name}!")
+        // Mail clients support less CSS than browsers, so the styles stay
+        // simple and inline.
+        .html(view! {
+            <div style="font-family: sans-serif; max-width: 30rem">
+                // `cid:ferris` references the inline attachment below.
+                <img src="cid:ferris" alt="Ferris the crab" width="120">
+
+                <h1 style="font-size: 1.25rem">
+                    "Welcome, "
+                    (recipient.name)
+                    "!"
+                </h1>
+
+                <p>"Your account is ready. The attached notes get you started."</p>
+            </div>
+        })
+        // Without a `text` call, the plain-text alternative is derived from
+        // the HTML.
+        .attachments([
+            mail.Attachment.inline("ferris", "image/png", maildemo.FERRIS),
+            mail.Attachment.new("getting-started.txt", "text/plain", maildemo.GETTING_STARTED),
+        ])
+        .headers([("List-Unsubscribe", "<mailto:unsubscribe@example.com>")])
+        .build()?
+
+    let _ = mail.send(welcome)?
+
+    clotweb.respond(see_other(href!(maildemo.sent.sent)))
+}

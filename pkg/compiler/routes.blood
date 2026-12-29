@@ -1,0 +1,436 @@
+namespace clotc
+
+// API routes, and the values that routes, pages and layouts take from a request as parameters. A
+// function with such parameters gets a second one beside it, which reads them and then calls it.
+
+/// A function with `#[route]`.
+priv struct Route {
+    priv sig: Sig
+    /// Such as `Get`. None means every method.
+    priv methods: Vec<str>
+    priv path: str
+    /// What `with(...)` adds to its `clotweb.Endpoint`.
+    priv extra: str
+    /// What it keeps open, such as `.Events`, or nothing.
+    priv keeps: str
+    /// The file it's in, and where.
+    priv file: u64
+    priv at: u64
+}
+
+/// A struct with `#[query_params]`, and what a query that doesn't fit is answered with.
+priv struct Query { priv full: str, priv error: str }
+
+/// Methods as a route names them. `pkg/http` answers HEAD wherever there is a GET.
+priv const METHODS: [str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"]
+
+/// The functions that make a `clotweb.Error`, which a `.clot` file may use without `clotweb.`.
+priv const ERRORS: [str; 14] = [
+    "bad_request", "bad_request_at", "unauthorized", "forbidden", "not_found", "method_not_allowed", "content_too_large", "too_many_requests", "internal_server_error",
+    "service_unavailable", "redirect", "redirect_permanent", "see_other", "rewrite",
+]
+/// Bodies that wrap their value: `Json(user)` stands for `clotweb.Json { value: user }`, whether it
+/// makes one or takes one apart.
+priv const WRAPPERS: [str; 4] = ["Json", "Form", "RawForm", "Html"]
+
+/// What a short name in a `.clot` file stands for, or nothing.
+priv fn known_name(word: str) -> str {
+    // The address of a file is text.
+    if word == "Asset" { return "str" }
+    if one_of(KNOWN, word) { return "clotweb.$word" }
+    match word { "Request" => "http.Request", "Response" => "http.Response", "Bytes" => "std.bytes.Bytes", _ => "" }
+}
+
+/// Refuses a type or function with a name that would be read as clot's.
+priv fn not_taken(b: [u8], i: u64) fails { Bad } {
+    let word = text_of(b, i, word_end(b, i))
+    if !one_of(["struct", "enum", "trait", "type", "fn"], word) { return }
+    let from = skip_blank(b, word_end(b, i))
+    let name = text_of(b, from, word_end(b, from))
+    if at(b, from + name.len()) == '.' { return }
+    let clash = if word == "fn" { one_of(ERRORS, name) || one_of(WAITS, name) || one_of(CONNECTED, name) || name == "metadata" || name == "last_event_id" } else { !known_name(name).is_empty() }
+    if clash { fail Bad { at: from, message: "`$name` is a name of clot's own in a `.clot` file, so call yours something else" } }
+}
+
+/// Reads `GET "/api/users", with(...)`: the methods, the address, what `with` adds, and the subprotocols in it.
+priv fn route_head(args: str, space: str, here: Option<str>, place: u64) -> (Vec<str>, str, str, str) fails { Bad } {
+    try {
+        let b: [u8] = args
+        let methods: Vec<str> = []
+        let i: u64 = 0
+        if at(b, 0) == '*' { i = 1 } else {
+            i = if at(b, 0) == '[' { skip_group(b, 0)? } else { word_end(b, 0) }
+            for w in args[0..i].clone().replace("[", "").replace("]", "").split(",") {
+                let m = w.trim()
+                if m.is_empty() && at(b, 0) == '[' { continue }
+                if !one_of(METHODS, m) { fail Bad { at: 0, message: "a route starts with its method, such as `#[route(GET \"/api/users\")]`. There are GET, POST, PUT, DELETE, PATCH, OPTIONS and HEAD, `[GET, POST]` for several and `*` for all" } }
+                methods.push("${m[0..1]}${std.text.ascii_lower_str(m[1..m.len()].clone())}")
+            }
+        }
+        i = skip_blank(b, i)
+        let (path, k) = if at(b, i) == '"' { let (text, e) = literal(b, i)?; (placed(here, text, 0)?, e) }
+            else if here is .Some(h) { (h.clone(), i) } else { fail Bad { at: 0, message: "give the route its address, such as `#[route(GET \"/api/users\")]`" } }
+        if !path.starts_with("/") { fail Bad { at: 0, message: "a route's address starts with `/`" } }
+        let (extra, protocols) = ("", "")
+        i = skip_blank(b, k)
+        while i < b.len() {
+            if b[i] == ',' { i = skip_blank(b, i + 1); continue }
+            if !is_the_word(b, i, "with") || at(b, i + 4) != '(' { fail Bad { at: 0, message: "after a route's address there can only be `with(...)`" } }
+            let end = skip_group(b, i + 4)?
+            let what = args[i + 5..end - 1].trim()
+            i = skip_blank(b, end)
+            // It's about the route, not for it.
+            if is_operation(what) { continue }
+            if what.starts_with("WebSocketUpgrade.protocols(") { protocols = elsewhere(what[27..what.len() - 1].trim(), space)?; continue }
+            let field = if what.starts_with("OriginPolicy.") { "origins" } else if what.starts_with("BodyLimit.") { "limit" } else { fail Bad { at: 0, message: "`with(...)` takes an `OriginPolicy`, a `BodyLimit`, `WebSocketUpgrade.protocols([...])` or an `openapi.Operation`" } }
+            extra.push(", $field: ${elsewhere(what, space)?}")
+        }
+        (methods, path, extra, protocols)
+    } catch { Bad { message, .. } => fail Bad { at: place, message } }
+}
+
+/// Reads `name = value` pairs, such as `error = redirect("?")`.
+priv fn settings(args: str, allowed: [str], place: u64) -> Vec<(str, str)> fails { Bad } {
+    let b: [u8] = args
+    let found: Vec<(str, str)> = []
+    let i = skip_blank(b, 0)
+    while i < b.len() {
+        let e = word_end(b, i)
+        let name = text_of(b, i, e)
+        let k = skip_blank(b, e)
+        if at(b, k) != '=' || !one_of(allowed, name) { fail Bad { at: place, message: "this attribute takes ${std.text.join(allowed.to_vec().map { a => "`$a = ...`" }, " and ")}" } }
+        let v = k + 1
+        while v < b.len() && b[v] != ',' { v = skip_token(b, v) catch { Bad { message, .. } => fail Bad { at: place, message } } }
+        let (f, t) = trimmed(b, k + 1, v)
+        found.push((name, text_of(b, f, t)))
+        i = skip_blank(b, v + 1)
+    }
+    found
+}
+priv fn setting(all: Vec<(str, str)>, name: str) -> str {
+    for (n, v) in all { if n == name { return v.clone() } }
+    ""
+}
+
+/// What a request is answered with that has a value that doesn't fit. `text` is the attribute's, and
+/// `why` what `bad_request` alone says.
+priv fn error_value(text: str, why: str) -> str {
+    if text.is_empty() || text == "bad_request" { return "clotweb.bad_request(${quoted(why)})" }
+    if one_of(ERRORS, text) { "clotweb.$text()" } else { text.clone() }
+}
+
+/// `/docs/{*rest}` as `pkg/http` writes it: `/docs/*rest`.
+priv fn pattern(whole: str) -> str {
+    let path = served(whole)
+    let at: Option<u64> = try path.find("{*")
+    if at is .Some(i) { "${path[0..i]}*${path[i + 2..path.len()].clone().replace("}", "")}" } else { path }
+}
+/// The names of the parts of an address that vary, in order, and the address without them.
+priv fn parts_of(path: str) -> (Vec<str>, str) {
+    let whole = pattern(path)
+    let b: [u8] = whole
+    let (names, shape): (Vec<str>, str) = ([], "")
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '{' || (b[i] == '*' && i > 0 && b[i - 1] == '/') {
+            let e = word_end(b, i + 1)
+            names.push(text_of(b, i + 1, e))
+            shape.push(if b[i] == '{' { "{}" } else { "*" })
+            i = if at(b, e) == '}' { e + 1 } else { e }
+            continue
+        }
+        shape.push(quote_byte(b[i]))
+        i += 1
+    }
+    (names, shape)
+}
+
+/// Does a page or layout take something from the request?
+priv fn takes_request(s: Sig) -> bool {
+    for p in s.params { if p.kind != .Content { return true } }
+    false
+}
+priv fn is_request(ty: str) -> bool { ty == "Request" || ty == "http.Request" || ty == "&Request" }
+
+/// Refuses parameters that nothing in a request could fill.
+priv fn check_params(params: Vec<Param>, path: str, route: bool) fails { Bad } {
+    let (names, _shape) = parts_of(path)
+    for p in params {
+        if p.kind == .Next || (p.kind == .Content && !route) { continue }
+        if p.kind != .Value { fail Bad { at: p.at, message: "`${p.name}` can't come from a request" } }
+        if one_of(OPENERS, p.ty) && !route { fail Bad { at: p.at, message: "only an `#[route]` can take a `${p.ty}`, as a page is sent whole. To have a page change, put a `live!` in it" } }
+        let there = names.contains(p.name)
+        if p.error is .Some(_) && !there { fail Bad { at: p.at, message: "`${p.name}` isn't part of the address `$path`, so `#[path_param]` doesn't fit it" } }
+        if !p.wrapper.is_empty() && p.wrapper != "Form" && !route { fail Bad { at: p.at, message: "a page is asked for without a body. `${p.name}` can come from the address, or from the query with `Form(${p.name}): Form<...>` or `#[query_params]` on its struct" } }
+        let plain = one_of(["str", "bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f64"], p.ty)
+        // A route can take its body as text.
+        if plain && !there && !(route && p.ty == "str") {
+            fail Bad { at: p.at, message: "`${p.name}` isn't part of the address `$path`. Write `{${p.name}}` there, or put it in a struct with `#[query_params]` to take it from the query" }
+        }
+    }
+}
+
+/// How the parameters of `s` come from a request at `path`: the lines that read them, and the arguments. One that
+/// doesn't fit fails, or returns `instead` when that is given.
+priv fn from_request(app: App, s: Sig, path: str, instead: str = "") -> (str, str) {
+    let (names, _shape) = parts_of(path)
+    let (lines, args) = ("", "")
+    for i in 0..s.params.len() {
+        let p = s.params[i]
+        if p.kind == .Content { args.push(", clot_slot"); continue }
+        if p.kind == .Next { args.push(", clot_to, mut clot_o"); continue }
+        if is_request(p.ty) { args.push(", clot_req"); continue }
+        let ty = typed(p.ty)
+        let failing = if instead.is_empty() { "?" } else { " ?? return $instead" }
+        // The browser script renders a page again with a POST, whose body isn't a form.
+        let form = p.ty.replace("clotweb.", "").replace("Option<", "").starts_with("Form<")
+        let from = if form && (s.role is .Page(_) | .Layout(_)) { "clotweb.as_get(clot_req)" } else { "clot_req" }
+        let value = "clotweb.taken<$ty>($from)$failing"
+        for q in app.queries {
+            if q.full == p.ty || q.full == "${space_of(s)}.${p.ty}" { value = "clotweb.query_value<$ty>(clot_req)${if q.error.is_empty() || !instead.is_empty() { failing.clone() } else { " ?? fail ${q.error}" }}" }
+        }
+        for j in 0..names.len() {
+            if names[j] != p.name { continue }
+            let wrong = error_value(p.error ?? "", "invalid value for path parameter \"${p.name}\"")
+            let error = elsewhere(wrong, space_of(s)) ?? wrong
+            value = if ty.starts_with("Vec<") { "clotweb.path_rest(clot_req, $j)" } else { "${if ty == "f64" { "clotweb.path_number" } else { "clotweb.path_value<$ty>" }}(clot_req, $j) ?? ${if instead.is_empty() { "fail $error" } else { "return $instead" }}" }
+        }
+        let opens = one_of(OPENERS, p.ty)
+        if opens { value = "$ty.here()" }
+        lines.push("    let clot_a$i: $ty = $value\n")
+        args.push(if p.moved || opens || !p.wrapper.is_empty() { ", move clot_a$i" } else { ", clot_a$i" })
+    }
+    (lines, args)
+}
+
+/// The `fails` of a function beside `s`: its own, and what a request can do wrong.
+priv fn fails_too(s: Sig, last: str) -> str {
+    let all: Vec<str> = ["clotweb.Error"]
+    for f in s.fails.split(",") { let one = typed(f.trim()); if !one.is_empty() && !all.contains(one) { all.push(one) } }
+    if !last.is_empty() { all.push(last.clone()) }
+    std.text.join(all, ", ")
+}
+/// Can `s` fail with a `clotweb.Error`, and can it fail with anything else?
+priv fn failures(s: Sig) -> (bool, bool) {
+    let (known, other) = (false, false)
+    for f in s.fails.split(",") {
+        let one = typed(f.trim())
+        if one == "clotweb.Error" { known = true } else if !one.is_empty() { other = true }
+    }
+    (known, other)
+}
+/// What `s` can fail with besides a `clotweb.Error`, as any file can name it.
+priv fn others_of(s: Sig) -> Vec<str> {
+    let all: Vec<str> = []
+    for f in s.fails.split(",") { let one = f.trim(); if !one.is_empty() && typed(one) != "clotweb.Error" { all.push(full_need(space_of(s), one)) } }
+    all
+}
+/// Failures that can say more than their name, and what goes in front of what each says.
+priv const TELLING: [(str, str); 4] = [("mail.Error", ""), ("sql.Error", "sql."), ("std.sys.IoError", ""), ("std.json.Bad", "std.json.")]
+/// `call`, which fails as `s` does, made to fail with nothing but a `clotweb.Error`: one that has the
+/// terminal say what it was. `known` says whether it can fail with one itself, and `first` has the arms
+/// for whatever else.
+priv fn told(s: Sig, known: bool, call: str, first: str = "") -> str {
+    let others = others_of(s)
+    if others.is_empty() { return call.clone() }
+    // The last arm of a `catch` can show what it caught when only one type is left.
+    let last = "_ => fail clotweb.broken(${quoted(std.text.join(others, " or "))})"
+    if others.len() == 1 { for (one, before) in TELLING { if one == others[0] { last = "clot_e => fail clotweb.broken(\"$before$$clot_e\")" } } }
+    "try { $call } catch { $first${if known { "$KNOWN_ARM fail $SAME_ERROR, " } else { "" }}$last }"
+}
+/// The arms of a `catch` for those.
+priv fn catches(known: bool, other: bool, indent: str) -> str {
+    let answer = "clotweb.Error { status, message, headers } => .Reply(clotweb.respond(clotweb.Error { status, message, headers }))"
+    "${if known { "\n$indent$answer" } else { "" }}${if other { "\n${indent}_ => .Failed" } else { "" }}"
+}
+
+priv fn needs_clause(s: Sig) -> str { if s.needs.is_empty() { "" } else { " needs { ${one_line(s.needs)} }" } }
+
+/// The function beside a page or layout that takes something from the request.
+priv fn around(app: App, s: Sig, d: u64) -> str {
+    let q = if s.fails.is_empty() { "" } else { "?" }
+    match s.role {
+        .Page(path) => {
+            let (lines, args) = from_request(app, s, path)
+            "\npub fn clot_page$d(mut clot_o: clotweb.Out, clot_req: http.Request)${needs_clause(s)} fails { ${fails_too(s, "")} } {\n$lines    ${s.name}(mut clot_o$args)$q\n}\n"
+        }
+        .Layout(path) => {
+            let (lines, args) = from_request(app, s, path)
+            let kept = has_guarded(s)
+            "\npub fn clot_layout$d(mut clot_o: clotweb.Out, clot_req: http.Request, clot_slot: ${content_type(kept)})${needs_clause(s)} fails { ${fails_too(s, if kept { "" } else { "E" })} } {\n$lines    ${s.name}(mut clot_o$args)${if kept { q } else { "?" }}\n}\n"
+        }
+        _ => ""
+    }
+}
+
+/// The type of a parameter that holds content.
+priv fn content_type(guarded: bool) -> str { if guarded { "(mut clotweb.Out) -> ()" } else { "(mut clotweb.Out) -> () fails E" } }
+
+/// The function that answers route `d`.
+priv fn answered(app: App, r: Route, d: u64) -> str {
+    let s = r.sig
+    let (lines, args) = from_request(app, s, r.path)
+    let call = "${s.name}(${if args.is_empty() { "" } else { args[2..args.len()].clone() }})${if s.fails.is_empty() { "" } else { "?" }}"
+    let req = if args.contains("clot_req") || lines.contains("clot_req") { "clot_req" } else { "_clot_req" }
+    "\npub fn clot_route$d($req: http.Request) -> http.Response${needs_clause(s)} fails { ${fails_too(s, "")} } {\n$lines    clotweb.respond($call)\n}\n"
+}
+
+/// The pages of an app by number, with their addresses.
+priv fn pages_of(app: App) -> Vec<str> {
+    let paths: Vec<str> = []
+    for s in app.sigs { if s.role is .Page(path) { paths.push(path.clone()) } }
+    paths
+}
+
+/// The methods route `d` answers. `*` leaves out what the app answers there in another way.
+priv fn methods_of(app: App, d: u64) -> Vec<str> {
+    let r = app.routes[d]
+    if !r.methods.is_empty() { return r.methods.clone() }
+    let shape = parts_of(r.path).1
+    let left: Vec<str> = []
+    for m in ["Get", "Post", "Put", "Delete", "Patch", "Options"] {
+        let free = true
+        for other in app.routes { if other.methods.contains(m) && parts_of(other.path).1 == shape { free = false } }
+        if m == "Get" { for p in pages_of(app) { if parts_of(p).1 == shape { free = false } } }
+        if free { left.push(m.clone()) }
+    }
+    left
+}
+
+/// What is wrong with an app's routes together: the file, and the mistake.
+priv fn route_problems(app: App) -> Vec<(u64, Bad)> {
+    let found: Vec<(u64, Bad)> = []
+    let taken: Vec<str> = []
+    for s in app.sigs {
+        let .Page(path) = s.role else { continue }
+        for m in ["Get", "Post", "Put", "Delete", "Patch", "Options"] {
+            if m != "Get" && !s.any { continue }
+            let key = "$m ${parts_of(path).1}"
+            if taken.contains(key) {
+                found.push((s.file, Bad { at: s.at, message: if s.any { "`${path.replace("/{*clot_rest}", "/")}` already has a page for the addresses nothing else answers" } else { "`${served(path)}` already answers GET, in another page" } }))
+                break
+            }
+            taken.push(key)
+        }
+    }
+    let framed: Vec<str> = []
+    for s in app.sigs {
+        let .Layout(path) = s.role else { continue }
+        if framed.contains(path) { found.push((s.file, Bad { at: s.at, message: "`$path` already has a layout. Put both in one, or give them different addresses" })) }
+        framed.push(path.clone())
+    }
+    for d in 0..app.routes.len() {
+        let r = app.routes[d]
+        for m in methods_of(app, d) {
+            let key = "$m ${parts_of(r.path).1}"
+            if taken.contains(key) { found.push((r.file, Bad { at: r.at, message: "`${r.path}` already answers ${std.text.ascii_upper_str(m)}, in another route or a page" })) }
+            taken.push(key)
+        }
+        if waits(deep(app, r.sig.calls.clone())) { found.push((r.file, Bad { at: r.at, message: "a route's answer is sent whole, so nothing in it can use `suspense` or `live!`" })) }
+    }
+    found
+}
+
+/// The two functions of the app's layer that answer its routes.
+priv fn endpoints(app: App, mut all: Vec<str>, mut beside: str) -> str {
+    if app.routes.is_empty() { return "" }
+    let needs: Vec<str> = []
+    let (list, arms, id, inside) = ("", "", 0u64, false)
+    let pages = pages_of(app)
+    for d in 0..app.routes.len() {
+        let r = app.routes[d]
+        let ids: Vec<str> = []
+        for m in methods_of(app, d) {
+            let twin = ""
+            if m == "Post" { for p in 0..pages.len() { if parts_of(pages[p]).1 == parts_of(r.path).1 { twin = ", page: .Some($p)" } } }
+            list.push("        clotweb.Endpoint { method: .$m, pattern: ${quoted(pattern(r.path))}${r.extra}${if r.keeps.is_empty() { "" } else { ", keeps: ${r.keeps}" }}$twin },\n")
+            ids.push("$id")
+            id += 1
+        }
+        if ids.is_empty() { continue }
+        let run = told(r.sig, true, "${space_of(r.sig)}.clot_route$d(req)?")
+        let around = layers_at(app, r.path)
+        if around.is_empty() {
+            add_needs(mut needs, r.sig)
+        } else {
+            inside = true
+            run = enter_layer(app, around[0], ROUTE_TARGETS + d, "")
+            also(mut needs, app.known.layer_needs[around[0]])
+        }
+        arms.push("                ${std.text.join(ids, " | ")} => .Reply($run)\n")
+    }
+    let opening = if inside { "        let clot_o = clotweb.Out.value()\n" } else { "" }
+    also(mut all, asked_of_app(needs))
+    let body = "$opening        try {\n            match id {\n$arms                _ => .Failed\n            }\n        } catch {${catches(true, false, "            ")}\n        }\n"
+    "    fn endpoints() -> Vec<clotweb.Endpoint> { [\n$list    ] }\n${answering("endpoint", "id: u64", "req", body, needs, mut beside)}"
+}
+
+/// How the `#[rpc]` layer is served: what hears of its errors, what that needs, and the websites that
+/// may call it.
+priv struct Serving { priv observer: str = "rpc.Observer.Stderr", priv needs: str = "", priv origins: str = "" }
+
+/// The two functions of the app's layer that answer blood-rpc calls from other programs.
+priv fn mounts(app: App, mut needs: Vec<str>) -> str {
+    let layer = app.known.rpc ?? return ""
+    let how = app.known.serving
+    add_needs(mut needs, layer)
+    add_needs(mut needs, observer_sig(how))
+    let exchange = if how.origins.is_empty() { "rpc.Http" } else { "rpc.Http.Cors(${how.origins})" }
+    "    fn mounts() -> Vec<clotweb.Endpoint> fails { http.RouteConflict } { provide { ${layer.full} } { clotrpc.routes(${!how.origins.is_empty()})? } }\n    fn mounted(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {\n        provide { ${layer.full}, ${how.observer} } { provide { $exchange } { clotrpc.serve(meta, mut req, body) } }\n    }\n"
+}
+
+/// The observer's needs, as [[add_needs]] takes them. Writing to the terminal is always among them.
+priv fn observer_sig(how: Serving) -> Sig {
+    let cut: Option<u64> = try how.observer.rfind(".")
+    let name = if cut is .Some(i) { how.observer[i + 1..how.observer.len()].clone() } else { how.observer.clone() }
+    Sig { name, full: how.observer.clone(), role: .Component, params: [], needs: if how.needs.is_empty() { "std.sys.Stdio" } else { "std.sys.Stdio, ${how.needs}" }, fails: "", stateful: false, calls: [] }
+}
+
+/// What the layer called `full` needs, when a `.clot` file declares it.
+priv fn layer_needs(files: Vec<Source>, full: str) -> str {
+    for f in files {
+        let b: [u8] = f.text
+        let i: u64 = 0
+        while i < b.len() {
+            if is_the_word(b, i, "layer") {
+                let found: Result<Sig, Bad> = try layer(b, i, namespace_of(b))
+                if found is .Ok(s) && s.full == full { return s.needs }
+            }
+            i = skip_token(b, i) catch { Bad { .. } => break }
+        }
+    }
+    ""
+}
+
+/// Compiles the function after an `#[route]` or `#[layer]`. It stays an ordinary function: only its
+/// parameters and result are written out. `needs` is what it needs.
+priv fn route_function(mut g: Gen, b: [u8], app: App, h: Head, needs: str) fails { Bad } {
+    say(mut g, if h.public { "pub fn ${h.name}(" } else { "fn ${h.name}(" })
+    let opening = ""
+    for i in 0..h.params.len() {
+        let p = h.params[i]
+        if i > 0 { say(mut g, ", ") }
+        sync(mut g, p.at)
+        if p.kind == .Next { say(mut g, "${p.name}: clotweb.Next, mut clot_o: clotweb.Out"); g.next = p.name.clone(); continue }
+        if p.wrapper.is_empty() { say(mut g, "${if p.moved || one_of(OPENERS, p.ty) { "move " } else { "" }}${p.name}: ${typed(p.ty)}") } else {
+            say(mut g, "move clot_p$i: ${typed(p.ty)}")
+            opening.push("let ${typed(p.wrapper)} { value: ${p.name} } = move clot_p$i; ")
+        }
+        if p.mutable { opening.push("let ${p.name} = ${p.name}.clone(); ") }
+        g.names.push(Name { name: p.name.clone(), kind: .Plain })
+    }
+    say(mut g, ")")
+    if !h.returns.is_empty() { say(mut g, " -> ${typed(one_line(h.returns))}") }
+    if !needs.is_empty() { say(mut g, " needs { $needs }") }
+    if !h.fails.is_empty() { say(mut g, " fails { ${typed(one_line(h.fails))} }") }
+    say(mut g, " ")
+    sync(mut g, h.body)
+    say(mut g, "{ $opening")
+    g.p = h.body + 1
+    let _ = code(mut g, b, app, h.end - 1, false)?
+    sync(mut g, h.end - 1)
+    say(mut g, " }")
+    g.names = []
+    g.next = ""
+    g.p = h.end
+}

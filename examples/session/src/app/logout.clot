@@ -1,0 +1,8 @@
+namespace sessiondemo.logout
+
+#[route(POST)]
+fn logout() needs { Sessions, sessiondemo.Database } fails { Error } {
+    if Sessions.stop()? is .Some(hash) { sessiondemo.Database.delete(hash) }
+
+    fail see_other(href!(sessiondemo.page))
+}

@@ -1,0 +1,9 @@
+/// Topcoat's `suspense` example: parts of a page that arrive, fail or redirect after it.
+Package {
+    name: "suspensedemo"
+    entry: "suspensedemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

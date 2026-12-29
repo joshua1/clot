@@ -1,0 +1,153 @@
+namespace admin
+
+bundle App = { std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Clock.Test, clotweb.Stacks.Threads, clotweb.Topics.Memory, clotweb.SessionOptions.Usual, admin.clotapp.Live }
+
+/// What `path` answers a browser with this session, which is `""` for somebody who isn't signed in.
+priv fn got(path: str, cookie: str) -> http.TestRes needs { clotweb.Pages, std.sys.Stdio } { clotweb.ask(http.TestReq.get(path).header("Cookie", cookie)) }
+/// The page, without the invisible marks that Fluent puts around the values in a text.
+priv fn shown(path: str, cookie: str) -> str needs { clotweb.Pages, std.sys.Stdio } {
+    (got(path, cookie).body_text() ?? "").replace("\u{2068}", "").replace("\u{2069}", "")
+}
+priv fn sent(path: str, cookie: str, form: str) -> http.TestRes needs { clotweb.Pages, std.sys.Stdio } {
+    clotweb.ask(http.TestReq.post(path).header("Cookie", cookie).header("Content-Type", "application/x-www-form-urlencoded").body_text(form))
+}
+/// Where an answer leads, or its status when it doesn't.
+priv fn leads(res: http.TestRes) -> str { if res.header("Location") is .Some(to) { to.to_owned() } else { "status ${res.status}" } }
+/// The cookie of somebody who signed in.
+priv fn signed_in(name: str) -> str needs { clotweb.Pages, std.sys.Stdio } {
+    let res = sent("/login", "", "email=+$name%40BACKROOM.test&password=backroom")
+    if leads(res) != "/" { return leads(res) }
+    cookie(res)
+}
+/// The cookie an answer sets, ready to be sent back.
+priv fn cookie(res: http.TestRes) -> str {
+    let set: str = if res.header("Set-Cookie") is .Some(set) { set.to_owned() } else { "none" }
+    set.split(";")[0].clone()
+}
+
+test "visitors who aren't signed in learn nothing" {
+    provide { sql.sqlite.MemoryWith(migrations: migrations()), App } {
+        seed()?
+        // An order, product or customer that doesn't exist answers the same as one that does.
+        for path in ["/", "/orders", "/orders/1", "/orders/9999", "/products", "/products/1", "/products/9999", "/customers", "/customers/1", "/customers/9999"] {
+            let to = leads(got(path, ""))
+            if to != "/login" { dbg((path.clone(), to.clone())) }
+            assert to == "/login"
+        }
+        assert leads(sent("/orders/1", "", "status=paid")) == "/login" && leads(sent("/products/1", "", "name=a&sku=b&price=1&stock=1")) == "/login"
+        assert leads(got("/", "__Host-session=AAAA")) == "/login"
+    }
+}
+test "signing in and out" {
+    provide { sql.sqlite.MemoryWith(migrations: migrations()), App } {
+        seed()?
+        let page = shown("/login", "")
+        assert page.contains("Sign in") && page.contains("ada@backroom.test") && !page.contains("aria-invalid=\"true\"")
+
+        let empty = sent("/login", "", "email=+&password=")
+        assert empty.status == 422 && (empty.body_text() ?? "").split("aria-invalid=\"true\"").len() == 3
+        let wrong = sent("/login", "", "email=ada%40backroom.test&password=nope")
+        let body = wrong.body_text() ?? ""
+        assert wrong.status == 422 && body.contains("value=\"ada@backroom.test\"") && !body.contains("nope") && !wrong.has_header("Set-Cookie")
+
+        let ada = signed_in("ada")
+        assert ada.starts_with("__Host-session=")
+        let home = shown("/", ada)
+        assert home.contains("<title>Dashboard</title>") && home.contains("Welcome back, Ada") && home.contains(">AL<")
+        assert leads(got("/login", ada)) == "/"
+
+        assert leads(sent("/logout", ada, "")) == "/login"
+        // The old cookie is worth nothing now.
+        assert leads(got("/", ada)) == "/login"
+    }
+}
+test "the lists show what the address asks for" {
+    provide { sql.sqlite.MemoryWith(migrations: migrations()), App } {
+        seed()?
+        let ada = signed_in("ada")
+        let orders = shown("/orders", ada)
+        assert orders.contains("<title>Orders</title>") && orders.contains("1-20 of 400") && orders.contains("href=\"/orders?page=20\"")
+        assert orders.contains("href=\"/orders/400\"") && !orders.contains("href=\"/orders/380\"")
+        let some = shown("/orders?status=delivered&sort=oldest&page=2", ada)
+        assert some.contains("21-40 of") && some.contains("status=delivered") && some.contains("sort=oldest")
+        assert shown("/orders?q=nobody-has-this-name", ada).contains("No orders found")
+        // A value that nobody can choose starts the page over.
+        assert leads(got("/orders?status=lost", ada)) == "?"
+
+        let products = shown("/products?q=bag-0", ada)
+        assert products.contains("Canvas Tote Bag") && products.contains("1-3 of 3") && !products.contains("Oxford Shirt")
+        let customers = shown("/customers?page=99", ada)
+        assert customers.contains("61-80 of 80")
+    }
+}
+test "an order is moved on by those who may" {
+    provide { sql.sqlite.MemoryWith(migrations: migrations()), App } {
+        seed()?
+        let grace = signed_in("grace")
+        let alan = signed_in("alan")
+        let id = Order.awaiting_action(1)?[0].id
+        let status = (Order.find(id)? ?? fail sql.Error.NotFound).status
+        let next = status.next()[0]
+
+        let page = shown("/orders/$id", grace)
+        assert page.contains("<title>#$id</title>") && page.contains("value=\"${next.slug()}\"") && page.contains("aria-haspopup=\"dialog\"")
+        assert !shown("/orders/$id", alan).contains("value=\"${next.slug()}\"")
+
+        assert leads(sent("/orders/$id", alan, "status=${next.slug()}")) == "status 403"
+        assert leads(sent("/orders/$id", grace, "status=lost")) == "status 400"
+        assert leads(sent("/orders/$id", grace, "status=${next.slug()}")) == "/orders/$id"
+        assert Order.find(id)?.map({ move o => o.status }) == .Some(next)
+        assert leads(got("/orders/9999", grace)) == "status 404" && leads(got("/orders/x", grace)) == "status 404"
+        assert leads(sent("/orders/9999", grace, "status=paid")) == "status 404"
+    }
+}
+test "a product is edited by those who may" {
+    provide { sql.sqlite.MemoryWith(migrations: migrations()), App } {
+        seed()?
+        let grace = signed_in("grace")
+        let alan = signed_in("alan")
+        let page = shown("/products/1", grace)
+        assert page.contains("<title>Canvas Tote Bag</title>") && page.contains("value=\"24.00\"") && !page.contains("disabled=\"\"")
+        assert shown("/products/1", alan).contains(" disabled=\"\"")
+        assert leads(sent("/products/1", alan, "name=a&sku=b&price=1&stock=1")) == "status 403"
+
+        let refused = sent("/products/1", grace, "name=%22%3Cb%3E&sku=cap-001&price=1%2C234&stock=-1")
+        let body = refused.body_text() ?? ""
+        assert refused.status == 422 && body.split("aria-invalid=\"true\"").len() == 4
+        // What was typed is there again, and the title is still the product's own name.
+        assert body.contains("value=\"&quot;<b>\"") && body.contains("value=\"1,234\"") && body.contains("<title>Canvas Tote Bag</title>")
+
+        assert leads(sent("/products/1", grace, "name=Tote&sku=bag-001&price=25%2C5&stock=0")) == "/products"
+        assert shown("/products?q=tote", grace).contains("$$25.50")
+        assert leads(got("/products/9999", grace)) == "status 404"
+    }
+}
+test "the language and the theme" {
+    provide { sql.sqlite.MemoryWith(migrations: migrations()), App } {
+        seed()?
+        let german = clotweb.ask(http.TestReq.get("/login").header("Accept-Language", "de-AT,fr;q=0.5")).body_text() ?? ""
+        assert german.contains("<html lang=\"de\"") && german.contains("Anmelden")
+
+        let chosen = sent("/language", "", "locale=de&return_to=%2Flogin")
+        assert leads(chosen) == "/login" && cookie(chosen).starts_with("locale=")
+        let chosen = cookie(chosen)
+        assert shown("/login", chosen).contains("<html lang=\"de\"")
+        assert leads(sent("/language", "", "locale=fr&return_to=%2Flogin")) == "status 400"
+
+        let dark = sent("/theme", "", "return_to=%2Flogin")
+        let kept = cookie(dark)
+        assert leads(dark) == "/login" && shown("/login", kept).contains("class=\"dark\"")
+        // Only addresses of this app are gone back to.
+        for path in ["https%3A%2F%2Fevil.example", "%2F%2Fevil.example", "%2F%5Cevil.example", ""] {
+            assert leads(sent("/theme", "", "return_to=$path")) == "/"
+        }
+    }
+}
+test "an amount for a form is read back in every language" {
+    for locale in locales() {
+        for n in [5i64, 2_499, 123_456_789] {
+            let text = admin.common.money_input(Money { cents: n }).resolve_in(locale)
+            assert (try Money.parse(text)) == .Ok(Money { cents: n })
+        }
+    }
+}

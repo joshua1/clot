@@ -1,0 +1,9 @@
+/// Topcoat's `module-router` example: addresses from where files are.
+Package {
+    name: "modulesdemo"
+    entry: "modulesdemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

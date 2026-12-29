@@ -1,0 +1,346 @@
+namespace clotc
+
+// Values by their type, as in Topcoat's request context. `#[page(with(Section.Orders))]` gives one to the page, the
+// layouts around it and what they show, and `context<Section>()` reads it. Blood has no service that works
+// for any type, so one is written for each type an app uses.
+//
+// `#[memoize]` keeps what a function returned for the rest of the request, in one more service, `Memo`.
+
+/// A type that is given this way, and the service made for it.
+priv struct Held {
+    priv full: str
+    priv service: str
+    /// A `rewrite(...)` hands one on too.
+    priv rewritten: bool = false
+}
+/// One `with(...)` of a page or layout that gives a value.
+priv struct Given { priv ty: str, priv what: Described }
+/// The `.with(...)` of a rewrite: its file and offset, and the type of what it hands on.
+priv struct HandedOn { priv path: str, priv at: u64, priv ty: str }
+/// A function with `#[memoize]`. `key` is the type of its arguments together.
+priv struct Kept { priv full: str, priv key: str, priv returns: str }
+
+/// How a value is read: the closest one, the closest one if there is any, and all of them, the closest first.
+priv const READS: [str; 3] = ["context", "try_context", "iter_context"]
+priv const HERE: str = "l10n.Here"
+
+/// The type that code from `from` to `to` ends in, when that can be seen: `Section` for `Section.Orders`, and `Crumb`
+/// for `{ let c = customer(id)?; Crumb { label: c.name } }`.
+priv fn ends_in(b: [u8], from: u64, to: u64) -> Option<str> fails { Bad } {
+    let (f, t) = trimmed(b, from, to)
+    if at(b, f) == '{' && skip_group(b, f)? == t { let inner = trimmed(b, f + 1, t - 1); f = inner.0; t = inner.1 }
+    let start = f
+    let k = f
+    while k < t {
+        if b[k] == '\n' || b[k] == ';' {
+            let n = skip_blank(b, k + 1)
+            if n < t && !continues(b, n) { start = n }
+            k = n
+            continue
+        }
+        k = if b[k] == '(' || b[k] == '[' || b[k] == '{' { skip_group(b, k)? } else { skip_token(b, k)? }
+    }
+    let e = start
+    loop {
+        let w = word_end(b, e)
+        if w == e { return .None }
+        if b[e] >= 'A' && b[e] <= 'Z' { return .Some(text_of(b, start, w)) }
+        if at(b, w) != '.' { return .None }
+        e = w + 1
+    }
+}
+
+/// Where the type between `<` and `>` ends, given the offset of the `<`.
+priv fn type_end(b: [u8], open: u64) -> u64 fails { Bad } {
+    let depth: u64 = 0
+    let i = open
+    while i < b.len() && b[i] != '\n' {
+        if b[i] == '<' { depth += 1 } else if b[i] == '>' && b[i - 1] != '-' { depth -= 1; if depth == 0 { return i } }
+        i += 1
+    }
+    fail Bad { at: open, message: "this `<` is never closed" }
+}
+
+/// Where the `<` of `Context<X>` or `context<X>()` is, for the word that ends at `e`. Topcoat's `context::<X>(cx)` works too.
+priv fn typed_at(b: [u8], e: u64) -> Option<u64> { if at(b, e) == '<' { .Some(e) } else if has(b, e, "::<") { .Some(e + 2) } else { .None } }
+
+/// The type in `Context<X>` or `Context<Option<X>>`, as any file can name it, and whether it may be missing.
+priv fn context_type(space: str, text: str) -> (str, bool) {
+    let inner = text.trim()
+    let maybe = inner.starts_with("Option<") && inner.ends_with(">")
+    (full_need(space, if maybe { inner[7..inner.len() - 1].trim() } else { inner }), maybe)
+}
+
+/// Finds every type that is given or asked for. The name of each service ends in that of its type.
+priv fn read_contexts(mut app: App, files: Vec<Source>) -> Vec<(u64, Bad)> {
+    let wrong: Vec<(u64, Bad)> = []
+    let types: Vec<(str, bool)> = []
+    for s in app.sigs { for g in s.gives { types.push((g.ty.clone(), false)) } }
+    for f in 0..files.len() {
+        let b: [u8] = files[f].text
+        let space = namespace_of(b)
+        let i: u64 = 0
+        while i < b.len() {
+            if has(b, i, "//") && (i == 0 || is_space(b[i - 1])) { i = line_end(b, i); continue }
+            let e = word_end(b, i)
+            if e == i { i += 1; continue }
+            let from = i
+            i = e
+            if is_the_word(b, from, "Context") && at(b, e) == '<' {
+                let end = type_end(b, e) catch { Bad { .. } => continue }
+                types.push((context_type(space, text_of(b, e + 1, end)).0, false))
+            }
+            if is_the_word(b, from, "rewrite") && at(b, e) == '(' {
+                try {
+                    let k = skip_blank(b, skip_group(b, e)?)
+                    while at(b, k) == '.' {
+                        let w = word_end(b, k + 1)
+                        if at(b, w) != '(' { break }
+                        let end = skip_group(b, w)?
+                        if text_of(b, k + 1, w) == "with" {
+                            let ty = ends_in(b, w + 1, end - 1)? ?? fail Bad { at: k, message: "write what this hands on with its type, such as `.with(SignInFailed { email })`" }
+                            let full = full_need(space, ty)
+                            types.push((full.clone(), true))
+                            app.handed.push(HandedOn { path: files[f].path.clone(), at: k + 1, ty: full })
+                        }
+                        k = skip_blank(b, end)
+                    }
+                } catch { Bad { at, message } => wrong.push((f, Bad { at, message })) }
+            }
+        }
+    }
+    for (full, rewritten) in types {
+        let known = false
+        for h in mut app.held { if h.full == full { known = true; h.rewritten = h.rewritten || rewritten } }
+        if known { continue }
+        let short = short_name(full)
+        let same: u64 = 0
+        for h in app.held { if h.full.ends_with(".$short") || h.full == short { same += 1 } }
+        app.held.push(Held { full: full.clone(), service: "Context$short${if same > 0 { "${same + 1}" } else { "" }}", rewritten })
+    }
+    // Everything that was read has its needs as they are written.
+    let (known, held, memo) = (app.known.app.clone(), app.held.clone(), !app.kept.is_empty())
+    for s in mut app.sigs { s.wants = wanted_types(s); s.needs = real_needs(known, held, memo, s.needs, space_of(s)) }
+    for s in mut app.known.procedures { s.wants = wanted_types(s); s.needs = real_needs(known, held, memo, s.needs, space_of(s)) }
+    for r in mut app.routes { r.sig.wants = wanted_types(r.sig); r.sig.needs = real_needs(known, held, memo, r.sig.needs, space_of(r.sig)) }
+    for l in mut app.layers { l.sig.wants = wanted_types(l.sig); l.sig.needs = real_needs(known, held, memo, l.sig.needs, space_of(l.sig)) }
+    if app.known.rpc is .Some(l) { app.known.rpc = .Some(Sig { wants: wanted_types(l), needs: real_needs(known, held, memo, l.needs, space_of(l)), ..l.clone() }) }
+    wrong
+}
+
+/// `Section` for `shop.admin.Section`.
+priv fn short_name(full: str) -> str { let parts = full.split("."); parts[parts.len() - 1].clone() }
+
+/// The parts of a list of needs.
+priv fn each_need(needs: str) -> Vec<str> { needs.split(",").map { n => n.trim() }.filter { n => !n.is_empty() } }
+
+/// The types `s` can't do without.
+priv fn wanted_types(s: Sig) -> Vec<str> {
+    let all: Vec<str> = []
+    for n in each_need(s.needs) {
+        if !n.starts_with("Context<") { continue }
+        let (ty, maybe) = context_type(space_of(s), n[8..n.len() - 1])
+        if !maybe { all.push(ty) }
+    }
+    all
+}
+/// `needs` with the services that stand for `Context<X>` and `Memo`.
+priv fn real_needs(known: str, held: Vec<Held>, memo: bool, needs: str, space: str) -> str {
+    if !needs.contains("Context<") && !(memo && needs.contains("Memo")) { return needs.clone() }
+    let all: Vec<str> = []
+    for n in each_need(needs) {
+        let one = if n == "Memo" && memo { "$known.Memo" } else if n.starts_with("Context<") && n.ends_with(">") { "$known.${service_for(held, context_type(space, n[8..n.len() - 1]).0)}" } else { n.clone() }
+        also(mut all, [one])
+    }
+    std.text.join(all, ", ")
+}
+priv fn service_for(held: Vec<Held>, ty: str) -> str {
+    for h in held { if h.full == ty { return h.service.clone() } }
+    ""
+}
+
+/// The type that service `n` gives, if it's one of these.
+priv fn held_by(app: App, n: str) -> Option<Held> {
+    for h in app.held { if n == "${app.known.app}.${h.service}" { return .Some(h.clone()) } }
+    .None
+}
+/// `needs` without them.
+priv fn beyond_context(app: App, needs: Vec<str>) -> Vec<str> { if app.held.is_empty() { needs.clone() } else { needs.filter { n => held_by(app, n).is_none() } } }
+
+/// `Context<X>`, `context<X>()`, `try_context<X>()` or `iter_context<X>()` in code, whose `<` is at `open`.
+priv fn context_code(mut g: Gen, b: [u8], app: App, word: str, open: u64) fails { Bad } {
+    let end = type_end(b, open)?
+    let (ty, _maybe) = context_type(g.known.space, text_of(b, open + 1, end))
+    let service = service_for(app.held, ty)
+    if word == "Context" { say(mut g, "${g.known.app}.$service"); g.p = end + 1; return }
+    if at(b, end + 1) != '(' { fail Bad { at: g.p, message: "write this as `$word<$ty>()`" } }
+    if service.is_empty() { fail Bad { at: g.p, message: missing_need(word, text_of(b, open + 1, end)) } }
+    say(mut g, match word { "context" => "${g.known.app}.$service.closest()", "try_context" => "${g.known.app}.$service.first()", _ => "${g.known.app}.$service.all()" })
+    g.p = skip_group(b, end + 1)?
+}
+priv fn missing_need(word: str, ty: str) -> str { "a function that reads this says so: `needs { Context<${if word == "context" { ty } else { "Option<$ty>" }}> }`" }
+
+/// Refuses a function that reads a value without asking for it. Blood would name a service that nobody wrote.
+priv fn check_reads(b: [u8], h: Head, app: App) fails { Bad } {
+    if app.held.is_empty() && app.kept.is_empty() && !h.needs.contains("Context<") { return }
+    let space = namespace_of(b)
+    let needs = each_need(h.needs)
+    let i = h.body
+    while i < h.end {
+        if b[i] == '"' { i = skip_string(b, i) catch { Bad { .. } => i + 1 }; continue }
+        if has(b, i, "//") && is_space(b[i - 1]) { i = line_end(b, i); continue }
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        let word = text_of(b, i, e)
+        if one_of(READS, word) && b[i - 1] != '.' { if typed_at(b, e) is .Some(open) {
+            let end = type_end(b, open)?
+            let (ty, _m) = context_type(space, text_of(b, open + 1, end))
+            let asked = for n in needs {
+                if !n.starts_with("Context<") { continue }
+                let (has_ty, maybe) = context_type(space, n[8..n.len() - 1])
+                if has_ty == ty && (word != "context" || !maybe) { break true }
+            } else { false }
+            if !asked { fail Bad { at: i, message: missing_need(word, text_of(b, open + 1, end)) } }
+        } }
+        i = e
+    }
+}
+
+priv fn given_name(s: Sig, i: u64) -> str { "clot_with${i}_${s.name}" }
+
+/// Writes the function for the `with(...)` that gives value `i` of `s`.
+priv fn given_function(mut g: Gen, b: [u8], app: App, s: Sig, path: str, i: u64) fails { Bad } {
+    let one = s.gives[i]
+    let needs: Vec<str> = []
+    for n in each_need(s.needs) { if held_by(app, n).is_none() { needs.push(n.clone()) } }
+    said_function(mut g, b, app, s, path, one.what, given_name(s, i), one.ty, std.text.join(needs, ", "))?
+}
+
+/// `body`, which renders page `page` in `layouts` (the outermost first), with every value those give, and none where
+/// nothing gives one. Also whether that can fail, and what it needs.
+priv fn with_context(app: App, page: Sig, layouts: Vec<u64>, body: str, mut needs: Vec<str>) -> (str, bool, bool) {
+    let around: Vec<Sig> = layouts.map { l => app.sigs[l].clone() }
+    around.push(page.clone())
+    let (lines, layers, fallible, asks) = ("", "", false, false)
+    let made: u64 = 0
+    for n in needs.clone() {
+        let .Some(h) = held_by(app, n) else { continue }
+        let list = ""
+        for s in around {
+            for i in 0..s.gives.len() {
+                let one = s.gives[i]
+                if one.ty != h.full { continue }
+                asks = true
+                fallible = fallible || one.what.fallible
+                lines.push("let clot_g$made = ${said_call(s, one.what, given_name(s, i))}; ")
+                list = "clot_g$made${if list.is_empty() { "" } else { ", $list" }}"
+                made += 1
+                add_needs(mut needs, s)
+            }
+        }
+        if h.rewritten { asks = true }
+        let all = if h.rewritten { "clotweb.before(clotweb.handed<${h.full}>(req, ${quoted(h.full)}), [$list])" } else { "[$list]" }
+        layers.push("${if layers.is_empty() { "" } else { ", " }}$n.Of($all)")
+    }
+    needs = beyond_context(app, needs)
+    if layers.is_empty() { return (body.clone(), false, false) }
+    ("${lines}provide { $layers } { $body }", fallible, asks)
+}
+/// `run`, which has no page around it, so there is none of the values `s` could read.
+priv fn without_context(app: App, needs: Vec<str>, run: str) -> str {
+    let layers: Vec<str> = []
+    for n in needs { if held_by(app, n).is_some() { layers.push("$n.Of([])") } }
+    if layers.is_empty() { run.clone() } else { "provide { ${std.text.join(layers, ", ")} } { $run }" }
+}
+
+/// Values that something needs and nothing gives, or that are asked for where there is no page.
+priv fn context_problems(app: App, deferred: Vec<u64>) -> Vec<(u64, Bad)> {
+    let found: Vec<(u64, Bad)> = []
+    if app.held.is_empty() { return found }
+    for page in app.sigs {
+        let .Page(path) = page.role else { continue }
+        let around: Vec<Sig> = [page.clone()]
+        for s in app.sigs { if s.role is .Layout(at) { if covers(at, path) { around.push(s.clone()) } } }
+        let (calls, given): (Vec<str>, Vec<str>) = ([], [])
+        for s in around { also(mut calls, s.calls); for g in s.gives { given.push(g.ty.clone()) } }
+        calls = deep(app, move calls)
+        let asking = around.clone()
+        for s in app.sigs { if calls.contains(s.name) && !(s.role is .Page(_)) && !(s.role is .Layout(_)) { asking.push(s.clone()) } }
+        for s in asking {
+            for ty in s.wants {
+                if given.contains(ty) { continue }
+                let name = short_name(ty)
+                // A bare name means one of the file's own namespace, so the same name elsewhere is another type.
+                let other = for g in given { if short_name(g) == name { break g.clone() } } else { "" }
+                let clash = if !other.is_empty() { "`${s.name}` needs `$ty`, but the page `${served(path)}` is given `$other`. Write the whole name there: `with($ty...)`" } else { "`${s.name}` needs `Context<$name>`, but nothing gives one to the page `${served(path)}`. Write `with($name...)` on the page or on a layout around it, or ask for `Context<Option<$name>>`" }
+                let told = for (_f, p) in found { if p.message == clash { break true } } else { false }
+                if !told { found.push((s.file, Bad { at: s.at, message: clash })) }
+            }
+        }
+    }
+    for i in 0..app.sigs.len() {
+        let s = app.sigs[i]
+        if s.role is .Shard(_) { for ty in s.wants { found.push((s.file, Bad { at: s.at, message: "`${s.name}` needs `Context<${short_name(ty)}>`, but the browser asks for a shard again without its page. Read it in the page, and pass it as an argument" })) } }
+        let why = if s.live && !(s.role is .Page(_)) { "its `live!` goes on after the page is sent" } else if deferred.contains(i) { "it's rendered after the page is sent" } else { continue }
+        let needs: Vec<str> = []
+        add_needs(mut needs, s)
+        for n in needs { if held_by(app, n) is .Some(h) { found.push((s.file, Bad { at: s.at, message: "`${s.name}` needs `Context<${short_name(h.full)}>`, but $why. Read it in the page, and pass it as an argument" })) } }
+    }
+    for s in app.known.procedures { for n in each_need(s.needs) { if held_by(app, n) is .Some(h) { found.push((s.file, Bad { at: s.at, message: "`${s.name}` needs `Context<${short_name(h.full)}>`, which only pages have, with their layouts and what they show" })) } } }
+    let rest: Vec<Sig> = app.routes.map { r => Sig { file: r.file, at: r.at, ..r.sig.clone() } }
+    for l in app.layers { rest.push(Sig { file: l.file, at: l.at, ..l.sig.clone() }) }
+    for s in rest { for n in each_need(s.needs) { if held_by(app, n) is .Some(h) { found.push((s.file, Bad { at: s.at, message: "`${s.name}` needs `Context<${short_name(h.full)}>`, which only pages have, with their layouts and what they show" })) } } }
+    found
+}
+
+/// Reads the function after a `#[memoize]`.
+priv fn read_kept(b: [u8], h: Head, space: str, at: u64) -> Kept fails { Bad } {
+    let keys: Vec<str> = []
+    for p in h.params {
+        let plain = p.kind == .Value && !p.mutable && !p.moved && p.wrapper.is_empty() && !is_request(p.ty) && !p.ty.starts_with("[") && !p.ty.contains("->") && !p.ty.starts_with("view ")
+        if !plain || p.ty == "f64" || p.ty == "f32" { fail Bad { at: p.at, message: "what a `#[memoize]` function returns is kept for its arguments, so `${p.name}` has to be plain data that can be compared, such as a number or a `str`" } }
+        keys.push(elsewhere(p.ty, space)?)
+    }
+    if h.returns.is_empty() { fail Bad { at, message: "`${h.name}` returns nothing, so there is nothing to keep" } }
+    if !each_need(h.needs).contains("Memo") { fail Bad { at, message: "`${h.name}` is kept in the request's `Memo`, so write `needs { ${if h.needs.is_empty() { "" } else { "${one_line(h.needs)}, " }}Memo }`" } }
+    Kept { full: "$space.${h.name}", key: if keys.is_empty() { "bool" } else if keys.len() == 1 { keys[0].clone() } else { "(${std.text.join(keys, ", ")})" }, returns: elsewhere(typed(one_line(h.returns)), space)? }
+}
+
+/// Writes what callers of a `#[memoize]` function get, in front of the function itself.
+priv fn kept_function(mut g: Gen, b: [u8], app: App, h: Head, from: u64) fails { Bad } {
+    let which: u64 = for i in 0..app.kept.len() { if app.kept[i].full == "${g.known.space}.${h.name}" { break i } } else { 0 }
+    let memo = "${g.known.app}.Memo"
+    let names = h.params.map { p => p.name.clone() }
+    let key = if names.is_empty() { "true" } else if names.len() == 1 { names[0].clone() } else { "(${std.text.join(names.map { n => "$n.clone()" }, ", ")})" }
+    let params = std.text.join(h.params.map { p => "${p.name}: ${typed(p.ty)}" }, ", ")
+    let needs = real_needs(app.known.app, app.held, true, one_line(h.needs), g.known.space)
+    let fails = typed(one_line(h.fails))
+    sync(mut g, from)
+    say(mut g, "${if h.public { "pub " } else { "" }}fn ${h.name}($params) -> ${typed(one_line(h.returns))} needs { $needs }${if fails.is_empty() { "" } else { " fails { $fails }" }} { ")
+    say(mut g, "if $memo.find_$which($key) is .Some(clot_v) { return clot_v }; let clot_v = clot_fresh_${h.name}(${std.text.join(names, ", ")})${if fails.is_empty() { "" } else { "?" }}; $memo.keep_$which($key, clot_v); clot_v } fn clot_fresh_${h.name}")
+    let k = if is_the_word(b, from, "pub") { skip_blank(b, from + 3) } else { from }
+    g.p = word_end(b, skip_blank(b, k + 2))
+}
+
+/// The services for all of this, in the app's own namespace.
+priv fn context_services(app: App) -> str {
+    let out = ""
+    for h in app.held {
+        out.push("\n/// `Context<${h.full}>`: what pages and layouts give with `with(...)`, the closest first.\npub service ${h.service} {\n    fn all() -> Vec<${h.full}>;\n    fn first() -> Option<${h.full}>;\n    fn closest() -> ${h.full};\n}\n")
+        out.push("pub layer ${h.service}.Of(given: Vec<${h.full}>): ${h.service} {\n    fn all() -> Vec<${h.full}> { given.clone() }\n    fn first() -> Option<${h.full}> { given.get_cloned(0) }\n    fn closest() -> ${h.full} { given[0].clone() }\n}\n")
+    }
+    if app.kept.is_empty() { return out }
+    let (fns, state, bodies) = ("", "", "")
+    for i in 0..app.kept.len() {
+        let k = app.kept[i]
+        fns.push("    fn find_$i(key: ${k.key}) -> Option<${k.returns}>;\n    fn keep_$i(key: ${k.key}, value: ${k.returns});\n")
+        state.push("    let kept_$i: std.sync.Mutex<Map<${k.key}, ${k.returns}>> = std.sync.Mutex.new(Map.new())\n")
+        bodies.push("    // ${k.full}\n    fn find_$i(key: ${k.key}) -> Option<${k.returns}> { kept_$i.with { mut all => all.lookup(key) } }\n    fn keep_$i(key: ${k.key}, value: ${k.returns}) { kept_$i.with { mut all => all.insert(key.clone(), value.clone()) } }\n")
+    }
+    out.push("\n/// What functions with `#[memoize]` returned so far, for one request.\npub service Memo {\n$fns}\npub layer Memo.Fresh: Memo {\n$state$bodies}\n")
+    out
+}
+priv fn is_memo(n: str) -> bool { n.ends_with(".clotapp.Memo") }
+
+/// Does `s` say things in the visitor's language? Rendered late, it gets the locale with its arguments.
+priv fn takes_locale(s: Sig) -> bool { each_need(s.needs).contains(HERE) }

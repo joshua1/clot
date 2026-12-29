@@ -1,0 +1,275 @@
+namespace clotcli
+
+// `clot dev`: runs an app and builds it again whenever one of its files changes. The app that runs keeps
+// serving until the next one is ready, also when a build fails, and open pages bring themselves up to date.
+
+/// The port an app gets when `PORT` doesn't say, as in Topcoat.
+priv const APP_PORT: u16 = 3000
+/// How often the files are looked at, and how long they have to be quiet before a build starts.
+priv const LOOK_NS: u64 = 200_000_000
+priv const QUIET_NS: u64 = 50_000_000
+
+/// What a build is doing: the views become Blood, and then all of it a program.
+@derive(Copy, Eq)
+pub enum Stage { Views, Program }
+
+pub linear struct Dev {
+    /// The app's folder, from the root of the disk.
+    priv app: str, priv entry: str, priv release: bool
+    priv screen: Screen, priv web: Web
+    /// One program at most in each.
+    priv build: Vec<std.sys.IoChild>, priv stage: Stage = .Views
+    priv server: Vec<std.sys.IoChild>
+    /// Start the app again even if it comes out the same.
+    priv force: bool = false
+    priv label: str = "building"
+    /// What the build says about the app's translations.
+    priv notes: Vec<str> = []
+}
+
+priv fn dev(folder: str, release: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { Trouble, std.sys.IoError } {
+    let app = std.sys.Fs.resolve(folder)?
+    let entry = entry_of(manifest(app)) ?? fail Trouble { message: "there is no app in $folder, as it has no package.blood" }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer signals.close() ?? ()
+    let screen = Screen.open()
+    let before = take_keys()
+    defer give_back_keys(before)
+    let web = Web.open(before.is_some())?
+    let kind = if release { " ${screen.paint("33", "[release]")}" } else { "" }
+    screen.line("\n  ${screen.paint("1;36", "clot")} ${screen.paint("2", "dev server")}$kind")
+    screen.line("  ${screen.paint("2", "watching for file changes...")}")
+    if before.is_some() { screen.line("  ${screen.paint("2", "press")} ${screen.paint("1;32", "r")} ${screen.paint("2", "to reload")}") }
+    screen.line("")
+    let d = Dev { app, entry, release, screen, web, build: Vec.new_linear<std.sys.IoChild>(), server: Vec.new_linear<std.sys.IoChild>() }
+    let ended = try d.watch(signals)
+    d.screen.line("")
+    d.close()
+    ended?
+    0
+}
+pub fn Dev.close(move d: Dev) needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
+    let Dev { app: _, entry: _, release: _, screen: _, web, build, stage: _, server, force: _, label: _, notes: _ } = move d
+    for c in move build { c.abort() }
+    for c in move server { c.abort() }
+    web.close()
+}
+
+/// Works until someone asks to stop.
+pub fn Dev.watch(mut d: Dev, signals: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(d.file("gen/dev"))?
+    let (folders, more) = d.sources()
+    let seen = look(folders, more)
+    let (next, changed) = (0u64, false)
+    d.start_build()
+    loop {
+        let now = std.sync.wait_clock_ns()
+        let turn = d.web.turn(if d.build.is_empty() && !changed { 100_000_000 } else { 25_000_000 }, now)
+        if std.sys.Signals.try_recv(signals)?.is_some() { return }
+        if turn.ready is .Some(at) {
+            d.screen.line("  ${d.screen.paint("1;32", "ready on")} ${d.screen.paint("36", "http://$at")}\n")
+            d.web.tell(.Reload)
+        }
+        let due = false
+        for key in turn.keys.view_of() {
+            if key == 'r' || key == 'R' { due = true; d.force = true }
+        }
+        now = std.sync.wait_clock_ns()
+        if now >= next {
+            let is = look(folders, more)
+            let same = is.view_of() == seen.view_of()
+            seen = is
+            // A save can be more than one write, and an editor can save many files.
+            if same && changed { due = true }
+            changed = !same
+            let took = std.sync.wait_clock_ns() - now
+            // Looking never takes more than a fiftieth of the time.
+            next = now + if changed { QUIET_NS } else { std.num.max(LOOK_NS, took * 50) }
+        }
+        if due {
+            changed = false
+            d.label = "rebuilding"
+            let (f, m) = d.sources()
+            folders = f
+            more = m
+            seen = look(folders, more)
+            d.start_build()
+        }
+        d.check_build()
+        d.check_server()
+        d.screen.spin(std.sync.wait_clock_ns())
+    }
+}
+pub fn Dev.file(d: Dev, name: str) -> str { std.path.join(d.app, name) }
+/// The folders to look at, and the files the views name that can be anywhere.
+pub fn Dev.sources(d: Dev) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let _: Option<()> = try find(d.file("src"), "", mut paths)
+    let views = paths.map { p => clotc.Source { path: p.clone(), text: text_at(std.path.join(d.file("src"), p)) } }
+    let more: Vec<str> = []
+    let w = clotc.wanted(views)
+    let named = w.assets.map { a => a.path.clone() }
+    for path in w.inside { named.push(path.clone()) }
+    // The files there are now. A new one is noticed if it's in the app's folder.
+    for path in w.messages { let there: Option<clotc.Messages> = try messages_for(d.app, path); if there is .Some(m) { for f in m.files { named.push(f.path.clone()) } } }
+    for path in named { if !path.starts_with("http") { more.push(if path.starts_with("/") { path.clone() } else { d.file(path) }) } }
+    (folders_of(d.app), more)
+}
+
+/// Starts a build, in place of one that is under way: that one would be out of date.
+pub fn Dev.start_build(mut d: Dev) needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } {
+    d.stop_build()
+    d.web.tell(.Rebuilding)
+    d.screen.busy = d.label.clone()
+    d.stage = .Views
+    let clot = std.sys.Process.self_path() ?? "clot"
+    d.run(clot, ["build"])
+}
+/// Runs a step of the build, with what it says in a file.
+pub fn Dev.run(mut d: Dev, program: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = d.app.clone()
+    let log = d.file("gen/dev/build.log")
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: false }, stderr: .File { path: log, append: false }, own_group: true, reset_sigpipe: true }
+    match try std.sys.spawn_io(cmd, options) {
+        .Ok(c) => d.build.push_linear(move c)
+        .Err(_) => d.build_failed("I couldn't start `$program`")
+    }
+}
+pub fn Dev.stop_build(mut d: Dev) needs { std.sys.Process } { match try d.build.pop() { .Ok(c) => c.abort(), .Err(_) => {} } }
+/// Goes on when a step of the build has ended.
+pub fn Dev.check_build(mut d: Dev) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll } {
+    if d.build.is_empty() { return }
+    let .Some(exit) = has_ended(mut d.build) else {
+        if d.stage == .Views {
+            // A download can take a while, so say what it is.
+            let said = text_at(d.file("gen/dev/build.log")).trim().replace("clot: ", "")
+            if !said.is_empty() { d.screen.busy = "${d.label}: ${said.split("\n")[0]}" }
+        }
+        return
+    }
+    let log = text_at(d.file("gen/dev/build.log"))
+    if !(exit is .Code(0)) {
+        // Another build of the same workspace took over. It isn't about this app.
+        if d.stage == .Program && log.contains("was superseded by") { d.build_program(); return }
+        d.build_failed(d.in_views(log))
+        return
+    }
+    if d.stage == .Views {
+        d.notes = log.lines().filter { l => l.starts_with(WARNING) }
+        d.build_program()
+        return
+    }
+    d.screen.done()
+    for n in d.notes { d.screen.line("  ${d.screen.paint("1;33", "warning:")} ${n.replace(WARNING, "").replace("`clot l10n check`", d.screen.paint("1", "clot l10n check"))}") }
+    if !d.notes.is_empty() { d.screen.line("") }
+    let (fresh, now) = (d.file("gen/dev/app.new"), d.file("gen/dev/app"))
+    if !d.force && !d.server.is_empty() && same_bytes(fresh, now) {
+        d.web.tell(.UpToDate)
+        d.screen.line("  ${d.screen.paint("2", "no changes; application up to date")}\n")
+        return
+    }
+    d.force = false
+    // The new one wants the same address.
+    d.stop_server()
+    match try std.sys.Fs.rename(fresh, now) { .Ok(_) => d.start_server(now), .Err(_) => d.not_started("I can't write $now") }
+}
+pub fn Dev.build_program(mut d: Dev) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll } {
+    d.stage = .Program
+    d.screen.busy = d.label.clone()
+    let args: Vec<str> = ["build", d.entry.clone(), "-o", "gen/dev/app.new"]
+    if !d.release { args.push("--dev") }
+    if d.screen.colors { for a in ["--color", "always", "--format=tty"] { args.push(a.clone()) } }
+    d.run(blood_program(), args)
+}
+/// `None` while the program still runs. One that has ended is let go of.
+priv fn has_ended(mut child: Vec<std.sys.IoChild>) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    let now = match try child[0].try_wait() { .Ok(e) => e, .Err(_) => .Some(.Unknown) }
+    if now.is_some() { match try child.pop() { .Ok(c) => { let _ = try c.wait() }, .Err(_) => {} } }
+    now
+}
+pub fn Dev.build_failed(mut d: Dev, why: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    d.screen.done()
+    d.web.tell(.BuildFailed)
+    d.screen.line("  ${d.screen.paint("1;31", "build failed")}\n")
+    d.screen.line("${why.trim()}\n")
+    d.waiting()
+}
+pub fn Dev.waiting(mut d: Dev) needs { std.sys.Stdio } {
+    d.screen.line("  ${d.screen.paint("2", if d.server.is_empty() { "waiting for changes..." } else { "previous build still running; waiting for changes..." })}\n")
+}
+/// Blood reports mistakes in the files clot wrote. Those have the same lines as the views they came from.
+pub fn Dev.in_views(d: Dev, log: str) -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let _: Option<()> = try find(d.file("src"), "", mut paths)
+    let text = log.clone()
+    for p in paths { text = text.replace("gen/${p.replace(".clot", ".blood")}", "src/$p") }
+    text
+}
+priv fn same_bytes(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let (x, y): (Option<Vec<u8>>, Option<Vec<u8>>) = (try std.sys.Fs.read(a), try std.sys.Fs.read(b))
+    x.is_some() && x == y
+}
+
+pub fn Dev.start_server(mut d: Dev, program: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll } {
+    let host = std.sys.Env.var("HOST") ?? "127.0.0.1"
+    let asked: Option<u64> = try std.num.parse_u64(std.sys.Env.var("PORT") ?? "")
+    let first = if asked is .Some(p) && p <= 65_535 { p } else { APP_PORT.to_u64() }
+    let port = first
+    while is_taken(port) {
+        port += 1
+        if port > 65_535 { d.not_started("no port available"); return }
+    }
+    if port != first { d.screen.line("  ${d.screen.paint("33", "port $first is in use; starting on port $port instead")}\n") }
+    let cmd = std.sys.command(program)
+    cmd.cwd = d.app.clone()
+    cmd.env = .Some(environment([("CLOT_DEV_URL", "http://127.0.0.1:${d.web.port}"), ("HOST", host), ("PORT", "$port")]))
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) {
+        .Ok(c) => d.server.push_linear(move c)
+        .Err(_) => d.not_started("I couldn't run $program")
+    }
+}
+pub fn Dev.stop_server(mut d: Dev) needs { std.sys.Process } { match try d.server.pop() { .Ok(c) => c.abort(), .Err(_) => {} } }
+pub fn Dev.not_started(mut d: Dev, why: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    d.web.tell(.AppExited)
+    d.screen.line("  ${d.screen.paint("1;31", "failed to start application: $why")}\n")
+    d.waiting()
+}
+/// Notices when the app ends by itself.
+pub fn Dev.check_server(mut d: Dev) needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } {
+    if d.server.is_empty() { return }
+    let .Some(exit) = has_ended(mut d.server) else { return }
+    d.web.tell(.AppExited)
+    let how = match exit { .Code(code) => "exit status: $code", .Signal(number) => "signal: $number", .Unknown => "for a reason I don't know" }
+    d.screen.line("  ${d.screen.paint("1;31", "application exited ($how)")}\n")
+    if d.build.is_empty() { d.waiting() }
+}
+/// Whether something uses the port already.
+priv fn is_taken(port: u64) -> bool needs { std.sys.Net } {
+    let at = std.sys.SocketAddr.localhost(port.to_u16())
+    // Something that listens on every address wouldn't stop the app from listening on this one, so ask too.
+    match try std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 1, nsec: 0 })) { .Ok(fd) => { std.sys.Net.close_quiet(move fd); return true }, .Err(_) => {} }
+    match try std.sys.Net.listen(at, std.sys.ListenOptions {}) {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); false }
+        // Anything else is for the app to run into and report.
+        .Err(e) => e.kind is .Other { code } && code == std.os.EADDRINUSE
+    }
+}
+/// This program's environment with `more` in it.
+priv fn environment(more: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let (key, value): (Option<str>, Option<str>) = (try std.bytes.to_str(e.key.view_of().to_vec()), try std.bytes.to_str(e.value.view_of().to_vec()))
+        if key is .Some(k) { if value is .Some(v) { if !more.any({ m => m.0 == k }) { all.push("$k=$v") } } }
+    }
+    for m in more { all.push("${m.0}=${m.1}") }
+    all
+}
+/// Blood's own command. `CLOT_BLOOD` names another one to use.
+priv fn blood_program() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("CLOT_BLOOD") is .Some(own) { return own }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if !dir.is_empty() && is_there(std.path.join(dir, "blood")) { return "blood" } }
+    let usual = std.path.join(std.sys.Env.var("HOME") ?? "", ".blood/bin/blood")
+    if is_there(usual) { usual } else { "blood" }
+}

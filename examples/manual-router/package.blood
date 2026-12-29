@@ -1,0 +1,9 @@
+/// Topcoat's `manual-router` example: every address is written out.
+Package {
+    name: "manual"
+    entry: "manual.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

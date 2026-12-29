@@ -1,0 +1,49 @@
+namespace worker
+
+// A Worker has no server to start, no threads and no files. JavaScript hands over a request, and gets the whole
+// answer before the function that took it returns.
+
+/// What worker.mjs does for the app. Provide [[Edge]], which includes it.
+pub shareable extern service Host {
+    fn answer(status: u32, headers: [u8], body: [u8]) = "clot_answer"
+    fn log(line: [u8]) = "clot_log"
+    fn now() -> f64 = "clot_now"
+    fn random(mut into: [u8]) = "clot_random"
+}
+/// The Worker's log.
+pub layer Log: std.sys.Stdio needs { Host } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 { 0 }
+    fn write_out(bytes: [u8]) { Host.log(bytes) }
+    fn write_err_bytes(bytes: [u8]) { Host.log(bytes) }
+    fn eprintln(s: str) { Host.log(s) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+/// The time outside. Cloudflare holds it still while a request is being answered.
+pub layer Time: std.sys.Clock needs { Host } {
+    fn now() -> u64 { Host.now().to_u64() * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Host.now().to_i64() * 1_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    /// Nothing can go on meanwhile, so it doesn't wait.
+    fn sleep(_d: std.time.Duration) {}
+}
+pub layer Dice: std.sys.Random needs { Host } {
+    fn bytes(n: u64) -> Vec<u8> {
+        let all = Vec.filled(n, 0u8)
+        // This is the most JavaScript gives at once.
+        let at: u64 = 0
+        while at < n {
+            let end = std.num.min(at + 65_536, n)
+            Host.random(mut all.items.slice_mut(at, end))
+            at = end
+        }
+        all
+    }
+}
+/// What an app has in a Worker: its log, the time and random numbers.
+pub bundle worker.Edge = { Host, Log, Time, Dice }
+
+/// Answers a request that worker.mjs hands over: see [[clotweb.handle]].
+pub fn fetch(head: [u8], body: [u8]) needs { Host, clotweb.Pages, std.sys.Stdio } {
+    let a = clotweb.handle(head, body)
+    Host.answer(a.status, a.headers, a.body)
+}

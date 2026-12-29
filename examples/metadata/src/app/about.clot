@@ -1,0 +1,15 @@
+namespace metadatademo.about
+
+// Has a title of its own, and leaves out the description it would get from the layout.
+#[page(with(Metadata.new().title("About").no_description()))]
+fn page() -> View {
+    // What the page and its layouts say together, so the title is only written once.
+    let metadata = metadata()
+
+    view! {
+        if let Some(title) = metadata.title() {
+            <h1>(title)</h1>
+        }
+        <p>"This page has no description."</p>
+    }
+}

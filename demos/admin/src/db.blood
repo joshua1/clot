@@ -1,0 +1,92 @@
+namespace admin
+
+/// One change after another. Never edit a change that has run: add the next one below it.
+pub fn migrations() -> Vec<sql.Migration> { [
+    sql.Migration { version: 1, name: "accounts", up: """
+        CREATE TABLE users(
+            id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('admin', 'staff', 'viewer'))
+        );
+        CREATE UNIQUE INDEX users_by_email ON users(email);
+        CREATE TABLE sessions(
+            token_hash TEXT NOT NULL PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            expires_at BIGINT NOT NULL
+        );
+        CREATE INDEX sessions_by_user_id ON sessions(user_id);
+        """ },
+    sql.Migration { version: 2, name: "store", up: """
+        CREATE TABLE products(
+            id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            sku TEXT NOT NULL,
+            price BIGINT NOT NULL,
+            stock INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX products_by_sku ON products(sku);
+        CREATE TABLE customers(
+            id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            city TEXT NOT NULL,
+            joined_at BIGINT NOT NULL
+        );
+        CREATE UNIQUE INDEX customers_by_email ON customers(email);
+        CREATE TABLE orders(
+            id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'shipped', 'delivered', 'cancelled', 'refunded')),
+            total BIGINT NOT NULL,
+            placed_at BIGINT NOT NULL
+        );
+        CREATE INDEX orders_by_status ON orders(status);
+        CREATE INDEX orders_by_customer_id ON orders(customer_id);
+        CREATE TABLE order_items(
+            id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL,
+            unit_price BIGINT NOT NULL
+        );
+        CREATE INDEX order_items_by_order_id ON order_items(order_id);
+        CREATE INDEX order_items_by_product_id ON order_items(product_id);
+        """ },
+] }
+
+/// Adds a short delay, so that the demo's loading placeholders stay visible.
+/// Call it before queries whose results are shown with a loading state.
+pub fn latency() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(500)) }
+
+/// A pattern for SQL's LIKE that finds `text` itself, whatever is in it. Use it with `ESCAPE '\'`.
+/// SQLite's LIKE ignores the case of ASCII letters.
+pub fn contains_pattern(text: str) -> str { "%${text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%" }
+
+/// A moment as the database keeps it.
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Moment { pub ns: i64 }
+pub fn Moment.now() -> Moment needs { std.sys.Clock } { Moment { ns: std.sys.Clock.wall().ns } }
+pub fn Moment.time(m: Moment) -> std.time.Timestamp { std.time.Timestamp { ns: m.ns } }
+/// Whole minutes from `m` until `now`.
+pub fn Moment.minutes_until(m: Moment, now: Moment) -> i64 { (now.ns - m.ns) / 60_000_000_000 }
+/// As `2026-10-12T14:05:00Z`, for `<time datetime>`.
+impl Show for Moment { fn show(m: Moment, mut out: str) { out.push(std.time.format_rfc3339(m.time())) } }
+impl sql.ToVal for Moment { fn to_val(m: Self) -> sql.Val fails { sql.Error } { .Int(m.ns) } }
+impl sql.Param for Moment { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
+impl sql.FromVal for Moment { fn from_val(v: sql.Val) -> Self fails { sql.Error } { Moment { ns: sql.FromVal.from_val<i64>(v)? } } }
+impl clotweb.Attr for Moment { fn attr(m: Self, mut o: clotweb.Out, open: str) { clotweb.Attr.attr("$m", mut o, open) } }
+impl l10n.ToArgument for Moment { fn to_argument(m: Self) -> l10n.Argument { l10n.ToArgument.to_argument(m.time()) } }
+impl l10n.ToDateTime for Moment { fn to_date_time(m: Self) -> l10n.DateTime { l10n.DateTime.new(m.time()) } }
+
+/// The first letters of the first two words of a name.
+pub fn initials(name: str) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for word in name.split(" ") {
+        if taken == 2 { break }
+        for c in word.chars() { std.text.push_scalar(mut out, c); taken += 1; break }
+    }
+    out
+}

@@ -1,0 +1,403 @@
+namespace clotweb
+
+// Where pages are written. Compiled views call these functions, so they are small and inlined:
+// a page is one buffer that static text and values are appended to.
+
+/// A component to render after the page is sent: which one, its arguments as JSON, and the
+/// region of the page it belongs in.
+pub struct Job { pub place: u64, pub kind: u64, pub args: str, pub identity: u64, priv given: Vec<Given> = [], priv bounds: Vec<Bound> = [], priv page: Option<PageMetadata> = .None, priv within: Vec<Level> = [], priv connected: bool = false, priv dev: str = "" }
+/// An output for what a job renders.
+pub fn Job.out(j: Job) -> Out {
+    Out { buf: std.bytes.Bytes.with_capacity(1024), identity: j.identity, given: j.given.clone(), bounds: j.bounds.clone(), page: j.page.clone(), within: j.within.clone(), connected: j.connected, dev: j.dev.clone() }
+}
+
+/// An `error_boundary` around something still to render: the region it fills, which fallback it has,
+/// and the identity the fallback writes with.
+@derive(Copy)
+pub struct Bound { priv place: u64, priv kind: u64, priv identity: u64 }
+
+/// A page or a piece of one, being written.
+pub struct Out {
+    pub buf: std.bytes.Bytes
+    /// Which component instance is writing, so its signals keep their ids between renders.
+    pub identity: u64 = 0
+    pub jobs: Vec<Job> = []
+    /// The signals the browser holds, when it asked for this again. Sorted by id.
+    priv given: Vec<Given> = []
+    /// The signals the shard or page being written depends on so far.
+    priv deps: Vec<u64> = []
+    priv mark: u64 = 0
+    /// Where the attributes of the tag being written start.
+    priv tag: u64 = 0
+    /// Attributes that were given but absent, in a set.
+    priv gone: Vec<str> = []
+    /// The status and headers the page asked for. The first to name one decides. 0 is none.
+    priv status: u16 = 0
+    priv headers: Vec<(str, str)> = []
+    /// The boundaries around what is being written that something in a `suspense` can still fail in, the
+    /// outermost first.
+    priv bounds: Vec<Bound> = []
+    /// Why content that a component was given failed, until the component shows it.
+    priv fault: Option<Error> = .None
+    /// A boundary hid a failure of the app's own, which the server reports with why.
+    priv hid: Option<str> = .None
+    /// What the page says about itself.
+    priv page: Option<PageMetadata> = .None
+    /// The response this is for, and which part of it.
+    priv flight: Reply = Reply { connection: 0, request: 0 }
+    priv pass: u64 = 0
+    /// What is live in this, and the emissions this is in itself.
+    priv runs: Vec<RunId> = []
+    priv within: Vec<Level> = []
+    /// This is for a browser that keeps a connection open.
+    priv connected: bool = false
+    /// The component in a run got to its `live!`.
+    priv live: bool = false
+    /// The address of the dev server, when `clot dev` runs the app.
+    priv dev: str = ""
+}
+
+pub fn Out.new(capacity: u64) -> Out { Out { buf: std.bytes.Bytes.with_capacity(capacity) } }
+/// An output for a value, such as `let v = view! { ... }`.
+pub fn Out.value() -> Out { Out { buf: std.bytes.Bytes.with_capacity(256) } }
+pub fn Out.inside(o: Out) -> Out {
+    Out {
+        buf: std.bytes.Bytes.with_capacity(256), identity: o.identity, given: o.given.clone(), bounds: o.bounds.clone(), page: o.page.clone()
+        flight: o.flight, pass: o.pass, within: o.within.clone(), connected: o.connected, dev: o.dev.clone()
+    }
+}
+/// What something to render later takes along from here.
+pub fn Out.job(o: Out) -> Job { Job { place: 0, kind: 0, args: "", identity: 0, given: o.given.clone(), bounds: o.bounds.clone(), page: o.page.clone(), within: o.within.clone(), connected: o.connected, dev: o.dev.clone() } }
+/// Takes over everything `part` has besides its HTML.
+pub fn Out.join(mut o: Out, move part: Out) {
+    let Out { jobs, runs, deps, status, headers, fault, hid, .. } = move part
+    for j in move jobs { o.jobs.push(j) }
+    for r in runs { o.runs.push(r) }
+    for d in deps { if !o.deps.contains(d) { o.deps.push(d) } }
+    ask_status(mut o, status)
+    for (name, value) in headers { ask_header(mut o, name, value) }
+    if fault is .Some(why) { o.broke(why) }
+    if o.hid.is_none() { o.hid = hid }
+}
+/// Puts `part` in what was written already, at `at`.
+pub fn Out.insert(mut o: Out, at: u64, move part: Out) {
+    let rest = o.buf.view_of()[at..].to_vec()
+    o.buf.truncate(at)
+    o.buf.push_bytes(part.buf)
+    o.buf.push_bytes(rest)
+    o.join(move part)
+}
+/// Writes a component that a run rendered. More follows when there is `more`: the place for it, which
+/// is the `size` bytes from `at` for now, and what sends it.
+pub fn Out.take_in(mut o: Out, move part: Out, at: u64, size: u64, more: Option<(u64, RunId)>) {
+    let all = part.buf.view_of()
+    o.buf.push_bytes(all[0..at])
+    if more is .Some((place, _id)) { region_marker(mut o, "start", place) }
+    o.buf.push_bytes(all[at..at + size])
+    if more is .Some((place, id)) { region_marker(mut o, "end", place); o.runs.push(id) }
+    o.buf.push_bytes(all[at + size..])
+    o.join(move part)
+}
+
+/// Appends HTML as it is.
+@inline
+pub fn Out.raw(mut o: Out, s: str) { o.buf.push_str(s) }
+/// Marks where the attributes of a tag start.
+pub fn Out.open_tag(mut o: Out) { o.tag = o.buf.len() }
+/// Removes attribute `name` from the tag being written, as another value for it follows.
+pub fn Out.drop(mut o: Out, name: str) {
+    let size = o.buf.len()
+    if size == o.tag { return }
+    let (from, to) = find_attribute(o.buf.view_of(), o.tag, name) ?? return
+    let all = o.buf.slice_mut(0, size)
+    for i in to..size { all[i - (to - from)] = all[i] }
+    o.buf.truncate(size - (to - from))
+}
+/// Is this being rendered for a page that keeps a connection open? The compiler calls [[connects]] where the
+/// function that asks this starts, so that the page asks for one.
+@inline
+pub fn Out.is_connected(o: Out) -> bool { o.connected }
+/// Kept among the signals a page or shard depends on, as it goes for the same part of the page.
+priv const CONNECTION: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Has the browser script open a connection, and render the shard or page around this again over it.
+pub fn connects(mut o: Out) {
+    if o.deps.contains(CONNECTION) { return }
+    o.deps.push(CONNECTION)
+    o.raw("<!--::topcoat::connect-->")
+}
+pub fn Out.into_text(move o: Out) -> str { o.buf.into_str_lossy() }
+pub fn Out.into_view(move o: Out) -> View { View { html: o.buf.into_str_lossy(), jobs: o.jobs, runs: o.runs, status: o.status, headers: o.headers } }
+
+/// Starts a component that keeps state, and returns the identity to go back to.
+pub fn Out.enter(mut o: Out, site: u64) -> u64 {
+    let was = o.identity
+    o.identity = mixed(was, site)
+    was
+}
+pub fn Out.leave(mut o: Out, was: u64) { o.identity = was }
+
+@overflow(wrap)
+priv fn mixed(a: u64, b: u64) -> u64 {
+    let x = (a ^ b) * 0x9E3779B97F4A7C15
+    let y = (x ^ (x >> 29)) * 0xBF58476D1CE4E5B9
+    y ^ (y >> 32)
+}
+
+/// The identity of one turn of a loop with `#[key(...)]`.
+pub fn keyed<K: Hash>(identity: u64, site: u64, key: K) -> u64 { mixed(mixed(identity, site), Hash.hash(key)) }
+
+/// HTML that is already safe: what a `view!` used as a value gives, with the status and headers it asks for.
+pub struct View { pub html: str = "", pub jobs: Vec<Job> = [], priv runs: Vec<RunId> = [], priv status: u16 = 0, priv headers: Vec<(str, str)> = [] }
+pub fn View.new() -> View { View {} }
+
+/// HTML written without escaping. Only for text you trust: anything a visitor typed could run
+/// code in other visitors' browsers.
+pub fn unescaped(text: str) -> html.Html { html.Html.raw_trusted(text.clone()) }
+
+/// What `(value)` can show.
+pub trait Node { fn put(v: Self, mut o: Out) }
+@inline
+pub fn node<T: Node>(mut o: Out, v: T) { T.put(v, mut o) }
+
+impl Node for str { fn put(v: Self, mut o: Out) { escape_text(v, mut o.buf) } }
+impl Node for bool { fn put(v: Self, mut o: Out) { o.buf.push_str(if v { "true" } else { "false" }) } }
+impl Node for i64 { fn put(v: Self, mut o: Out) { o.buf.push_i64(v) } }
+impl Node for i32 { fn put(v: Self, mut o: Out) { o.buf.push_i64(v.to_i64()) } }
+impl Node for i16 { fn put(v: Self, mut o: Out) { o.buf.push_i64(v.to_i64()) } }
+impl Node for i8 { fn put(v: Self, mut o: Out) { o.buf.push_i64(v.to_i64()) } }
+impl Node for u64 { fn put(v: Self, mut o: Out) { o.buf.push_u64(v) } }
+impl Node for u32 { fn put(v: Self, mut o: Out) { o.buf.push_u64(v.to_u64()) } }
+impl Node for u16 { fn put(v: Self, mut o: Out) { o.buf.push_u64(v.to_u64()) } }
+impl Node for u8 { fn put(v: Self, mut o: Out) { o.buf.push_u64(v.to_u64()) } }
+impl Node for f64 { fn put(v: Self, mut o: Out) { o.buf.push_str(number_text(v)) } }
+/// What Blood's own `html"<b>$name</b>"` gives.
+impl Node for html.Html { fn put(v: Self, mut o: Out) { o.buf.push_str(v.as_str()) } }
+impl Node for View {
+    fn put(v: Self, mut o: Out) {
+        o.buf.push_str(v.html)
+        for j in v.jobs { o.jobs.push(j.clone()) }
+        for r in v.runs { o.runs.push(r) }
+        ask_status(mut o, v.status)
+        for (name, value) in v.headers { ask_header(mut o, name, value) }
+    }
+}
+/// `(StatusCode.NOT_FOUND)` in a view shows nothing: the page is sent with that status.
+impl Node for StatusCode { fn put(v: Self, mut o: Out) { ask_status(mut o, v.code) } }
+/// `(("Cache-Control", "no-store"))` in a view shows nothing: the page is sent with that header.
+impl Node for (str, str) { fn put(v: Self, mut o: Out) { ask_header(mut o, v.0, v.1) } }
+
+priv fn ask_status(mut o: Out, code: u16) { if o.status == 0 { o.status = code } }
+priv fn ask_header(mut o: Out, name: str, value: str) {
+    for (taken, _v) in o.headers { if taken.eq_ignore_ascii_case(name) { return } }
+    o.headers.push((name.clone(), value.clone()))
+}
+/// Lets `html"<main>$view</main>"` hold a view. A view with a `suspense` or a `live!` in it writes nothing there,
+/// and `html.strict` says why: a string can't carry what still has to be rendered.
+impl html.Render for View {
+    fn render_into(v: Self, mut b: html.Interpolator) {
+        if v.jobs.is_empty() && v.runs.is_empty() { b.html(unescaped(v.html)) }
+        else { b.record_error(.DisallowedHole { context: "a view with `suspense` or `live!` can only go in another view" }) }
+    }
+}
+impl<T: Node> Node for Option<T> { fn put(v: Self, mut o: Out) { if v is .Some(x) { T.put(x, mut o) } } }
+impl<T: Node> Node for Vec<T> { fn put(v: Self, mut o: Out) { for x in v { T.put(x, mut o) } } }
+
+/// Escapes text between tags. Runs without `&`, `<` or `>` are copied whole.
+pub fn escape_text(s: str, mut buf: std.bytes.Bytes) {
+    let b: [u8] = s
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '&' || c == '<' || c == '>' {
+            buf.push_bytes(b[from..i])
+            buf.push_str(if c == '&' { "&amp;" } else if c == '<' { "&lt;" } else { "&gt;" })
+            from = i + 1
+        }
+    }
+    buf.push_bytes(b[from..b.len()])
+}
+
+/// Escapes text inside a double-quoted attribute.
+pub fn escape_attribute(s: str, mut buf: std.bytes.Bytes) {
+    let b: [u8] = s
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '&' || c == '"' {
+            buf.push_bytes(b[from..i])
+            buf.push_str(if c == '&' { "&amp;" } else { "&quot;" })
+            from = i + 1
+        }
+    }
+    buf.push_bytes(b[from..b.len()])
+}
+
+/// Escapes text for a comment marker, where every special character matters.
+priv fn escape_marker(s: str, mut buf: std.bytes.Bytes) {
+    let raw: [u8] = s
+    for c in raw {
+        if c == '&' { buf.push_str("&amp;") }
+        else if c == '"' { buf.push_str("&quot;") }
+        else if c == '<' { buf.push_str("&lt;") }
+        else if c == '>' { buf.push_str("&gt;") }
+        else { buf.push_byte(c) }
+    }
+}
+
+/// An element's name chosen while rendering. Anything that isn't a plain name becomes `div`, so
+/// a value can't add attributes or tags.
+pub fn tag_name(name: str) -> str {
+    let raw: [u8] = name
+    for c in raw {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') { return "div" }
+    }
+    if name.is_empty() { "div" } else { name.clone() }
+}
+
+/// A region that is filled in after the page is sent. `fallback` shows until then.
+pub fn suspense(mut o: Out, site: u64, kind: u64, move args: str, fallback: (mut Out) -> () fails E) fails E {
+    let place = mixed(mixed(o.identity, site), o.jobs.len())
+    o.jobs.push(Job { place, kind, args, identity: place, ..o.job() })
+    region_marker(mut o, "start", place)
+    fallback(mut o)?
+    region_marker(mut o, "end", place)
+}
+
+priv fn region_marker(mut o: Out, which: str, place: u64) {
+    o.buf.push_str("<!--::topcoat::region::")
+    o.buf.push_str(which)
+    o.buf.push_str("(")
+    o.buf.push_hex(place, 16, .Lower)
+    o.buf.push_str(")-->")
+}
+
+/// Where an `error_boundary` starts: what to go back to when something in it fails.
+pub struct Held { priv size: u64, priv jobs: u64, priv deps: u64, priv status: u16, priv headers: u64, priv identity: u64, priv place: Option<u64>, priv runs: u64, priv faulty: bool }
+
+/// Starts an `error_boundary`. `kind` is the number of its fallback, when something in a `suspense` may
+/// fail in it after the page is sent.
+pub fn Out.hold(mut o: Out, site: u64, kind: Option<u64>) -> Held {
+    let place: Option<u64> = .None
+    if kind is .Some(k) {
+        let at = mixed(mixed(o.identity, site), o.buf.len())
+        o.bounds.push(Bound { place: at, kind: k, identity: o.identity })
+        place = .Some(at)
+    }
+    Held { size: o.buf.len(), jobs: o.jobs.len(), deps: o.deps.len(), status: o.status, headers: o.headers.len(), identity: o.identity, place, runs: o.runs.len(), faulty: o.fault.is_some() }
+}
+/// Ends an `error_boundary`. When something in it failed, what it wrote is taken back, and why it failed
+/// is returned for the fallback to show.
+pub fn Out.release(mut o: Out, held: Held, move failed: Option<Error>) -> Option<Error> {
+    if held.place.is_some() { let _ = o.bounds.pop() ?? Bound { place: 0, kind: 0, identity: 0 } }
+    o.identity = held.identity
+    // What a run failed with couldn't stop the code that asked for it.
+    let missed: Option<Error> = if held.faulty { .None } else { std.mem.replace(mut o.fault, .None) }
+    let .Some(error) = (if failed.is_some() { failed } else { missed }) else {
+        // Only what can still fail needs a region to put the fallback in.
+        if o.jobs.len() > held.jobs || o.runs.len() > held.runs { if held.place is .Some(place) {
+            let inside = o.buf.view_of()[held.size..].to_vec()
+            o.buf.truncate(held.size)
+            region_marker(mut o, "start", place)
+            o.buf.push_bytes(inside)
+            region_marker(mut o, "end", place)
+        } }
+        return .None
+    }
+    if error.status.code == 500 { o.hid = .Some(why_of(error.headers)) }
+    let read = o.deps[held.deps..].to_vec()
+    o.buf.truncate(held.size)
+    o.jobs.truncate(held.jobs)
+    o.runs.truncate(held.runs)
+    o.deps.truncate(held.deps)
+    o.headers.truncate(held.headers)
+    o.status = held.status
+    // The page is still rendered again when a signal changes that made this fail.
+    for id in read { if id == CONNECTION { connects(mut o) } else if mentions(o.buf, id) { depends_on(mut o, id) } }
+    .Some(error)
+}
+priv fn mentions(html: [u8], id: u64) -> bool {
+    let name = std.bytes.Bytes.new()
+    name.push_hex(id, 16, .Lower)
+    let text = std.text.from_utf8_slice(html) catch { std.Malformed { .. } => return false }
+    text.contains(name.into_str_lossy())
+}
+
+/// Something failed with a type the app keeps to itself. Visitors are told no more than that.
+@derive(Copy)
+pub struct Unknown {}
+/// These do nothing. They let generated code handle every kind of failure, whichever can happen.
+@inline
+pub fn either() fails { Error, Unknown } {}
+@inline
+pub fn anything() fails { Error, Unfit, Unknown } {}
+
+/// Forgets what was written, as a layer may run what is inside it more than once.
+pub fn Out.restart(mut o: Out) {
+    o.buf.clear()
+    o.jobs.clear()
+    o.runs.clear()
+    o.deps.clear()
+    o.headers.clear()
+    o.status = 0
+    o.page = .None
+    o.fault = .None
+}
+
+/// Keeps why something failed that the code around it can't fail with: the content given to a component, or
+/// what a run rendered. [[Out.settle]] fails with it where it was shown.
+pub fn Out.broke(mut o: Out, move why: Error) { if o.fault is .None { o.fault = .Some(why) } }
+@inline
+pub fn Out.settle(mut o: Out) fails { Error } { if o.fault.is_some() { if std.mem.replace(mut o.fault, .None) is .Some(why) { fail why } } }
+/// The whole of a `not_found!()` page.
+pub fn clot_missing(mut _o: Out) fails { Error } { fail not_found() }
+
+/// The script that lets a page swap in regions sent later. Topcoat's, sent before the first swap.
+priv const SWAP_SCRIPT: str = "<script>\nwindow.topcoat ??= {\n    swap(id) {\n        const script = document.currentScript;\n        const template = script.previousElementSibling;\n        let open = null;\n        let close = null;\n        const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_COMMENT);\n        while (walker.nextNode()) {\n            const comment = walker.currentNode;\n            if (comment.data === `::topcoat::region::start($${id})`) open = comment;\n            else if (comment.data === `::topcoat::region::end($${id})`) close = comment;\n        }\n        if (open && close) {\n            while (open.nextSibling && open.nextSibling !== close) open.nextSibling.remove();\n            close.parentNode.insertBefore(template.content, close);\n        }\n        template.remove();\n        script.remove();\n    },\n};\ndocument.currentScript.remove();\n</script>"
+
+/// A part of an answer to the browser script, which takes one line of JSON for each.
+priv fn frame(mut buf: std.bytes.Bytes, kind: str, html: [u8]) {
+    buf.push_str("{\"t\":\"")
+    buf.push_str(kind)
+    buf.push_str("\",\"html\":")
+    std.json.push_str_bytes(mut buf, html)
+    buf.push_str("}\n")
+}
+/// The frame that puts a region's content in place.
+priv fn swap_frame(mut buf: std.bytes.Bytes, place: u64, html: [u8]) {
+    buf.push_str("{\"t\":\"swap\",\"region\":\"")
+    buf.push_hex(place, 16, .Lower)
+    buf.push_str("\",\"html\":")
+    std.json.push_str_bytes(mut buf, html)
+    buf.push_str("}\n")
+}
+
+priv fn redirect_frame(mut buf: std.bytes.Bytes, location: str) {
+    buf.push_str("{\"t\":\"redirect\",\"location\":")
+    std.json.push_str_bytes(mut buf, location)
+    buf.push_str("}\n")
+}
+/// The script that takes the browser elsewhere from a page it's still getting. `location` is ASCII.
+priv fn redirect_script(mut buf: std.bytes.Bytes, location: str) {
+    buf.push_str("<script>window.location.replace(\"")
+    let raw: [u8] = location
+    for c in raw {
+        if c == '\\' { buf.push_str("\\\\") }
+        else if c == '"' { buf.push_str("\\\"") }
+        // Or an address could close the script.
+        else if c == '<' { buf.push_str("\\x3C") }
+        else { buf.push_byte(c) }
+    }
+    buf.push_str("\")</script>")
+}
+
+/// The chunk that puts a region's content in place.
+pub fn swap_chunk(mut buf: std.bytes.Bytes, place: u64, html: [u8], first: bool) {
+    if first { buf.push_str(SWAP_SCRIPT) }
+    buf.push_str("<template data-topcoat-swap=\"")
+    buf.push_hex(place, 16, .Lower)
+    buf.push_str("\">")
+    buf.push_bytes(html)
+    buf.push_str("</template><script>topcoat.swap(\"")
+    buf.push_hex(place, 16, .Lower)
+    buf.push_str("\")</script>")
+}

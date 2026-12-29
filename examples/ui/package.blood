@@ -1,0 +1,9 @@
+/// Topcoat's `ui` example: every component on one page.
+Package {
+    name: "uidemo"
+    entry: "uidemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

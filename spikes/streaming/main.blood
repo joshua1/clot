@@ -1,0 +1,143 @@
+namespace p6
+
+/// Work for later. It is data (a region's name and its argument) because a closure can't be stored.
+pub struct Job { flight: u64, slot: u64, part: str, arg: str }
+
+pub struct Flight { waiting: u64, ready: str }
+
+/// What a deriver would generate from the app's deferred regions.
+pub shareable service Regions { fn render(part: str, arg: str) -> str }
+
+pub layer Regions.App: Regions {
+    fn render(part: str, arg: str) -> str {
+        if part == "slow" { nap(150) } else { nap(50) }
+        "<b>$part $arg</b>"
+    }
+}
+
+pub shareable service Hub {
+    fn open(flight: u64, shell: str, move jobs: Vec<Job>);
+    fn next() -> Option<Job>;
+    fn finish(job: Job, html: str);
+    fn pull(flight: u64, mut out: std.bytes.Bytes) -> http.PullStep;
+    fn stop();
+}
+
+pub layer Hub.Memory: Hub {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(0)
+    defer end_jobs(move jobs)
+    let flights: std.sync.Mutex<Map<u64, Flight>> = std.sync.Mutex.new(Map.new<u64, Flight>())
+    fn open(flight: u64, shell: str, move todo: Vec<Job>) {
+        let waiting = todo.len()
+        flights.with { mut m => m.insert(flight, Flight { waiting, ready: shell.clone() }) }
+        for job in move todo { let _ = jobs.send(move job) }
+    }
+    fn next() -> Option<Job> { (try jobs.recv()).ok() }
+    fn finish(job: Job, html: str) {
+        let swap = "<template data-topcoat-swap=\"${job.slot}\">$html</template>"
+        flights.with { mut m =>
+            if m.remove(job.flight) is .Some(f) {
+                m.insert(job.flight, Flight { waiting: f.waiting - 1, ready: "${f.ready}$swap" })
+            }
+        }
+    }
+    fn pull(flight: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        flights.with { mut m =>
+            if m.remove(flight) is .Some(f) {
+                out.push_str(f.ready)
+                if f.waiting == 0 {
+                    http.PullStep.Done
+                } else {
+                    m.insert(flight, Flight { waiting: f.waiting, ready: "" })
+                    http.PullStep.Wait
+                }
+            } else {
+                http.PullStep.Abort
+            }
+        }
+    }
+    fn stop() { jobs.close() }
+}
+
+fn end_jobs(move jobs: std.sync.Channel<Job>) { let _ = std.sync.Channel.into_vec(move jobs) }
+
+pub layer App: http.Exchange needs { Hub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 1)?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let id = meta.request_id
+        let jobs: Vec<Job> = [
+            Job { flight: id, slot: 1, part: "slow", arg: "A" },
+            Job { flight: id, slot: 2, part: "fast", arg: "B" },
+        ]
+        Hub.open(id, "<h1>shell</h1><i id=1>...</i><i id=2>...</i>", move jobs)
+        http.Outcome.Pull { head: http.ResponseHead.ok(), flight: http.FlightId.new(id) }
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        Hub.pull(flight.raw(), mut out)
+    }
+}
+
+fn nap(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000)
+    f.close()
+}
+
+fn work(handle: http.ServerHandle) needs { Hub, Regions } {
+    while Hub.next() is .Some(job) {
+        let html = Regions.render(job.part, job.arg)
+        Hub.finish(job, html)
+        handle.wake()
+    }
+}
+
+/// Reads one reply and says how many milliseconds in each marker first appeared.
+fn visit(port: u16) -> (str, [u64; 3]) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let start = std.sys.Clock.now()
+    let c = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001), port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    std.sys.Net.send(c, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let seen: [u64; 3] = [0, 0, 0]
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(c, mut buf, 4096)? > 0 {
+        let text = buf.to_str()?
+        let ms = (std.sys.Clock.now() - start) / 1_000_000 + 1
+        if seen[0] == 0 && text.contains("shell") { seen[0] = ms }
+        if seen[1] == 0 && text.contains("fast B") { seen[1] = ms }
+        if seen[2] == 0 && text.contains("slow A") { seen[2] = ms }
+    }
+    (buf.to_str()?, seen)
+}
+
+test "the shell is sent first and each part arrives when it is ready" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, Hub.Memory, Regions.App, http.WorkerLane.None, http.PipeLane.None } {
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500 })?
+        defer handle.release()
+        let port = srv.port()
+        let (a, b, c) = (handle.share(), handle.share(), handle.share())
+        defer { a.release(); b.release(); c.release() }
+        let (text, seen) = scope {
+            let w1 = fork { work(a) }
+            let w2 = fork { work(b) }
+            let client = fork {
+                let got: Option<(str, [u64; 3])> = try visit(port)
+                let r = got ?? ("failed", [0, 0, 0])
+                Hub.stop()
+                c.shutdown()
+                r
+            }
+            provide { App, http.Ticker.None, http.SseHub.None } { let _served: Option<()> = try srv.run() }
+            let seen_by_client = std.tasks.Task.join_ok(move client)
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+            seen_by_client
+        }
+        dbg(text)
+        dbg("shell ${seen[0]} ms, fast ${seen[1]} ms, slow ${seen[2]} ms")
+        assert seen[0] > 0 && seen[0] < 40
+        assert seen[1] >= 50 && seen[1] < 140
+        assert seen[2] >= 150
+    }
+}

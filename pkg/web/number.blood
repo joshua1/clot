@@ -1,0 +1,38 @@
+namespace clotweb
+
+/// A decimal number as the browser script writes it, and Rust: without an exponent, however many zeros that takes,
+/// and without a point when it's whole.
+priv fn number_text(v: f64) -> str {
+    let shortest = "$v"
+    if shortest.contains("n") || shortest.contains("N") { return if v > 0.0 { "inf" } else if v < 0.0 { "-inf" } else { "NaN" } }
+    let b: [u8] = shortest
+    let plain = for c in b { if c > '9' { break false } } else { true }
+    if plain { return if shortest.ends_with(".0") { shortest[0..b.len() - 2].clone() } else { shortest } }
+    let sign = if b[0] == '-' { "-" } else { "" }
+    // The digits, and how many of them go before the point.
+    let (digits, before, power, seen, k) = ("", 0i64, 0i64, false, sign.len())
+    while k < b.len() {
+        if b[k] == '.' { seen = true } else if b[k] == 'e' || b[k] == 'E' {
+            let from = if at_byte(b, k + 1) == '+' { k + 2 } else { k + 1 }
+            power = std.num.parse_i64(shortest[from..b.len()]) ?? 0
+            break
+        } else {
+            digits.push(shortest[k..k + 1])
+            if !seen { before += 1 }
+        }
+        k += 1
+    }
+    before += power
+    let d: [u8] = digits
+    let (first, last) = (0u64, d.len())
+    while first < last && d[first] == '0' { first += 1; before -= 1 }
+    while last > first && d[last - 1] == '0' { last -= 1 }
+    if first == last { return "${sign}0" }
+    let text = digits[first..last]
+    let size = (last - first).to_i64()
+    if before <= 0 { return "${sign}0.${zeros(-before)}$text" }
+    if before >= size { return "$sign$text${zeros(before - size)}" }
+    "$sign${text[0..before.to_u64()]}.${text[before.to_u64()..text.len()]}"
+}
+priv fn at_byte(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+priv fn zeros(n: i64) -> str { let s = ""; for _ in 0..n { s.push("0") }; s }

@@ -1,0 +1,9 @@
+/// Sends mail whose HTML is a view: over SMTP, into files while you build the app, or into memory for tests.
+Package {
+    name: "mail"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

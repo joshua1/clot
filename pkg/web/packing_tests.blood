@@ -1,0 +1,81 @@
+namespace clotweb
+
+/// Parts of a page, a text without any order and a text of one character, in many sizes.
+priv fn sample(kind: u64, size: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(size + 80)
+    let x: u64 = 88172645463325252 + size * 7919
+    while b.len() < size {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        if kind == 0 { b.push_str("<li class=\"flex items-center gap-${x % 9}\">Order ${x % 1000} &middot; paid</li>\n") }
+        else if kind == 1 { b.push_byte((x % 256).to_u8()) } else { b.push_byte('a') }
+    }
+    b.truncate(size)
+    b
+}
+priv fn unpacked(b: std.bytes.Bytes) -> Vec<u8> fails { std.compress.gzip.Error } { std.compress.gzip.decompress(b.view_of(), 1000000)? }
+
+test "an answer in parts is one gzip stream" {
+    for kind in 0..3u64 {
+        let (p, small, plain) = (Packing { level: 1 }, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for size in [1u64, 5, 63, 64, 65, 255, 256, 257, 300, 1023, 1024, 1025, 4000, 0, 32767, 32768, 32769, 70000, 9] {
+            let part = sample(kind, size)
+            plain.push_bytes(part.view_of())
+            pack_part(mut p, part.view_of(), mut small)
+        }
+        pack_end(mut p, mut small)
+        assert unpacked(small)? == plain.view_of().to_vec()
+        if kind != 1 { assert small.len() * 4 < plain.len() }
+    }
+}
+test "every way a block can end is closed well" {
+    // Each size ends on another bit.
+    for level in [1u8, 4, 9] {
+        for size in 64..700u64 {
+            let (p, small, part) = (Packing { level }, std.bytes.Bytes.new(), sample(size % 2 * 2, size))
+            pack_part(mut p, part.view_of(), mut small)
+            pack_part(mut p, part.view_of(), mut small)
+            pack_end(mut p, mut small)
+            assert unpacked(small)?.len() == size * 2
+        }
+    }
+}
+test "an empty answer in parts is a gzip stream too" {
+    let (p, small) = (Packing { level: 1 }, std.bytes.Bytes.new())
+    pack_end(mut p, mut small)
+    assert unpacked(small)?.is_empty()
+}
+
+/// What the browser has got of a page in two parts after each of them, and what it's told about it.
+priv fn in_two(gzip: bool) -> (Option<str>, std.bytes.Bytes, std.bytes.Bytes) {
+    let (l, flight, first, both) = (plain_lines(), Reply { connection: 1, request: 1 }, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (o, late) = (Out.new(8), Out.new(8))
+    let job = o.job()
+    l.open(flight, sample(0, 3000), [job.clone()], [], false)
+    let head = http.ResponseHead.new(200)
+    head.headers.set("Content-Type", "text/html; charset=utf-8") ?? ()
+    let sent = parted(http.Outcome.Pull { head, flight: http.FlightId.new(0) }, Wish { gzip }, Compression {}, l, flight)
+    assert l.pull(flight, mut first) is .Wait
+    both.push_bytes(first.view_of())
+    // Nothing new, so nothing is sent.
+    let none = std.bytes.Bytes.new()
+    assert l.pull(flight, mut none) is .Wait && none.is_empty()
+    late.raw("<b>later</b>")
+    l.finish(flight, job, 7, move late)
+    assert l.pull(flight, mut both) is .Done
+    release_lines(move l)
+    let .Pull { head: told, .. } = move sent else { return (.None, first, both) }
+    assert told.headers.get("Vary") == .Some("Accept-Encoding")
+    (told.headers.get("Content-Encoding"), first, both)
+}
+test "a page in parts goes compressed, each part at once" {
+    let (_e, plain_first, plain) = in_two(false)
+    let (encoding, first, small) = in_two(true)
+    assert encoding == .Some("gzip") && unpacked(small)? == plain.view_of().to_vec()
+    assert std.text.from_utf8_lossy(plain.view_of()).contains("<b>later</b>")
+    // The first part can be read before the second comes.
+    let read: Vec<u8> = []
+    let _ = std.compress.deflate.inflate_prefix_into(first.view_of()[10..first.len()], std.compress.deflate.Options.default(), 32768, mut read) ?? .Complete { written: 0, consumed: 0 }
+    assert read == plain_first.view_of().to_vec() && first.len() * 4 < plain_first.len()
+}

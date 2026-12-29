@@ -1,0 +1,8 @@
+namespace cookiedemo
+
+pub fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict } {
+    // The key signs cookies, so a visitor can't make up the counter. A real app would keep one key
+    // instead of making a new one at every start.
+    let key = provide { std.sys.Random.Live } { clotweb.Key.generate()? }
+    provide { std.sys.Host, std.tasks.PoolTasks, clotweb.CookieKey.Is(key), cookiedemo.clotapp.Live } { clotweb.start(4790)? }
+}

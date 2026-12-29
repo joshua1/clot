@@ -1,0 +1,46 @@
+namespace openapidemo.users
+
+/// A person with an account.
+@derive(std.Json, openapi.JsonSchema)
+pub struct User { pub id: u64, pub name: str }
+
+@derive(std.Json, openapi.JsonSchema)
+pub struct CreateUser {
+    /// The name to show for the user.
+    pub name: str
+}
+
+// Deriving `JsonSchema` lets `Operation.query` document each field as a
+// query parameter. The doc comments become the parameter descriptions.
+#[query_params(error = bad_request)]
+@derive(openapi.JsonSchema)
+pub struct ListQuery {
+    /// The page to show, starting at 1.
+    pub page: Option<u32>
+}
+
+#[route(
+    GET,
+    with(openapi.Operation.new()
+        .summary("List users")
+        .query<ListQuery>()
+        .response_with<Json<Vec<User>>>(StatusCode.OK, "The users on the page."))
+)]
+fn list(query: ListQuery) -> Json<Vec<User>> {
+    let users: Vec<User> = match query.page ?? 1 {
+        1 => [User { id: 1, name: "Ada" }, User { id: 2, name: "Grace" }]
+        _ => []
+    }
+    Json(users)
+}
+
+#[route(
+    POST,
+    with(openapi.Operation.new()
+        .summary("Create a user")
+        .request<Json<CreateUser>>()
+        .response_with<Json<User>>(StatusCode.CREATED, "The new user."))
+)]
+fn create(Json(input): Json<CreateUser>) -> (StatusCode, Json<User>) {
+    (StatusCode.CREATED, Json(User { id: 3, name: input.name }))
+}

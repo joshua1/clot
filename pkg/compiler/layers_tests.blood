@@ -1,0 +1,71 @@
+namespace clotc
+
+priv const PASS: str = "(req: Request, next: Next) -> Response fails { Error } { next.run(req)? }\n"
+
+test "a boundary shows its content or its fallback" {
+    let (page, app) = both("#[component]\nfn risky() -> View fails { Error } { fail not_found() }\n#[page(\"/\")]\nfn home() -> View {\n    view! {\n        error_boundary(\n            fallback: |error| view! { <i>(error.message)</i> },\n            risky()\n        )\n    }\n}\n")
+    assert page.contains("let clot_h = clot_o.hold(")
+    assert page.contains("if clot_o.release(clot_h, std.mem.replace(mut clot_e, .None)) is .Some(error) {")
+    assert page.contains("clotweb.node(mut clot_o, error.message)")
+    // It fails no more, so the page doesn't either.
+    assert page.contains("fn home(mut clot_o: clotweb.Out) {")
+    assert app.contains("app.home(mut clot_o); }")
+    // What follows stays on its line.
+    assert page.split("\n")[8].contains("app.risky(mut clot_o)?")
+}
+test "content fails in the boundary of the component that shows it" {
+    let (page, app) = both("#[layout]\nfn frame(slot: Slot) -> View fails { Error } { view! { error_boundary(fallback: |error| { fail error }, (slot)) } }\n#[page(\"/\")]\nfn home() -> View fails { Error } { fail not_found() }\n")
+    assert page.contains("slot: (mut clotweb.Out) -> ()")
+    assert page.contains("slot(mut clot_o); clot_o.settle()?;")
+    assert app.contains("{ mut clot_o => try { app.home(mut clot_o)?; clotweb.either()?; } catch { clotweb.Error { status, message, headers } => clot_o.broke(")
+    // Also when it's handed on to another component that has the boundary.
+    let (through, _a) = both("#[component]\nfn guard(child: Child) -> View { view! { error_boundary(fallback: |error| view! { (error.message) }, (child)) } }\n#[component]\nfn card(child: Child) -> View { view! { guard((child)) } }\n")
+    assert through.contains("fn card(mut clot_o: clotweb.Out, child: (mut clotweb.Out) -> ())")
+}
+test "a fallback that may come late is written a second time" {
+    let (page, app) = both("#[component]\nfn slow() -> View fails { Error } { fail not_found() }\n#[page(\"/\")]\nfn home() -> View { view! { error_boundary(fallback: |why| view! { <i>(why.message)</i> }, suspense(fallback: view! { wait }, slow())) } }\n")
+    assert page.contains("clot_o.hold(") && page.contains(", .Some(0))")
+    assert page.contains("clot_fallback$$0(mut clot_o: clotweb.Out, move why: clotweb.Error)") || page.contains("clot_fallback0(mut clot_o: clotweb.Out, move why: clotweb.Error)")
+    assert app.contains("fn fallback(kind: u64, move error: clotweb.Error, mut clot_o: clotweb.Out, _l: view clotweb.Lines)")
+}
+test "layers go around what is below their address, the shortest first" {
+    let (page, app) = both("#[layer(\"/admin/users\")]\nfn inner$PASS#[layer(\"/admin\")]\nfn outer(req: Request, next: Next<User>) -> Response needs { Db } fails { Error } { provide { User.Is(1) } { next.run(req)? } }\n#[page(\"/admin/users/{id}\")]\nfn one(id: u64) -> View needs { User, Log } { view! { x } }\n#[page(\"/administrator\")]\nfn other() -> View { view! { y } }\n#[route(GET \"/admin\")]\nfn api() -> str { \"\" }\n")
+    assert page.contains("provide { User.Is(1) } { app.clotapp.clot_next1(next, req, mut clot_o)? }")
+    assert app.contains("0 => { return .Reply(app.clot_layer1(req, clotweb.Next { id: 0 }, mut clot_o)?) }")
+    assert app.contains("1 => { app.other(mut clot_o); }")
+    assert app.contains("0 => .Reply(app.clot_layer1(req, clotweb.Next { id: 5000000 }, mut clot_o)?)")
+    // The outer layer runs the inner one, which runs the page.
+    assert app.contains("0 => app.clot_layer0(req, clot_to, mut clot_o)?")
+    assert app.contains("0 => { clot_o.restart(); app.clot_page")
+    // What the layer gives isn't asked of the app.
+    assert app.contains("pub layer Live: clotweb.Pages needs { app.Db, app.Log } {")
+}
+test "what a layer gives is only there inside it" {
+    let (_p, app) = both("#[layer(\"/in\")]\nfn gate(req: Request, next: Next<User>) -> Response fails { Error } { provide { User.Is(1) } { next.run(req)? } }\n#[page(\"/in\")]\nfn a() -> View needs { User } { view! { x } }\n#[page(\"/out\")]\nfn b() -> View needs { User } { view! { x } }\n")
+    // The app would have to provide a user for `/out`, so `main` doesn't compile.
+    assert app.contains("pub layer Live: clotweb.Pages needs { app.User } {")
+}
+test "a not-found page is one for every address nothing else has" {
+    let (page, app) = both("not_found!(\"/admin\")\nnot_found!()\n#[page(\"/\")]\nfn home() -> View { view! { x } }\n")
+    assert !page.contains("not_found!")
+    assert app.contains("clotweb.Route { pattern: \"/admin/*clot_rest\", id: 0, any: true }")
+    assert app.contains("clotweb.Route { pattern: \"/*clot_rest\", id: 1, any: true }")
+    assert app.contains("clotweb.clot_missing(mut clot_o)?")
+}
+test "layers and boundaries used wrongly are explained" {
+    explained([
+        ("#[layer(\"/a\")]\nfn a(req: Request) -> Response { x }\n", "a layer takes what it goes around"),
+        ("#[layer(\"/a\")]\nfn a(req: Request, next: Next) { x }\n", "write `-> Response`"),
+        ("#[layer(\"a\")]\nfn a$PASS", "starts with `/`"),
+        ("#[layer(\"/a\")]\nfn a(next: Next) -> Response fails { Error } { next.run( )? }\n", "`next.run` takes the request"),
+        ("#[layer]\nfn a$PASS#[layer(\"/\")]\nfn b$PASS", "is already the layer at `/`"),
+        ("#[layer(\"/a\")]\nfn a(req: Request, next: Next<U>) -> Response fails { Error } { next.run(req)? }\n#[page(\"/a\")]\nfn p() -> View { view! { suspense(fallback: \"..\", c()) } }\n#[component]\nfn c() -> View needs { U } { view! { x } }\n", "rendered after the page is sent, when the layer is done"),
+        ("#[layer(\"/a\")]\nfn a(req: Request, next: Next<U>) -> Response fails { Error } { next.run(req)? }\n#[page(\"/a\")]\nfn p() -> View { view! { s() } }\n#[shard]\nfn s() -> View needs { U } { view! { x } }\n", "outside that layer"),
+        ("not_found!(\"admin\")\n", "write the address to cover"),
+        ("#[component]\nfn c() -> View { view! { error_boundary((x)) } }\n", "`error_boundary` starts with"),
+        ("#[component]\nfn c() -> View { view! { error_boundary(fallback: |e| view! { x }) } }\n", "nothing in it to watch over"),
+        ("#[component]\nfn c() -> View { view! { for x in [1] { error_boundary(fallback: |e| view! { x }, <p>break;</p> { break; }) } } }\n", "leave the `error_boundary` halfway"),
+        ("#[component]\nfn d() -> View fails { Error } { view! { x } }\n#[component]\nfn c(name: str) -> View { view! { error_boundary(fallback: |e| view! { (name) }, suspense(fallback: \"..\", d())) } }\n", "this fallback uses `name`"),
+        ("#[component]\nfn d(req: Request) -> View { view! { x } }\n#[component]\nfn c(req: Request) -> View { view! { suspense(fallback: \"..\", d(req: req)) } }\n", "when the request is over"),
+    ])
+}

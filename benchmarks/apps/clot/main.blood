@@ -1,0 +1,13 @@
+namespace harbor
+
+/// Harbor Market storefront built with clot.
+pub fn main() fails { BadData, std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let config = Config.from_env()?
+        let store = Store.load(config.data_dir)?
+        // One thread moves the bytes and the others render, so with a limit they all count. 0 is clot's default.
+        let workers = if config.threads == 0 { 0 } else { std.num.max(config.threads, 2) - 1 }
+        let compression = if config.compression { clotweb.Compression {} } else { clotweb.Compression.disable() }
+        provide { Shop.Of(store), harbor.clotapp.Live } { clotweb.start(3000, clotweb.Options { workers, region_workers: 1, compression })? }
+    }
+}

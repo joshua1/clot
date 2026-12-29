@@ -1,0 +1,12 @@
+namespace admin.theme
+
+@derive(http.Query)
+pub struct Toggle {
+    return_to: str,
+}
+
+#[route(POST)]
+pub fn toggle(Form(form): Form<Toggle>) needs { Cookies } fails { Error } {
+    admin.toggle_theme()
+    fail admin.common.see_back(form.return_to)
+}

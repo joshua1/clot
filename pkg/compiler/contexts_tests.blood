@@ -1,0 +1,108 @@
+namespace clotc
+
+priv fn made(src: str) -> (str, str) {
+    match compile([Source { path: "a.clot", text: "namespace app\n$src" }]) {
+        .Ok(files) => (files[0].text.clone(), files[1].text.clone())
+        .Err(problems) => ("${problems[0].line}:${problems[0].column} ${problems[0].message}", "")
+    }
+}
+priv fn says(cases: Vec<(str, str)>) {
+    for (src, want) in cases {
+        let (got, _app) = made(src)
+        if !got.contains(want) { dbg((src.clone(), got.clone())) }
+        assert got.contains(want)
+    }
+}
+priv const SHOP: str = "enum Section { Orders, Products }\nstruct Crumb { label: str }\n"
+
+test "the type a `with(...)` ends in is what it gives" {
+    for (text, want) in [
+        ("Section.Orders", "Section"), ("shop.admin.Section.Orders", "shop.admin.Section"), ("Crumb { label: \"a\" }", "Crumb"), ("Crumb.of(name)", "Crumb"),
+        ("{ let c = customer(id)?\n    Crumb { label: c.name } }", "Crumb"), ("{ let n = { Other {} }; Crumb.of(n)\n        .short() }", "Crumb"), ("{\n    let a = 1 // Crumb {}\n    Section.Orders // the last\n}", "Section"),
+        ("about()", "?"), ("if a { Section.Orders } else { Section.Products }", "?"), ("3", "?"), ("", "?"),
+    ] {
+        let got = ends_in(text, 0, text.len()) ?? .Some("failed")
+        if (got ?? "?") != want { dbg((text.clone(), got.clone())) }
+        assert (got ?? "?") == want
+    }
+}
+test "a page and its layouts give values, and the closest one comes first" {
+    let (own, whole) = made("$SHOP#[layout(\"/\", with(Section.Products), with(Metadata.new().title(context<Section>().label())))]\nfn shell(slot: Slot) -> View needs { Context<Section>, Db } { view! { metadata.tags() (slot) } }\n#[page(\"/o/{id}\", with(Section.Orders), with({ let c = find(id)?; Crumb { label: c } }))]\nfn order(id: u64) -> View needs { Context<Option<Crumb>>, Db } fails { Error } { let c = try_context::<Crumb>(cx); view! { x } }\n")
+    assert own.contains("pub fn clot_with0_shell(clot_req: http.Request) -> app.Section needs { Db } { let _ = clot_req; Section.Products }")
+    assert own.contains("pub fn clot_meta_shell(clot_req: http.Request) -> clotweb.Metadata needs { app.clotapp.ContextSection, Db } { let _ = clot_req; clotweb.Metadata.new().title(app.clotapp.ContextSection.closest().label()) }")
+    assert own.contains("pub fn clot_with1_order(clot_req: http.Request) -> app.Crumb needs { Db } fails { clotweb.Error } { let id: u64 = ")
+    assert own.contains("let c = app.clotapp.ContextCrumb.first(); ")
+    // The app isn't asked for them.
+    assert whole.contains("pub layer Live: clotweb.Pages needs { app.Db } {")
+    assert whole.contains("provide { app.clotapp.ContextCrumb.Of([clot_g0]), app.clotapp.ContextSection.Of([clot_g2, clot_g1]) } { clotweb.describe(")
+    assert whole.contains("pub service ContextCrumb {\n    fn all() -> Vec<app.Crumb>;")
+}
+test "types of one name in two places get two services" {
+    let files = compile([
+        Source { path: "a.clot", text: "namespace shop.a\n#[page(\"/a\", with(Kind.A))]\nfn a() -> View needs { Context<Kind> } { view! { (context<Kind>().text()) } }\n" },
+        Source { path: "b.clot", text: "namespace shop.b\n#[page(\"/b\", with(Kind.B))]\nfn b() -> View needs { Context<Kind> } { view! { (context<Kind>().text()) } }\n" },
+    ]).ok() ?? []
+    assert files[0].text.contains("shop.clotapp.ContextKind.closest()") && files[1].text.contains("shop.clotapp.ContextKind2.closest()")
+    assert files[2].text.contains("fn first() -> Option<shop.a.Kind>") && files[2].text.contains("fn first() -> Option<shop.b.Kind>")
+}
+test "what nothing gives, or can't be there, is said where it's asked for" {
+    let read = "needs { Context<Section> } { view! { (context<Section>().text()) } }"
+    says([
+        ("$SHOP#[page(\"/a\")]\nfn a() -> View $read\n", "4:1 `a` needs `Context<Section>`, but nothing gives one to the page `/a`"),
+        ("$SHOP#[component]\nfn mark() -> View $read\n#[page(\"/a\")]\nfn a() -> View needs { Context<Option<Section>> } { view! { mark() } }\n", "4:1 `mark` needs `Context<Section>`"),
+        ("$SHOP#[page(\"/a\", with(Section.Orders))]\nfn a() -> View { view! { (context<Section>().text()) } }\n", "says so: `needs { Context<Section> }`"),
+        ("$SHOP#[page(\"/a\", with(Section.Orders))]\nfn a() -> View needs { Context<Option<Section>> } { view! { (context<Section>().text()) } }\n", "says so: `needs { Context<Section> }`"),
+        ("$SHOP#[page(\"/a\", with(Section.Orders))]\nfn a() -> View { view! { (mark()) } }\nfn mark() -> str { try_context<Section>().text() }\n", "says so: `needs { Context<Option<Section>> }`"),
+        ("$SHOP#[shard]\nfn list() -> View $read\n#[page(\"/a\", with(Section.Orders))]\nfn a() -> View needs { Context<Section> } { view! { list() } }\n", "asks for a shard again without its page"),
+        ("$SHOP#[component]\nfn slow() -> View $read\n#[page(\"/a\", with(Section.Orders))]\nfn a() -> View { view! { suspense(fallback: view! { .. }, slow()) } }\n", "it's rendered after the page is sent"),
+        ("$SHOP#[procedure]\nfn act() needs { Context<Section> } {}\n", "which only pages have"),
+        ("$SHOP#[route(GET \"/r\")]\nfn r() -> str needs { Context<Option<Section>> } { \"\" }\n", "which only pages have"),
+        ("#[page(\"/a\", with(Metadata.new()), with(Metadata.new()))]\nfn a() -> View { view! { metadata.tags() } }\n", "write one `with(Metadata...)`"),
+        ("#[page(\"/a\")]\nfn a() -> View fails { Error } { fail rewrite(\"/b\").with(made()) }\n", "write what this hands on with its type"),
+    ])
+    // Where there is no page, there may be none.
+    let (_p, app) = made("$SHOP#[shard]\nfn list() -> View needs { Context<Option<Section>> } { view! { (try_context<Section>().text()) } }\n")
+    assert app.contains("0 => provide { app.clotapp.ContextSection.Of([]) } { app.clot_shard") || app.contains("=> provide { app.clotapp.ContextSection.Of([]) } { ")
+}
+test "a rewrite hands a value on by the name of its type" {
+    let (page, app) = made("@derive(std.Json)\nstruct Wrong { why: str }\n#[page(\"/a\")]\nfn a() -> View needs { Context<Option<Wrong>> } { let w = try_context<Wrong>(); view! { x } }\n#[route(POST \"/a\")]\nfn b(Form(f): Form<F>) -> str fails { Error } { fail rewrite(href!(a).with(\"x\", 1)).method(.Get).with(Wrong { why: f.a }) }\n")
+    assert page.contains(".method(.Get).with(\"app.Wrong\", Wrong { why: f.a })") && page.contains(".with(\"x\", 1)")
+    assert app.contains("app.clotapp.ContextWrong.Of(clotweb.before(clotweb.handed<app.Wrong>(req, \"app.Wrong\"), []))")
+}
+test "a memoized function is looked up before it runs, once for each request" {
+    let (page, app) = made("/// Finds one.\n#[memoize]\npub fn user(id: u64, kind: Kind) -> Option<User> needs { Db, Memo } fails { Error } { Db.user(id)? }\n#[memoize]\nfn now() -> u64 needs { Memo } { 1 }\n#[component]\nfn late(id: u64) -> View needs { Db, Memo } fails { Error } { let _ = user(id, .A)?; view! { x } }\n#[page(\"/\")]\nfn home() -> View needs { Db, Memo, Cookies } fails { Error } { view! { suspense(fallback: view! { .. }, late(id: 1)) } }\n")
+    assert page.contains("/// Finds one.\n///\npub fn user(id: u64, kind: Kind) -> Option<User> needs { Db, app.clotapp.Memo } fails { clotweb.Error } { if app.clotapp.Memo.find_0((id.clone(), kind.clone())) is .Some(clot_v) { return clot_v }; let clot_v = clot_fresh_user(id, kind)?; app.clotapp.Memo.keep_0((id.clone(), kind.clone()), clot_v); clot_v } fn clot_fresh_user(id: u64, kind: Kind) -> Option<User> needs { Db, app.clotapp.Memo } fails { clotweb.Error } { Db.user(id)? }")
+    assert page.contains("if app.clotapp.Memo.find_1(true) is .Some(clot_v) { return clot_v }; let clot_v = clot_fresh_now(); ")
+    assert app.contains("fn find_0(key: (u64, app.Kind)) -> Option<Option<app.User>>;")
+    assert app.contains("provide { app.clotapp.Memo.Fresh, clotweb.Cookies.Of(req) } {")
+    // What comes later keeps things for itself, and the app provides none of it.
+    assert app.contains("mut clot_o: clotweb.Out, _l: view clotweb.Lines) -> Option<clotweb.Error> {\n        let _ = args\n        provide { app.clotapp.Memo.Fresh } {")
+    assert app.contains("pub layer Live: clotweb.Pages needs { app.Db, std.sys.Random } {")
+    says([
+        ("#[memoize]\nfn a(id: u64) -> u64 needs { Db } { id }\n", "so write `needs { Db, Memo }`"),
+        ("#[memoize]\nfn a(id: f64) -> u64 needs { Memo } { 1 }\n", "`id` has to be plain data"),
+        ("#[memoize]\nfn a(req: Request) -> u64 needs { Memo } { 1 }\n", "`req` has to be plain data"),
+        ("#[memoize]\nfn a() needs { Memo } {}\n", "there is nothing to keep"),
+    ])
+}
+test "the locale goes along with what is rendered later" {
+    let layer = "#[layer(\"/\")]\nfn speak(req: Request, next: Next<l10n.Here>) -> Response fails { Error } { provide { l10n.In(locale_of(req)) } { next.run(req)? } }\n"
+    let (page, app) = made("$layer#[component]\nfn slow(n: u64) -> View needs { l10n.Here } { view! { x } }\n#[component]\nfn bare() -> View needs { l10n.Here } { view! { x } }\n#[component]\nfn clock() -> View needs { l10n.Here } { live! { emit! { x } } }\n#[page(\"/\")]\nfn home() -> View needs { l10n.Here } { view! { suspense(fallback: view! { .. }, slow(n: 1)) suspense(fallback: view! { .. }, bare()) clock() } }\n")
+    assert page.contains("n: 1, clot_locale: l10n.locale(), })") && page.contains(" { clot_locale: l10n.locale(), })")
+    assert page.contains("{ pub n: u64, pub clot_locale: l10n.Locale }") && page.contains("{ pub clot_locale: l10n.Locale }")
+    assert app.contains("provide { l10n.In(a.clot_locale) } { app.slow(mut clot_o, a.n) }") && app.contains("provide { l10n.In(a.clot_locale) } { app.clock(mut clot_o) }")
+    assert app.contains("pub layer Live: clotweb.Pages needs { clotweb.Stacks } {")
+}
+test "a type of another namespace is given by its whole name" {
+    let frame = "namespace app\npub enum Section { Orders, Tea }\n#[layout(\"/\")]\nfn shell(slot: Slot) -> View needs { Context<Section> } { let s = context<Section>(); view! { (slot) } }\n"
+    for (given, want) in [
+        ("app.Section.Orders", ""),
+        ("Section.Orders", "`shell` needs `app.Section`, but the page `/orders` is given `app.orders.Section`. Write the whole name there: `with(app.Section...)`"),
+        ("Crumb {}", "`shell` needs `Context<Section>`, but nothing gives one to the page `/orders`. Write `with(Section...)` on the page or on a layout around it, or ask for `Context<Option<Section>>`"),
+    ] {
+        let page = "namespace app.orders\nstruct Crumb {}\n#[page(\"/orders\", with($given))]\nfn orders() -> View { view! { x } }\n"
+        let got = match compile([Source { path: "a.clot", text: frame.clone() }, Source { path: "b.clot", text: page }]) { .Ok(_) => "", .Err(problems) => problems[0].message.clone() }
+        if got != want { dbg(got.clone()) }
+        assert got == want
+    }
+}

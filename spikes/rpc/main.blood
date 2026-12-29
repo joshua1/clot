@@ -1,0 +1,42 @@
+namespace app
+
+@derive(std.Json, rpc.Type)
+struct Double { value: i64 }
+pub const DOUBLE: rpc.Proc<Double, i64> = rpc.query("double", "Doubles a number.")
+
+pub layer Api: rpc.App {
+    fn routes(mut r: rpc.Router, _req: http.Request) fails { rpc.Error } {
+        r.on(DOUBLE) { input => input.value * 2 }?
+    }
+}
+
+const PAGE: u32 = 1000
+
+/// Pages first; every other route belongs to the exchange underneath.
+pub layer Pages: http.Exchange needs { http.Exchange } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", PAGE)?
+        http.Exchange.routes(mut b)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if req.route_id == PAGE { return http.Outcome.Reply(http.Response.text(200, "<h1>page</h1>").with_content_type("text/html")) }
+        http.Exchange.handle(meta, mut req, body)
+    }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { http.Exchange.pull(meta, flight, mut out) }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Api, rpc.Observer.Stderr, rpc.Http } {
+        provide { Pages } { rpc.serve(4733)? }
+    }
+}
+
+test "a page and a typed call share one server" {
+    provide { Api, rpc.Observer.Noop, rpc.Http } {
+        provide { Pages, rpc.Call.Loopback } {
+            let n = rpc.Client.new("http://local").call(DOUBLE, Double { value: 21 })?
+            assert n == 42
+        }
+    }
+}

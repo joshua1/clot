@@ -1,0 +1,21 @@
+namespace maildemo
+
+priv fn form(text: str) -> http.TestReq { http.TestReq.post("/send").header("Content-Type", "application/x-www-form-urlencoded").body_text(text) }
+
+test "the form sends one mail, with the picture and the text file in it" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, mail.MemoryTransport, maildemo.clotapp.Live } {
+        let answer = clotweb.ask(form("name=Ada+Lovelace&address=ada%40example.com"))
+        assert answer.status.to_u64() == 303 && (answer.header("Location") ?? "") == "/sent"
+        let sent = mail.Sent.all()
+        assert sent.len() == 1
+        let one = sent[0]
+        assert one.subject() == "Welcome, Ada Lovelace!" && one.recipients() == ["ada@example.com"] && one.message_id().is_some()
+        assert one.attachments().len() == 2 && one.formatted().contains("Content-ID: <ferris>")
+        assert (one.html() ?? "").contains("<img src=\"cid:ferris\"") && (one.text() ?? "").contains("Welcome, Ada Lovelace!")
+    }
+}
+test "an address that isn't one sends nothing" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, mail.MemoryTransport, maildemo.clotapp.Live } {
+        assert clotweb.ask(form("name=Ada&address=ada")).status.to_u64() == 500 && mail.Sent.all().is_empty()
+    }
+}

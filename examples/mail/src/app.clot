@@ -1,0 +1,58 @@
+namespace maildemo
+
+module_router!()
+
+pub const OUTBOX: str = "outbox"
+
+#[layout]
+fn root(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>
+                <title>"Mail"</title>
+                dev.script()
+            </head>
+            <body>(slot)</body>
+        </html>
+    }
+}
+
+#[page]
+fn home() -> View {
+    view! {
+        <h1>"Send a welcome mail"</h1>
+
+        <form method="POST" action=(href!(maildemo.send.send_welcome))>
+            <input name="name" placeholder="Name" required="true">
+            <input type="email" name="address" placeholder="Address" required="true">
+            <button>"send"</button>
+        </form>
+
+        <p>"Nothing leaves the machine: the mail is written to a file."</p>
+        <a href=(href!(maildemo.sent.sent))>"Outbox"</a>
+    }
+}
+
+@derive(http.Query)
+pub struct Recipient {
+    pub name: str
+    pub address: str
+}
+
+pub const FERRIS: Vec<u8> = include_bytes!("./ferris.png")
+
+pub const GETTING_STARTED: str = """
+    1. Start the dev server with `clot dev`.
+    2. Open http://localhost:4940.
+    3. Read the guides in clot's README.
+
+    """
+
+pub fn outbox() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The directory does not exist until the first message is sent.
+    if !std.sys.Fs.exists(OUTBOX)? { return [] }
+    let files = std.sys.Fs.list(OUTBOX)?.map { entry => entry.name.clone() }
+    files.sort()
+    files
+}

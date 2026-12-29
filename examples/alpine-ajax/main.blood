@@ -1,0 +1,5 @@
+namespace alpinedemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, alpinedemo.Counter.FromZero, alpinedemo.clotapp.Live } { clotweb.start(4910)? }
+}

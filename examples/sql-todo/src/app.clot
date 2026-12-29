@@ -1,0 +1,82 @@
+namespace sqltodo
+
+module_router!()
+
+@derive(sql.Row)
+pub struct Todo {
+    pub id: i64,
+    pub title: str,
+    pub done: bool,
+}
+
+#[layout]
+fn root(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>
+                <title>"Toasty Todos"</title>
+                dev.script()
+            </head>
+            <body>(slot)</body>
+        </html>
+    }
+}
+
+#[page]
+fn home() -> View needs { sql.Db } fails { sql.Error } {
+    view! {
+        <h1>"Toasty Todos"</h1>
+
+        <form method="post" action=(href!(todos.create))>
+            <input type="text" name="title" placeholder="What needs doing?" required="">
+            <button type="submit">"Add"</button>
+        </form>
+
+        // A `view!` body can run statements, including a query.
+        let todos = sql"SELECT id, title, done FROM todos ORDER BY id".query_as<Todo>()?
+
+        if todos.is_empty() {
+            <p>"All done!"</p>
+        } else {
+            <ul
+                style="list-style: none; padding: 0; display: flex; \
+                    flex-direction: column; gap: 0.375em;"
+            >
+                for todo in todos {
+                    <li style="display: flex; align-items: center; gap: 0.5em;">
+                        toggle_checkbox(todo: todo)
+
+                        if todo.done {
+                            <s>(todo.title)</s>
+                        } else {
+                            (todo.title)
+                        }
+
+                        delete_button(todo: todo)
+                    </li>
+                }
+            </ul>
+        }
+    }
+}
+
+// --- Components -------------------------------------------------------------
+
+#[component]
+fn toggle_checkbox(todo: Todo) -> View {
+    view! {
+        <form method="post" action=(href!(todos.id.toggle.toggle, todo_id: todo.id))>
+            <input type="checkbox" checked=(todo.done) onchange="this.form.submit()">
+        </form>
+    }
+}
+
+#[component]
+fn delete_button(todo: Todo) -> View {
+    view! {
+        <form method="post" action=(href!(todos.id.delete.delete, todo_id: todo.id))>
+            <button type="submit">"delete"</button>
+        </form>
+    }
+}

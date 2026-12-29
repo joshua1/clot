@@ -1,0 +1,156 @@
+namespace fluent
+
+// Messages packed into one text, which goes into the app as a constant and is read where it stands. Counts and
+// lengths are numbers in base 64 with the digits '0' to 'o', and lengths are in bytes.
+//
+// all of it   locales(2)  then for each: tag(text), form(text), parents(1) x number(2), table length(4);
+//             then each table
+// table       entries(3)  then the place(4) of each entry after these, in the order of their names;
+//             then for each entry its name(text) and pattern
+// pattern     elements(2) then for each: `T` length(3) words, or `{` expression
+// expression  `S` length(3) text · `N` number(text) · `V` variable(text) · `M` message(text) · `P` expression
+//             `K` term(text) named · `F` function(text) arguments(1) x expression, named
+//             `Q` selector, variants(2), the default one(2), then for each: `=` or `#` for a number, key(text),
+//             length(4), pattern
+// named       arguments(1) x name(text) expression
+// text        length(2) and the text
+//
+// `search.placeholder` is the name of an attribute, and `-brand` of a term.
+
+/// A number in base 64 with `wide` digits.
+pub fn push_number(mut out: str, n: u64, wide: u64) {
+    let i = wide
+    while i > 0 {
+        i -= 1
+        let digit = n
+        for _ in 0..i { digit = digit / 64 }
+        out.push([(digit % 64 + 48).to_u8()].to_vec().to_str() ?? "")
+    }
+}
+/// The number that `push_number` wrote at `at`.
+pub fn number_at(text: str, at: u64, wide: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..at + wide { n = n * 64 + text.byte(i).to_u64() - 48 }
+    n
+}
+priv fn push_text(mut out: str, s: str) { push_number(mut out, s.len(), 2); out.push(s) }
+
+/// The messages of a locale: its files, one after the other. If a name is there twice, the first one counts.
+pub struct Locale { pub tag: Tag, pub files: Vec<File> }
+/// A name that two files, or two places of one file, define: the name and the numbers of the files.
+pub struct Twice { pub name: str, pub first: u64, pub second: u64 }
+pub fn Locale.twice(l: Locale) -> Vec<Twice> {
+    let seen: Map<str, u64> = Map.new()
+    let out: Vec<Twice> = []
+    for i in 0..l.files.len() {
+        for e in l.files[i].entries { if seen.lookup(e.name) is .Some(first) { out.push(Twice { name: e.name.clone(), first, second: i }) } else { seen.insert(e.name.clone(), i) } }
+    }
+    out
+}
+/// The name a locale is found by. Two tags with the same one are the same locale, as `zh` and `zh-Hans` are.
+pub fn Tag.form(t: Tag) -> str { let all = t.canonical().chain(); if all.is_empty() { "und" } else { all[0].clone() } }
+/// The locales, of those with the names `forms`, to look in for `t`: the nearest one first.
+pub fn Tag.found_in(t: Tag, forms: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for step in t.canonical().chain() { for i in 0..forms.len() { if forms[i] == step { out.push(i) } } }
+    out
+}
+
+/// Packs the messages of all locales.
+pub fn pack(locales: Vec<Locale>) -> str {
+    let forms: Vec<str> = []
+    let tables: Vec<str> = []
+    for l in locales { forms.push(l.tag.form()); tables.push(table(l.files)) }
+    let out = ""
+    push_number(mut out, locales.len(), 2)
+    for i in 0..locales.len() {
+        push_text(mut out, "${locales[i].tag}")
+        push_text(mut out, forms[i])
+        let near = locales[i].tag.found_in(forms)
+        push_number(mut out, near.len() - 1, 1)
+        for k in 1..near.len() { push_number(mut out, near[k], 2) }
+        push_number(mut out, tables[i].len(), 4)
+    }
+    for t in tables { out.push(t) }
+    out
+}
+priv fn table(files: Vec<File>) -> str {
+    let seen: Set<str> = Set.new()
+    let all: Vec<(str, str)> = []
+    for f in files {
+        for e in f.entries {
+            if !seen.insert(e.name.clone()) { continue }
+            if e.value is .Some(v) { all.push((e.name.clone(), packed(v))) }
+            for a in e.attributes {
+                let name = "${e.name}.${a.name}"
+                if seen.insert(name.clone()) { all.push((name, packed(a.value))) }
+            }
+        }
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out = ""
+    let rest = ""
+    push_number(mut out, all.len(), 3)
+    for x in all { push_number(mut out, rest.len(), 4); push_text(mut rest, x.0); rest.push(x.1) }
+    out.push(rest)
+    out
+}
+priv fn packed(elements: Vec<Element>) -> str {
+    let n: u64 = 0
+    let body = ""
+    for e in elements {
+        match e {
+            .Place { value } => { body.push("{"); push_expression(mut body, value); n += 1 }
+            .Words { text } => {
+                // Longer words than three digits can say go on in another piece.
+                let at: u64 = 0
+                while at < text.len() {
+                    let end = text.floor_char_boundary(std.num.min(at + 200000, text.len()))
+                    body.push("T")
+                    push_number(mut body, end - at, 3)
+                    body.push(text[at..end])
+                    n += 1
+                    at = end
+                }
+            }
+        }
+    }
+    let out = ""
+    push_number(mut out, n, 2)
+    out.push(body)
+    out
+}
+priv fn key(name: str, attribute: Option<str>) -> str { if attribute is .Some(a) { "$name.$a" } else { name.clone() } }
+priv fn push_named(mut out: str, named: Vec<Named>) { push_number(mut out, named.len(), 1); for n in named { push_text(mut out, n.name); push_expression(mut out, n.value) } }
+priv fn push_expression(mut out: str, e: Expression) {
+    match e {
+        .Text { value } => { out.push("S"); push_number(mut out, value.len(), 3); out.push(value) }
+        .Number { value } => { out.push("N"); push_text(mut out, value) }
+        .Variable { name, .. } => { out.push("V"); push_text(mut out, name) }
+        .Message { name, attribute, .. } => { out.push("M"); push_text(mut out, key(name, attribute)) }
+        .Term { name, attribute, named, .. } => { out.push("K"); push_text(mut out, "-${key(name, attribute)}"); push_named(mut out, named) }
+        .Function { name, arguments, named, .. } => {
+            out.push("F")
+            push_text(mut out, name)
+            push_number(mut out, arguments.len(), 1)
+            for a in arguments { push_expression(mut out, a) }
+            push_named(mut out, named)
+        }
+        .Nested { inner } => { out.push("P"); push_expression(mut out, inner) }
+        .Select { selector, variants } => {
+            out.push("Q")
+            push_expression(mut out, selector)
+            push_number(mut out, variants.len(), 2)
+            let usual: u64 = 0
+            for i in 0..variants.len() { if variants[i].default { usual = i } }
+            push_number(mut out, usual, 2)
+            for v in variants {
+                out.push(if v.number { "#" } else { "=" })
+                push_text(mut out, v.key)
+                let value = packed(v.value)
+                push_number(mut out, value.len(), 4)
+                out.push(value)
+            }
+        }
+    }
+}

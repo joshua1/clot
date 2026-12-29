@@ -1,0 +1,104 @@
+namespace clotc
+
+priv const TICK: str = "#[component]\nfn tick(n: u64) -> View needs { Log } { live! { emit! { <b>(n)</b> } } }\n"
+
+test "a function with a `live!` is called through one that has a live thread" {
+    let (page, app) = both("$TICK#[component]\nfn card() -> View needs { Log } { view! { <i>tick(n: 3)</i> } }\n#[page(\"/\")]\nfn home() -> View needs { Log } { view! { card() } }\n#[page(\"/plain\")]\nfn plain() -> View { view! { x } }\n")
+    assert page.contains("fn tick(mut clot_o: clotweb.Out, n: u64) needs { Log, clotweb.Streams } {  let clot_live = clotweb.Live.here(mut clot_o);  if true { let clot_v = { let clot_o = clot_live.inside(clot_o); clot_o.raw(\"<b>\"); clotweb.node(mut clot_o, n); clot_o.raw(\"</b>\"); clot_o }; if !clot_live.emit(mut clot_o, move clot_v) { return } }   }")
+    assert page.contains("needs { Log, clotweb.Streams } {\n    if clotweb.live(mut clot_o, 5, std.json.encode(ClotArgs5 { n: n.clone(), }), .None) { return }\n    tick(mut clot_o, n)\n}")
+    assert page.contains("pub struct ClotArgs5 { pub n: u64 }")
+    // Each use is a place of its own, and whatever uses it asks for the service too.
+    assert page.contains("let clot_s = clot_o.enter(") && page.contains("app.clot_live5(mut clot_o, 3); clot_o.leave(clot_s); ")
+    assert page.contains("fn card(mut clot_o: clotweb.Out) needs { Log, clotweb.Streams } {") && page.contains("fn home(mut clot_o: clotweb.Out) needs { Log, clotweb.Streams } {")
+    assert page.contains("fn plain(mut clot_o: clotweb.Out) {")
+    // The app's layer provides that service, so nobody has to ask the app for it.
+    assert app.contains("pub layer Live: clotweb.Pages needs { app.Log, clotweb.Stacks } {") && app.contains("fn has_live() -> bool { true }")
+    assert app.contains("5 => { let a = std.json.decode<app.ClotArgs5>(args)?; app.tick(mut clot_o, a.n); }")
+    assert app.contains("mut clot_o: clotweb.Out, l: view clotweb.Lines) -> clotweb.Answer {\n        provide { clotweb.Streams.Of(l, .None) } {")
+    assert app.contains("provide { clotweb.Streams.Of(l, .Some(run)) } {")
+}
+test "an app where nothing stays open is compiled as if there were none" {
+    let (page, app) = both("#[page(\"/\")]\nfn home() -> View { view! { x } } // live! { emit! { } }\n")
+    assert !page.contains("Streams") && !page.contains("clot_live")
+    assert !app.contains("Streams") && !app.contains("has_live") && app.contains("_l: view clotweb.Lines")
+}
+test "what follows a `live!` in its view is written before its code runs" {
+    let (page, _app) = both("#[page(\"/\")]\nfn home() -> View {\n    let n = 1u64\n    view! {\n        <main>\n            (live! {\n                emit! { a }\n                pause(std.time.seconds(1))\n                emit! { (n) }?\n            })\n            <hr>\n        </main>\n    }\n}\n")
+    assert page.contains("clot_o.raw(\"<main>\"); let clot_live = clotweb.Live.here(mut clot_o); for clot_t in 0..2 { if clot_t == 1 { \n")
+    assert page.contains("                if !clotweb.pause(std.time.seconds(1)) { return }\n")
+    assert page.contains(" } else { ") && page.contains("clot_o.raw(\"<hr></main>\"); } }; ")
+    // The lines are where they were.
+    let lines = page.lines()
+    assert lines[8].contains("clotweb.pause(") && lines[9].contains("clotweb.node(mut clot_o, n)")
+}
+test "a failing `emit!` can be caught" {
+    let (page, _app) = both("#[component]\nfn slow() -> View fails { Error, Odd } { fail not_found() }\n#[page(\"/\")]\nfn home() -> View {\n    view! {\n        (live! {\n            emit! { slow() } catch {\n                error => emit! { (error.message) }\n            }\n        })\n    }\n}\n")
+    assert page.contains("if true { let clot_c: Option<clotweb.Error> = try { let clot_v = { let clot_o = clot_live.inside(clot_o); try { app.slow(mut clot_o)? } catch {")
+    assert page.contains("if clot_c is .Some(clot_x) { match clot_x { \n                error => if true { let clot_v =")
+    // Nothing follows it, so its code needs no block of its own.
+    assert !page.contains("clot_t")
+}
+test "a page with a `live!` reads its request again on the live thread" {
+    let (page, app) = both("#[page(\"/items/{id}\")]\nfn item(id: u64) -> View needs { Items } { view! { (live! { emit! { (id) } }) } }\n")
+    assert page.contains("pub fn clot_live5(mut clot_o: clotweb.Out, clot_req: http.Request) needs { Items, clotweb.Streams } fails { clotweb.Error } {\n    if clotweb.live(mut clot_o, 5, \"\", .Some(clot_req.clone())) { return }\n    clot_page5(mut clot_o, clot_req)?\n}")
+    assert app.contains("0 => { app.clot_live5(mut clot_o, req)?; }")
+    assert app.contains("5 => { let clot_req = req.clone() ?? fail clotweb.internal_server_error(); app.clot_page5(mut clot_o, clot_req)?; }")
+}
+test "a shard with a `live!` is one both times" {
+    let (page, app) = both("#[shard]\nfn feed(topic: str, seen: Signal<u64>) -> View { live! { emit! { (topic) } } }\n#[page(\"/\")]\nfn home() -> View { let seen = signal(0u64); view! { feed(topic: \"a\", seen: $$(seen)) } }\n")
+    assert page.contains("pub struct ClotArgs5 { pub topic: str, pub seen: clotweb.Signal<u64> }")
+    assert page.contains("    clot_live5(mut clot_o, topic, seen)\n}") && page.contains("app.clot_live5(mut clot_o, clot_topic, seen); clotweb.close_shard(")
+    assert app.contains("5 => app.clot_shard5(mut clot_o, args)?")
+}
+test "`connected()` has the page or shard around it open a connection" {
+    let (page, _app) = both("#[component]\nfn status() -> View { let on = connected(); view! { if on { on } else { off } } }\n#[component]\nfn quiet(s: Socket) -> View { let a = s.connected(); view! { (connected_untracked()) (a) } }\n")
+    assert page.contains("fn status(mut clot_o: clotweb.Out) { clotweb.connects(mut clot_o);  let on = clot_o.is_connected();")
+    assert page.contains("fn quiet(mut clot_o: clotweb.Out, s: Socket) {  let a = s.connected();") && page.contains("clotweb.node(mut clot_o, clot_o.is_connected());")
+    assert page.split("clotweb.connects(").len() == 2
+}
+test "routes stream events and take WebSockets" {
+    let (page, app) = both("#[route(GET \"/ticks\")]\nfn ticks(req: Request, sse: Sse) -> Response fails { Error } { let from = last_event_id(req); sse.stream() { mut e => e.send(SseEvent.new().data(from ?? \"\"))? }? }\n#[route(GET \"/echo\", with(WebSocketUpgrade.protocols([\"chat\", \"echo\"])))]\nfn echo(upgrade: WebSocketUpgrade) -> Response { upgrade.on_upgrade() { mut s => s.close() } }\n#[route(GET \"/any\")]\nfn any(upgrade: WebSocketUpgrade) -> Response { upgrade.on_upgrade() { mut s => s.close() } }\n#[route(GET \"/no\")]\nfn no() -> str { \"\" }\n")
+    assert page.contains("fn ticks(req: http.Request, move sse: clotweb.Sse) -> http.Response needs { clotweb.Streams } fails { clotweb.Error } {  let from = clotweb.last_event_id(req);")
+    assert page.contains("    let clot_a1: clotweb.Sse = clotweb.Sse.here()\n    clotweb.respond(ticks(clot_req, move clot_a1)?)")
+    assert page.contains("pub fn clot_route1(_clot_req: http.Request) -> http.Response needs { clotweb.Streams } fails { clotweb.Error } {\n    let clot_a0: clotweb.WebSocketUpgrade = clotweb.WebSocketUpgrade.here()\n")
+    assert app.contains("pattern: \"/ticks\", keeps: .Events }") && app.contains("pattern: \"/echo\", keeps: .Socket { protocols: [\"chat\", \"echo\"] } }") && app.contains("pattern: \"/any\", keeps: .Socket { protocols: [] } }") && app.contains("pattern: \"/no\" }")
+    assert app.contains("l: view clotweb.Lines, run: Option<clotweb.RunId>) -> clotweb.Answer {\n        provide { clotweb.Streams.Of(l, run) } {")
+    assert app.contains("fn has_live() -> bool { true }") && !app.contains("fn live(")
+}
+test "cookies, layers and suspense go together with what stays open" {
+    let (page, app) = both("#[layer(\"/\")]\nfn log(req: Request, next: Next) -> Response needs { Cookies } fails { Error } { next.run(req)? }\n$TICK#[component]\nfn late() -> View needs { Log } { view! { tick(n: 1) } }\n#[page(\"/\")]\nfn home() -> View needs { Log } { view! { error_boundary(fallback: |e| view! { (e.message) tick(n: 2) }, suspense(fallback: view! { .. }, late())) } }\n#[procedure]\nfn save() {}\n")
+    assert page.contains("fn log(req: http.Request, next: clotweb.Next, mut clot_o: clotweb.Out) -> http.Response needs { clotweb.Cookies, app.Log, clotweb.Streams }")
+    assert app.contains("provide { clotweb.Streams.Of(l, .None), clotweb.Cookies.Of(req) } { clotweb.with_cookies(clot_answer_page(id, req, mut clot_o), mut clot_o, false) }")
+    // A procedure in the same layer needs it as well.
+    assert app.contains("fn procedure(id: u64, args: clotweb.Sent, req: http.Request, mut clot_o: clotweb.Out, l: view clotweb.Lines)")
+    assert app.contains("fn part(kind: u64, args: str, mut clot_o: clotweb.Out, l: view clotweb.Lines) -> Option<clotweb.Error> {\n        let _ = args\n        provide { clotweb.Streams.Of(l, .None) } {")
+    assert app.contains("mut clot_o: clotweb.Out, l: view clotweb.Lines) -> Option<clotweb.Error> {\n        provide { clotweb.Streams.Of(l, .None) } {\n        try {\n            match kind {\n            0 => try { app.clot_fallback0(") || app.contains("0 => app.clot_fallback0(mut clot_o, move error)?")
+    assert app.contains("needs { app.Log, std.sys.Random, clotweb.Stacks } {")
+}
+test "what a `live!` can't do is explained" {
+    let page = "#[page(\"/\")]\nfn home() -> View"
+    explained([
+        ("$page { view! { for x in [1] { (live! { emit! { a } }) } } }\n", "in a component of its own"),
+        ("$page { view! { if true { (live! { emit! { a } }) } } }\n", "in a component of its own"),
+        ("$page { let v = live! { emit! { a } }; view! { (v) } }\n", "in a component of its own"),
+        ("$page { let v = view! { (live! { emit! { a } }) }; view! { (v) } }\n", "in a component of its own"),
+        ("#[component]\nfn card(child: Child) -> View { view! { (child) } }\n$page { view! { card((live! { emit! { a } })) } }\n", "in a component of its own"),
+        ("$page { view! { (live! { emit! { a } }) (live! { emit! { b } }) } }\n", "one `live!` at most"),
+        ("$page { view! { <p>let x = 1u64; (live! { emit! { (x) } }) </p> } }\n", "Move it above the element"),
+        ("$page { live! { let x = 1 } }\n", "never shows anything"),
+        ("$page { view! { x } }\nfn f() { emit! { a } }\n", "only works in the code of one"),
+        ("$page { pause(std.time.seconds(1)); view! { x } }\n", "waits in the code of a `live!`"),
+        ("$page { live! { let s = signal(1); emit! { (s.get()) } } }\n", "write it in the `emit!`"),
+        ("fn pause() {}\n", "a name of clot's own"),
+        ("#[layout]\nfn all(slot: Slot) -> View { view! { (slot) (live! { emit! { a } }) } }\n", "wait for all of it"),
+        ("#[component]\nfn card(child: Child) -> View { view! { (child) (live! { emit! { a } }) } }\n", "only plain data can wait"),
+        ("$page needs { Cookies } { live! { emit! { a } } }\n", "no cookie can be set any more"),
+        ("#[layer(\"/\")]\nfn who(req: Request, next: Next<User>) -> Response fails { Error } { next.run(req)? }\n$page needs { User } { live! { emit! { a } } }\n", "when the layer is done"),
+        ("#[component]\nfn tick() -> View { live! { emit! { a } } }\n$page { view! { for x in [1] { tick() } } }\n", "needs a key"),
+        ("#[component]\nfn tick() -> View { live! { emit! { a } } }\n#[route(GET \"/a\")]\nfn a() -> View { view! { tick() } }\n", "sent whole"),
+        ("#[page(\"/\")]\nfn a(sse: Sse) -> View { view! { x } }\n", "only an `#[route]`"),
+        ("#[route(POST \"/a\")]\nfn a(up: WebSocketUpgrade) -> Response { up.on_upgrade() { mut _s => } }\n", "with GET"),
+        ("#[route(GET \"/a\", with(WebSocketUpgrade.protocols([\"x\"])))]\nfn a() -> str { \"\" }\n", "subprotocols are for"),
+        ("#[route(GET \"/a\")]\nfn a(sse: Sse, up: WebSocketUpgrade) -> Response { sse.stream() { mut _e => } }\n", "or takes a WebSocket"),
+    ])
+}

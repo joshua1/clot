@@ -1,0 +1,85 @@
+namespace admin
+
+@derive(sql.Row, Eq)
+pub struct Customer {
+    pub id: u64,
+    pub name: str,
+    pub email: str,
+    pub city: str,
+    pub joined_at: Moment,
+    /// All orders, also those cancelled and refunded.
+    pub orders: u64,
+    /// What they spent, without orders that were cancelled or refunded.
+    pub spent: Money,
+}
+
+/// The columns of a [[Customer]]. The orders are counted here, so a list needs one query instead of one for each.
+fn customers() -> sql.Query { sql.frag("""
+    SELECT c.id, c.name, c.email, c.city, c.joined_at,
+        (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) AS orders,
+        (SELECT COALESCE(SUM(o.total), 0) FROM orders o WHERE o.customer_id = c.id AND o.status NOT IN ('cancelled', 'refunded')) AS spent
+    FROM customers c
+    """) }
+
+pub fn Customer.find(id: u64) -> Option<Customer> needs { sql.Db } fails { sql.Error } {
+    sql"${customers()} WHERE c.id = $id".query_opt<Customer>()?
+}
+
+/// What a customer spent.
+@derive(Copy, Eq, Show)
+pub struct Spending {
+    /// Counts all orders, also those cancelled and refunded.
+    pub orders: u64,
+    /// The total, without orders that were cancelled or refunded.
+    pub spent: Money,
+    /// How many orders are in `spent`.
+    priv kept: i64,
+}
+pub fn Spending.of(orders: Vec<Order>) -> Spending {
+    let out = Spending { orders: orders.len(), spent: Money { cents: 0 }, kept: 0 }
+    for order in orders { if !order.status.is_reversal() { out.spent.cents += order.total.cents; out.kept += 1 } }
+    out
+}
+/// What an order costs on average, without those cancelled and refunded. `None` when none is left.
+pub fn Spending.average_order(s: Spending) -> Option<Money> { if s.kept > 0 { .Some(Money { cents: s.spent.cents / s.kept }) } else { .None } }
+
+@derive(Copy, Eq, std.Json)
+pub enum CustomerSort { Name, Newest, Oldest }
+pub const CUSTOMER_SORTS: [CustomerSort; 3] = [CustomerSort.Name, CustomerSort.Newest, CustomerSort.Oldest]
+
+pub fn CustomerSort.slug(s: CustomerSort) -> str { match s { .Name => "name", .Newest => "newest", .Oldest => "oldest" } }
+pub fn CustomerSort.parse(slug: str) -> Option<CustomerSort> {
+    for sort in CUSTOMER_SORTS { if sort.slug() == slug { return .Some(sort) } }
+    .None
+}
+impl http.ParamValue for CustomerSort {
+    fn from_param(value: str) -> Self fails { http.ParamError } { CustomerSort.parse(value) ?? fail unknown(value, "an order for customers") }
+    fn write_param(value: Self, mut out: str) { out.push(value.slug()) }
+}
+
+@derive(std.Json)
+pub struct CustomerSearch {
+    /// Searches names and email addresses. Blank text finds all customers.
+    pub text: str,
+}
+
+/// One page of the customers that match. Pages count from 1.
+pub fn CustomerSearch.page(s: CustomerSearch, sort: CustomerSort, page: u64, per_page: u64) -> Vec<Customer> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    latency()
+    let order = match sort {
+        .Name => sql"c.name, c.id",
+        .Newest => sql"c.joined_at DESC, c.id",
+        .Oldest => sql"c.joined_at, c.id",
+    }
+    let skipped = std.num.max(page, 1) - 1
+    sql"${customers()}${s.filter()} ORDER BY $order LIMIT $per_page OFFSET ${skipped * per_page}".query_as<Customer>()?
+}
+pub fn CustomerSearch.count(s: CustomerSearch) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM customers c${s.filter()}".scalar<u64>()?
+}
+fn CustomerSearch.filter(s: CustomerSearch) -> sql.Query {
+    let text = s.text.trim()
+    if text.is_empty() { return sql"" }
+    let pattern = contains_pattern(text)
+    sql" WHERE c.name LIKE $pattern ESCAPE '\\' OR c.email LIKE $pattern ESCAPE '\\'"
+}

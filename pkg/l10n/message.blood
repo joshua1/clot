@@ -1,0 +1,447 @@
+namespace l10n
+
+/// What a message gets for one of its `{ $names }`. [[arg]] makes one.
+pub struct Argument { priv value: Value }
+priv enum Value {
+    Text { text: str }
+    /// `plain` numbers are shown without the language's signs.
+    Number { number: Number, ordinal: bool, plain: bool }
+    Date { date: DateTime }
+    Nothing
+    /// What a function that can't do its work, or a name that isn't there, comes to.
+    Bad
+}
+/// What can be passed to a message. A number or date that's passed is written as the language does, and `None` shows
+/// nothing.
+pub trait ToArgument { fn to_argument(v: Self) -> Argument }
+priv fn number_argument(n: Number) -> Argument { Argument { value: .Number { number: n, ordinal: false, plain: false } } }
+impl ToArgument for Argument { fn to_argument(v: Self) -> Argument { v.clone() } }
+impl ToArgument for str { fn to_argument(v: Self) -> Argument { Argument { value: .Text { text: v.clone() } } } }
+impl ToArgument for Number { fn to_argument(v: Self) -> Argument { number_argument(v) } }
+impl ToArgument for f64 { fn to_argument(v: Self) -> Argument { number_argument(Number.new(v)) } }
+impl ToArgument for u64 { fn to_argument(v: Self) -> Argument { number_argument(Number.from(v)) } }
+impl ToArgument for u32 { fn to_argument(v: Self) -> Argument { number_argument(Number.from(v)) } }
+impl ToArgument for u16 { fn to_argument(v: Self) -> Argument { number_argument(Number.from(v)) } }
+impl ToArgument for u8 { fn to_argument(v: Self) -> Argument { number_argument(Number.from(v)) } }
+impl ToArgument for i64 { fn to_argument(v: Self) -> Argument { number_argument(Number.from(v)) } }
+impl ToArgument for i32 { fn to_argument(v: Self) -> Argument { number_argument(Number.from(v)) } }
+impl ToArgument for i16 { fn to_argument(v: Self) -> Argument { number_argument(Number.from(v)) } }
+impl ToArgument for i8 { fn to_argument(v: Self) -> Argument { number_argument(Number.from(v)) } }
+impl ToArgument for DateTime { fn to_argument(v: Self) -> Argument { Argument { value: .Date { date: v } } } }
+impl ToArgument for std.time.Date { fn to_argument(v: Self) -> Argument { Argument { value: .Date { date: DateTime.new(v) } } } }
+impl ToArgument for std.time.TimeOfDay { fn to_argument(v: Self) -> Argument { Argument { value: .Date { date: DateTime.new(v) } } } }
+impl ToArgument for std.time.DateTime { fn to_argument(v: Self) -> Argument { Argument { value: .Date { date: DateTime.new(v) } } } }
+impl ToArgument for std.time.Timestamp { fn to_argument(v: Self) -> Argument { Argument { value: .Date { date: DateTime.new(v) } } } }
+impl<T: ToArgument> ToArgument for Option<T> { fn to_argument(v: Self) -> Argument { if v is .Some(x) { T.to_argument(x) } else { Argument { value: .Nothing } } } }
+/// A value with the name that messages know it by. `t!(greeting, name: user.name)` makes these by itself.
+pub fn arg<T: ToArgument>(name: str, value: T) -> (str, Argument) { (name.clone(), T.to_argument(value)) }
+
+// ---- Reading packed messages. `pack` in the fluent package says how they're laid out. ----
+
+/// The end of a text with its length in front.
+priv fn text_end(m: str, at: u64) -> u64 { at + 2 + fluent.number_at(m, at, 2) }
+/// Where an expression ends.
+priv fn after(m: str, at: u64) -> u64 {
+    match m.byte(at) {
+        'S' => at + 4 + fluent.number_at(m, at + 1, 3)
+        'P' => after(m, at + 1)
+        'K' => after_named(m, text_end(m, at + 1))
+        'F' => {
+            let p = text_end(m, at + 1)
+            let count = fluent.number_at(m, p, 1)
+            p += 1
+            for _ in 0..count { p = after(m, p) }
+            after_named(m, p)
+        }
+        'Q' => {
+            let p = after(m, at + 1)
+            let count = fluent.number_at(m, p, 2)
+            p += 4
+            for _ in 0..count { p = text_end(m, p + 1); p += 4 + fluent.number_at(m, p, 4) }
+            p
+        }
+        _ => text_end(m, at + 1)
+    }
+}
+priv fn after_named(m: str, at: u64) -> u64 {
+    let p = at + 1
+    for _ in 0..fluent.number_at(m, at, 1) { p = after(m, text_end(m, p)) }
+    p
+}
+/// Where a table's entry `i` starts.
+priv fn entry_at(m: str, table: u64, count: u64, i: u64) -> u64 { table + 3 + count * 4 + fluent.number_at(m, table + 3 + i * 4, 4) }
+/// The first entry of a table that doesn't come before `name`.
+priv fn first_from(m: str, table: u64, count: u64, name: str) -> u64 {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = (low + high) / 2
+        let at = entry_at(m, table, count, middle)
+        if m[at + 2..text_end(m, at)].cmp(name) == .Less { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+/// Where the pattern of a message, a term or an attribute is. The tables are those of a locale and of the ones it
+/// falls back to; the first that has the message counts, even if it lacks the attribute.
+priv fn pattern_of(m: str, tables: Vec<u64>, name: str) -> Option<u64> {
+    let dot = name.len()
+    for i in 0..name.len() { if name.byte(i) == '.' { dot = i; break } }
+    for table in tables {
+        let count = fluent.number_at(m, table, 3)
+        let i = first_from(m, table, count, name)
+        if i < count {
+            let at = entry_at(m, table, count, i)
+            if m[at + 2..text_end(m, at)] == name { return .Some(text_end(m, at)) }
+        }
+        if has_entry(m, table, count, name[0..dot]) { return .None }
+    }
+    .None
+}
+/// Whether a table has something of the message: its text, or only attributes.
+priv fn has_entry(m: str, table: u64, count: u64, id: str) -> bool {
+    for name in [id.clone(), "$id."] {
+        let i = first_from(m, table, count, name)
+        if i >= count { continue }
+        let at = entry_at(m, table, count, i)
+        let there = m[at + 2..text_end(m, at)]
+        if there == id || there.starts_with("$id.") { return true }
+    }
+    false
+}
+/// Where the parts of a locale are.
+@derive(Copy)
+priv struct Head { tag: u64, form: u64, parents: u64, table: u64 }
+priv fn heads(m: str) -> Vec<Head> {
+    let out: Vec<Head> = []
+    if m.len() < 2 { return out }
+    let p: u64 = 2
+    let table: u64 = 0
+    for _ in 0..fluent.number_at(m, 0, 2) {
+        let form = text_end(m, p)
+        let parents = text_end(m, form)
+        out.push(Head { tag: p, form, parents, table })
+        p = parents + 1 + fluent.number_at(m, parents, 1) * 2
+        table += fluent.number_at(m, p, 4)
+        p += 4
+    }
+    for i in 0..out.len() { out[i].table += p }
+    out
+}
+priv fn locales_in(m: str) -> Vec<Locale> {
+    let out: Vec<Locale> = []
+    for h in heads(m) { out.push(Locale.clot_known(m[h.tag + 2..text_end(m, h.tag)].clone())) }
+    out
+}
+
+/// What's going on while a message is written.
+priv struct Scope {
+    /// Where the locale's tag is. Numbers and dates are written as it does.
+    tag: u64
+    tables: Vec<u64>
+    args: Vec<(str, Argument)>
+    /// A term sees only what's passed to it.
+    own: Option<Vec<(str, Argument)>>
+    /// The placeables so far, and whether they were too many.
+    places: u64
+    stopped: bool
+    /// The patterns that are being written, to notice one that's within itself.
+    open: Vec<u64>
+}
+/// A message can't have more placeables than this, with those of the messages in it. It's Fluent's limit.
+priv const MOST_PLACES: u64 = 100
+/// Whether a tag is the text at `at`, such as `de-CH`. What follows the country doesn't count.
+priv fn is_tag(m: str, at: u64, tag: fluent.Tag) -> bool {
+    let end = text_end(m, at)
+    let p = at + 2
+    if !m[p..end].starts_with(tag.language) || !tag.variants.is_empty() { return false }
+    p += tag.language.len()
+    goes_on(m, mut p, end, tag.script) && goes_on(m, mut p, end, tag.country) && p == end
+}
+priv fn goes_on(m: str, mut p: u64, end: u64, part: Option<str>) -> bool {
+    let .Some(x) = part else { return true }
+    if p >= end || m.byte(p) != '-' || !m[p + 1..end].starts_with(x) { return false }
+    p += 1 + x.len()
+    true
+}
+/// The number of the locale to take messages from.
+priv fn serving(m: str, all: Vec<Head>, tag: fluent.Tag) -> Option<u64> {
+    // Most often it's just the one that's wanted.
+    for i in 0..all.len() { if is_tag(m, all[i].tag, tag) { return .Some(i) } }
+    for step in tag.canonical().chain() { for i in 0..all.len() { if m[all[i].form + 2..text_end(m, all[i].form)] == step { return .Some(i) } } }
+    .None
+}
+/// The text of a message, or `None` when no locale fits or the message isn't there.
+priv fn written(m: str, tag: fluent.Tag, name: str, args: Vec<(str, Argument)>) -> Option<str> {
+    let all = heads(m)
+    let .Some(i) = serving(m, all, tag) else { return .None }
+    let h = all[i]
+    let tables: Vec<u64> = [h.table]
+    for i in 0..fluent.number_at(m, h.parents, 1) { tables.push(all[fluent.number_at(m, h.parents + 1 + i * 2, 2)].table) }
+    let .Some(at) = pattern_of(m, tables, name) else { return .None }
+    let s = Scope { tag: h.tag, tables, args: args.clone(), own: .None, places: 0, stopped: false, open: [] }
+    let out = ""
+    write_pattern(m, mut s, at, mut out)
+    .Some(out)
+}
+priv fn tag_at(m: str, at: u64) -> fluent.Tag { Locale.clot_known(m[at + 2..text_end(m, at)].clone()).tag.canonical() }
+priv fn write_pattern(m: str, mut s: Scope, at: u64, mut out: str) {
+    let count = fluent.number_at(m, at, 2)
+    let p = at + 2
+    for _ in 0..count {
+        if s.stopped { return }
+        if m.byte(p) == 'T' {
+            let end = p + 4 + fluent.number_at(m, p + 1, 3)
+            out.push(m[p + 4..end])
+            p = end
+            continue
+        }
+        p += 1
+        s.places += 1
+        if s.places > MOST_PLACES { s.stopped = true; return }
+        // What's filled in is kept apart from the words around it, for it can be written the other way round.
+        let kind = m.byte(p)
+        let apart = count > 1 && kind != 'M' && kind != 'K' && kind != 'S'
+        if apart { out.push("\u{2068}") }
+        if s.open.is_empty() { s.open.push(at) }
+        write_expression(m, mut s, p, mut out)
+        if s.stopped { out.push("{"); push_name(m, p, mut out); out.push("}") }
+        if apart { out.push("\u{2069}") }
+        p = after(m, p)
+    }
+}
+/// How an expression is named where it can't be written.
+priv fn push_name(m: str, at: u64, mut out: str) {
+    match m.byte(at) {
+        'P' => push_name(m, at + 1, mut out)
+        'Q' => push_name(m, at + 1, mut out)
+        'S' => out.push(m[at + 4..after(m, at)])
+        'V' => { out.push("$"); out.push(m[at + 3..text_end(m, at + 1)]) }
+        'F' => { out.push(m[at + 3..text_end(m, at + 1)]); out.push("()") }
+        _ => out.push(m[at + 3..text_end(m, at + 1)])
+    }
+}
+priv fn push_lost(m: str, at: u64, mut out: str) { out.push("{"); push_name(m, at, mut out); out.push("}") }
+priv fn write_expression(m: str, mut s: Scope, at: u64, mut out: str) {
+    match m.byte(at) {
+        'S' => out.push(m[at + 4..after(m, at)])
+        'P' => write_expression(m, mut s, at + 1, mut out)
+        'N' => push_value(m, s.tag, literal(m[at + 3..text_end(m, at + 1)]), mut out)
+        'V' => if s.argument(m[at + 3..text_end(m, at + 1)]) is .Some(v) { push_value(m, s.tag, v.value, mut out) } else { push_lost(m, at, mut out) }
+        'M' => write_reference(m, mut s, at, mut out)
+        'K' => {
+            let own: Option<Vec<(str, Argument)>> = .Some(named_values(m, mut s, text_end(m, at + 1)))
+            let outer = std.mem.replace(mut s.own, own)
+            write_reference(m, mut s, at, mut out)
+            s.own = outer
+        }
+        'F' => if called(m, mut s, at) is .Some(v) { if v is .Bad { push_name(m, at, mut out) } else { push_value(m, s.tag, v, mut out) } } else { push_lost(m, at, mut out) }
+        _ => write_choice(m, mut s, at, mut out)
+    }
+}
+/// Another message, a term, or an attribute of one.
+priv fn write_reference(m: str, mut s: Scope, at: u64, mut out: str) {
+    let found = pattern_of(m, s.tables, m[at + 3..text_end(m, at + 1)])
+    let .Some(pattern) = found else { push_lost(m, at, mut out); return }
+    if s.open.contains(pattern) { push_lost(m, at, mut out); return }
+    s.open.push(pattern)
+    write_pattern(m, mut s, pattern, mut out)
+    let _ = try s.open.pop()
+}
+/// The variant that fits the selector, or the one with the star.
+priv fn write_choice(m: str, mut s: Scope, at: u64, mut out: str) {
+    let value = value_of(m, mut s, at + 1)
+    let p = after(m, at + 1)
+    let count = fluent.number_at(m, p, 2)
+    let usual = fluent.number_at(m, p + 2, 2)
+    let otherwise: u64 = 0
+    let form: Option<str> = .None
+    p += 4
+    for i in 0..count {
+        let number = m.byte(p) == '#'
+        let key = m[p + 3..text_end(m, p + 1)].clone()
+        let pattern = text_end(m, p + 1) + 4
+        if i == usual { otherwise = pattern }
+        let fits = match value {
+            .Text { text } => !number && text == key
+            .Number { number: n, ordinal, plain } => {
+                if number { (try std.num.parse_f64(key)).ok() == .Some(n.value) } else {
+                    if form is .None { form = .Some(form_of(tag_at(m, s.tag), n, ordinal, plain)) }
+                    form == .Some(key)
+                }
+            }
+            _ => false
+        }
+        if fits { write_pattern(m, mut s, pattern, mut out); return }
+        p = pattern + fluent.number_at(m, pattern - 4, 4)
+    }
+    write_pattern(m, mut s, otherwise, mut out)
+}
+priv fn form_of(tag: fluent.Tag, n: Number, ordinal: bool, plain: bool) -> str {
+    let shown = if plain { Number { most_fraction: .Some(MOST_FRACTION), least_fraction: n.least_fraction, ..Number.new(n.value) } } else { n }
+    if rounded(shown) is .Some(d) { plural_form(tag, ordinal, operands(d.1, d.2)) } else { "other" }
+}
+/// A name's value: in a term, what's passed to the term.
+priv fn Scope.argument(s: Scope, name: str) -> Option<Argument> {
+    let args = if s.own is .Some(own) { own } else { s.args }
+    for a in args { if a.0 == name { return .Some(a.1.clone()) } }
+    .None
+}
+/// A number as it's written in a message. `3.0` is shown with its zero.
+priv fn literal(text: str) -> Value {
+    let n = Number.new((try std.num.parse_f64(text)).ok() ?? 0.0)
+    let point: Option<u64> = try text.find(".")
+    if point is .Some(at) { n = n.min_fraction_digits(text.len() - at - 1) }
+    .Number { number: n, ordinal: false, plain: false }
+}
+/// What an expression comes to, for a selector or a function.
+priv fn value_of(m: str, mut s: Scope, at: u64) -> Value {
+    match m.byte(at) {
+        'N' => literal(m[at + 3..text_end(m, at + 1)])
+        'V' => if s.argument(m[at + 3..text_end(m, at + 1)]) is .Some(v) { v.value.clone() } else { .Bad }
+        'F' => called(m, mut s, at) ?? Value.Bad
+        _ => { let text = ""; write_expression(m, mut s, at, mut text); .Text { text } }
+    }
+}
+/// The arguments with a name of a term or a function, whose count is at `at`.
+priv fn named_values(m: str, mut s: Scope, at: u64) -> Vec<(str, Argument)> {
+    let out: Vec<(str, Argument)> = []
+    let p = at + 1
+    for _ in 0..fluent.number_at(m, at, 1) {
+        let end = text_end(m, p)
+        out.push((m[p + 2..end].clone(), Argument { value: value_of(m, mut s, end) }))
+        p = after(m, end)
+    }
+    out
+}
+/// What a function gives back, or `None` when there's none with that name.
+priv fn called(m: str, mut s: Scope, at: u64) -> Option<Value> {
+    let p = text_end(m, at + 1)
+    let name = m[at + 3..p].clone()
+    let first: Option<Value> = .None
+    let count = fluent.number_at(m, p, 1)
+    p += 1
+    for i in 0..count { let v = value_of(m, mut s, p); if i == 0 { first = .Some(v) }; p = after(m, p) }
+    let options = named_values(m, mut s, p)
+    match name {
+        "NUMBER" => {
+            let .Some(.Number { number, ordinal, plain }) = first else { return .Some(.Bad) }
+            .Some(with_options(number, ordinal, plain, options))
+        }
+        "DATETIME" => {
+            let .Some(.Date { date }) = first else { return .Some(.Bad) }
+            let d = date
+            for o in options {
+                let .Text { text } = o.1.value else { continue }
+                let style = match text { "full" => DateTimeStyle.Full, "long" => DateTimeStyle.Long, "medium" => DateTimeStyle.Medium, "short" => DateTimeStyle.Short, _ => continue }
+                match o.0 { "dateStyle" => d = d.date_style(style), "timeStyle" => d = d.time_style(style), _ => {} }
+            }
+            .Some(.Date { date: d })
+        }
+        _ => .None
+    }
+}
+/// The options of `NUMBER`, which are those of JavaScript's `Intl.NumberFormat`. Amounts of money and percentages have
+/// no signs of their own.
+priv fn with_options(number: Number, ordinal_before: bool, plain_before: bool, options: Vec<(str, Argument)>) -> Value {
+    let n = number
+    let ordinal = ordinal_before
+    let plain = plain_before
+    for o in options {
+        match o.1.value {
+            .Text { text } => match o.0 {
+                "type" => ordinal = text == "ordinal"
+                "style" => plain = text == "currency" || text == "percent"
+                "useGrouping" => n = n.grouping(text != "false")
+                _ => {}
+            }
+            .Number { number: size, .. } => {
+                let count: u64 = if size.value >= 1000.0 { 1000 } else if size.value > 0.0 { size.value.to_u64() } else { 0 }
+                match o.0 {
+                    "minimumIntegerDigits" => n = n.min_integer_digits(count)
+                    "minimumFractionDigits" => n = n.min_fraction_digits(count)
+                    "maximumFractionDigits" => n = n.max_fraction_digits(count)
+                    "minimumSignificantDigits" => n = n.min_significant_digits(count)
+                    "maximumSignificantDigits" => n = n.max_significant_digits(count)
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    .Number { number: n, ordinal, plain }
+}
+/// A number without any language's signs, such as `1234.5`.
+priv fn plain_number(n: Number) -> str {
+    let bare = Number { most_fraction: .Some(MOST_FRACTION), least_fraction: n.least_fraction, ..Number.new(n.value) }
+    number_text(bare.grouping(false), style_of(fluent.Tag.unknown()))
+}
+priv fn push_value(m: str, tag: u64, v: Value, mut out: str) {
+    match v {
+        .Text { text } => out.push(text)
+        .Number { number, plain, .. } => out.push(if plain { plain_number(number) } else { number_text(number, style_of(tag_at(m, tag))) })
+        .Date { date } => out.push(date_text(date, tag_at(m, tag)))
+        _ => {}
+    }
+}
+
+/// A message with its arguments, before it's known in which language it's wanted. `t!(…)` makes one, and turns it into
+/// text where a text is needed; `t!(…).resolve_in(locale)` is the text for another locale than the current one.
+pub struct Translation { priv messages: str, priv name: str, priv args: Vec<(str, Argument)> }
+/// Compiled code calls this for `t!(…)`, with the app's packed messages.
+pub fn Translation.clot_new(messages: str, name: str, args: Vec<(str, Argument)>) -> Translation { Translation { messages: messages.clone(), name: name.clone(), args: args.clone() } }
+/// The text in the current locale.
+pub fn Translation.resolve(t: Translation) -> str needs { Here } { t.resolve_in(locale()) }
+/// The translation itself rather than its text, to keep or to give to something that resolves it later. `t!(…)` alone is
+/// already the text.
+pub fn Translation.translation(t: Translation) -> Translation { t.clone() }
+/// The text for `locale`, from the messages of the locale that [[lookup]] picks. When there's no such message this is
+/// its name with the arguments, as in `greeting(name: "Ada")`.
+pub fn Translation.resolve_in(t: Translation, locale: Locale) -> str { written(t.messages, locale.tag, t.name, t.args) ?? t.placeholder() }
+priv fn Translation.placeholder(t: Translation) -> str {
+    let out = t.name.clone()
+    for i in 0..t.args.len() {
+        out.push(if i == 0 { "(" } else { ", " })
+        out.push(t.args[i].0)
+        out.push(": ")
+        match t.args[i].1.value {
+            .Text { text } => out.push(std.json.encode(text))
+            .Number { number, .. } => out.push(plain_number(number))
+            .Date { date } => out.push(date_text(date, fluent.Tag.unknown()))
+            _ => out.push("None")
+        }
+    }
+    if !t.args.is_empty() { out.push(")") }
+    out
+}
+/// Compiled code calls this for `t.locales()`: the locales that have messages.
+pub fn clot_locales(messages: str) -> Vec<Locale> { locales_in(messages) }
+
+/// A mistake in the Fluent texts of a [[Catalog]].
+@derive(Eq)
+pub struct BadMessages { pub why: str }
+impl std.Show for BadMessages { fn show(e: BadMessages, mut out: str) { out.push(e.why) } }
+/// Messages that are read while the app runs, such as from a database. For messages in files, `messages!` is faster and
+/// finds mistakes while the app is built.
+pub struct Catalog { priv messages: str }
+/// Each locale has one or more texts in Fluent's syntax.
+pub fn Catalog.new(locales: Vec<(Locale, Vec<str>)>) -> Catalog fails { BadMessages } {
+    let all: Vec<fluent.Locale> = []
+    for l in locales {
+        for before in all { if before.tag.form() == l.0.tag.form() { fail BadMessages { why: "`${before.tag}` and `${l.0}` are the same locale" } } }
+        let files: Vec<fluent.File> = []
+        for text in l.1 {
+            let f = fluent.parse(text)
+            if !f.problems.is_empty() { let at = f.position(f.problems[0].at); fail BadMessages { why: "`${l.0}`, line ${at.0}, column ${at.1}: ${f.problems[0].why}" } }
+            files.push(f)
+        }
+        let one = fluent.Locale { tag: l.0.tag.canonical(), files }
+        let twice = one.twice()
+        if !twice.is_empty() { fail BadMessages { why: "`${twice[0].name}` is defined twice in `${l.0}`" } }
+        all.push(one)
+    }
+    Catalog { messages: fluent.pack(all) }
+}
+pub fn Catalog.locales(c: Catalog) -> Vec<Locale> { locales_in(c.messages) }
+/// The text of a message (`greeting`) or an attribute (`search.placeholder`), or `None` when there isn't one for the
+/// locale: `catalog.format(locale, "greeting", [l10n.arg("name", "Ada")])`.
+pub fn Catalog.format(c: Catalog, locale: Locale, name: str, args: Vec<(str, Argument)>) -> Option<str> { written(c.messages, locale.tag, name, args) }

@@ -1,0 +1,198 @@
+namespace clotweb
+
+// WebSockets for an app's own routes: messages both ways for as long as either side wants. The names, the
+// limits and the texts of the errors are Topcoat's. Reading and writing happens on one thread for all of them
+// (hub.blood), and the route's own code is a run (live.blood).
+
+/// What goes over a WebSocket.
+pub enum Message {
+    Text(str), Binary(Vec<u8>)
+    /// Answered by itself. It's only passed on for those who want to know.
+    Ping(Vec<u8>), Pong(Vec<u8>)
+    /// The other side is done. Nothing comes after it.
+    Close(Option<CloseFrame>)
+}
+/// Why a WebSocket was closed: 1000 is the usual code, and 4000 to 4999 are an app's own.
+@derive(Eq, Show)
+pub struct CloseFrame { pub code: u16, pub reason: str = "" }
+
+/// What a route asks for to take a WebSocket: `fn echo(upgrade: WebSocketUpgrade) -> http.Response`. The checks of the
+/// handshake have been made. A route that answers without [[WebSocketUpgrade.on_upgrade]] refuses it.
+pub struct WebSocketUpgrade { priv socket: Option<Wire> }
+/// A connection, by its number, and the subprotocol it was accepted with.
+priv struct Wire { priv serial: u64, priv run: RunId, priv protocol: str }
+pub fn WebSocketUpgrade.here() -> WebSocketUpgrade needs { Streams } { WebSocketUpgrade { socket: Streams.wire() } }
+/// Runs `body` with the open connection, which is closed when that ends.
+pub fn WebSocketUpgrade.on_upgrade(move u: WebSocketUpgrade, body: (mut WebSocket) -> () fails E) -> http.Response needs { Streams } fails E {
+    if u.socket is .Some(wire) {
+        Streams.upgraded(wire.serial)
+        let s = WebSocket { wire }
+        body(mut s)?
+    }
+    http.Response.empty(101)
+}
+
+/// An open WebSocket.
+pub struct WebSocket { priv wire: Wire, priv came: Vec<Message> = [], priv over: bool = false }
+/// What [[WebSocket.next]] waited for.
+pub enum Incoming { Message(Message), Changed, TimedOut, Closed }
+
+/// Takes the next message that has come in, if there is one.
+priv fn take_next(mut s: WebSocket) -> Option<Message> needs { Streams } {
+    // The oldest is at the end.
+    if s.came.is_empty() && !s.over {
+        let (all, over) = Streams.received(s.wire.serial)
+        s.came = all
+        s.over = over
+        s.came.reverse()
+    }
+    let m = (try s.came.pop()).ok()
+    // The answer to a goodbye goes out after what the route has answered until now.
+    if m is .Some(.Close(why)) { Streams.hang_up(s.wire.serial, why ?? CloseFrame { code: NO_CODE }) }
+    m
+}
+/// Waits for the next message. `None` when the connection is closed.
+pub fn WebSocket.recv(mut s: WebSocket) -> Option<Message> needs { Streams } {
+    loop {
+        if take_next(mut s) is .Some(m) { return .Some(m) }
+        if s.over || !Streams.listen(s.wire.run, .None) { return .None }
+    }
+}
+/// The same, for no longer than `d`.
+pub fn WebSocket.recv_within(mut s: WebSocket, d: std.time.Duration) -> Incoming needs { Streams } {
+    let until = std.sync.wait_clock_ns() + std.num.max(d.ns, 0).to_u64()
+    loop {
+        if take_next(mut s) is .Some(m) { return .Message(m) }
+        if s.over || !Streams.listen(s.wire.run, .Some(until)) { return .Closed }
+        if std.sync.wait_clock_ns() >= until { return .TimedOut }
+    }
+}
+/// Waits for a message or until something is published on what `on` follows, whichever comes first.
+pub fn WebSocket.recv_or(mut s: WebSocket, mut on: Subscription) -> Incoming needs { Streams, Topics } {
+    let who = std.sync.next_unique_id()
+    let listens = false
+    let what = loop {
+        if take_next(mut s) is .Some(m) { break Incoming.Message(m) }
+        let now = Topics.version(on.topic)
+        // Whoever was told doesn't listen any more.
+        if now != on.seen { on.seen = now; listens = false; break Incoming.Changed }
+        if s.over { break Incoming.Closed }
+        if !listens { listens = Topics.listen(on.topic, on.seen, who, Streams.bell(s.wire.run)); if !listens { continue } }
+        if !Streams.listen(s.wire.run, .None) { break Incoming.Closed }
+    }
+    if listens { Topics.unlisten(on.topic, who) }
+    what
+}
+/// Sends a message. Fails when the connection is closed.
+pub fn WebSocket.send(mut s: WebSocket, move m: Message) needs { Streams } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    match m {
+        .Text(text) => http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, text, .None)
+        .Binary(data) => http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_BINARY, data, .None)
+        .Ping(data) => http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_PING, small(data), .None)
+        .Pong(data) => http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_PONG, small(data), .None)
+        .Close(why) => { s.close(why); return }
+    }
+    if !Streams.post(s.wire.run, s.wire.serial, out) { fail left() }
+}
+pub fn WebSocket.send_text(mut s: WebSocket, text: str) needs { Streams } fails { Error } { s.send(.Text(text.clone()))? }
+/// Closes the connection. What was sent before still arrives.
+pub fn WebSocket.close(mut s: WebSocket, move why: Option<CloseFrame> = .None) needs { Streams } {
+    Streams.hang_up(s.wire.serial, why ?? CloseFrame { code: 1000 })
+    s.over = true
+}
+/// The subprotocol that was chosen from the route's `protocols([..])`, if the browser asked for one of them.
+pub fn WebSocket.protocol(s: WebSocket) -> Option<str> { if s.wire.protocol.is_empty() { .None } else { .Some(s.wire.protocol.clone()) } }
+/// A ping or pong can't carry more than this.
+priv fn small(data: [u8]) -> [u8] from { data } { data[0..std.num.min(data.len(), 125)] }
+
+/// A close frame without a code, which is never sent as one.
+priv const NO_CODE: u16 = 1005
+/// Writes the frame that closes a connection.
+priv fn close_frame(mut out: std.bytes.Bytes, why: CloseFrame) {
+    let body = std.bytes.Bytes.new()
+    if why.code != NO_CODE { body.push_u16_be(why.code) }
+    let reason: [u8] = why.reason
+    // A reason has to fit, and can't end in half a character.
+    body.push_str(why.reason[0..why.reason.floor_char_boundary(std.num.min(reason.len(), 123))])
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_CLOSE, body, .None)
+}
+
+/// Is `token` one of the values of a header that holds a list?
+priv fn lists(req: http.Request, header: str, token: str) -> bool {
+    for one in (req.header(header) ?? "").split(",") { if one.trim().eq_ignore_ascii_case(token) { return true } }
+    false
+}
+/// Why a request doesn't start a WebSocket.
+priv fn handshake_error(req: http.Request) -> Option<Error> {
+    if !lists(req, "connection", "upgrade") { return .Some(bad_request("expected `Connection: upgrade` request header")) }
+    if !(req.header("upgrade") ?? "").eq_ignore_ascii_case("websocket") { return .Some(bad_request("expected `Upgrade: websocket` request header")) }
+    if (req.header("sec-websocket-version") ?? "") != "13" { return .Some(bad_request("expected `Sec-WebSocket-Version: 13` request header")) }
+    let key = req.header("sec-websocket-key") ?? return .Some(bad_request("missing `Sec-WebSocket-Key` request header"))
+    if http.websocket_accept_key(key).is_empty() { return .Some(bad_request("`Sec-WebSocket-Key` request header must be base64-encoded 16 bytes")) }
+    .None
+}
+
+/// What the browser script asks for to keep a page's connection.
+priv const RUNTIME_PROTOCOL: str = "topcoat-runtime"
+/// What a connection that becomes a WebSocket is for.
+@derive(Copy)
+priv enum Door { Page, App { id: u64 } }
+/// Is this request for a WebSocket? Of the script's own at any address, as Topcoat has it.
+priv fn door_of(t: Table, l: Lines, meta: http.RequestMeta, req: http.Request) -> Option<Door> {
+    if meta.route_id >= ROUTE_API && meta.route_id < ROUTE_MOUNTS {
+        let id = (meta.route_id - ROUTE_API).to_u64()
+        if t.endpoints[id].keeps is .Socket { .. } { return .Some(.App { id }) }
+    }
+    if l.has_live() && req.method() is .Get && lists(req, "sec-websocket-protocol", RUNTIME_PROTOCOL) { return .Some(.Page) }
+    .None
+}
+
+pub fn Lines.note_door(l: Lines, door: bool) { l.door.store(door, .Relaxed) }
+pub fn Lines.is_door(l: Lines) -> bool { l.door.load(.Relaxed) }
+
+/// A connection that was accepted and is about to be handed over.
+priv struct Guest { priv conn: u64, priv door: Door, priv req: http.Request, priv protocol: str }
+/// WebSockets that can be open at once.
+priv const MOST_SOCKETS: u64 = 65_536
+
+/// Answers the request for a WebSocket. Another website can't open one in a visitor's name.
+priv fn open_door(l: view Lines, t: Table, meta: http.RequestMeta, req: http.Request, move door: Door) -> http.Outcome {
+    let (trusted, wanted): (bool, Vec<str>) = match door {
+        .Page => (OriginPolicy {}.trusts(req), [RUNTIME_PROTOCOL.clone()])
+        .App { id } => (t.endpoints[id].origins.trusts(req), match t.endpoints[id].keeps { .Socket { protocols } => protocols.clone(), _ => [] })
+    }
+    if !trusted { return http.Outcome.Reply(respond(forbidden())) }
+    if handshake_error(req) is .Some(no) { return http.Outcome.Reply(respond(no)) }
+    // Its run only begins once the connection is there.
+    if l.has_live() && !l.has_room(door is .App { .. }) { return http.Outcome.Reply(respond(service_unavailable(1))) }
+    let protocol = ""
+    for p in wanted { if lists(req, "sec-websocket-protocol", p) { protocol = p.clone(); break } }
+    let head = http.ResponseHead.new(101)
+    head.headers.append("Connection", "Upgrade") ?? ()
+    head.headers.append("Upgrade", "websocket") ?? ()
+    head.headers.append("Sec-WebSocket-Accept", http.websocket_accept_key(req.header("sec-websocket-key") ?? "")) ?? ()
+    if !protocol.is_empty() { head.headers.append("Sec-WebSocket-Protocol", protocol) ?? () }
+    l.board.with { mut b => b.guests.insert(meta.conn_id.slot, Guest { conn: meta.conn_id.raw(), door, req: req.clone(), protocol }) }
+    http.Outcome.Upgrade { head }
+}
+
+priv fn among(names: [str], name: str) -> bool {
+    for one in names { if one == name { return true } }
+    false
+}
+/// The headers that are about a handshake itself.
+priv const NOT_KEPT: [str; 10] = ["connection", "upgrade", "accept", "accept-encoding", "content-type", "content-length", "transfer-encoding", "expect", "x-topcoat-identity", "x-topcoat-runtime"]
+/// The headers of a handshake that go for everything asked over the connection.
+priv fn kept_headers(req: http.Request) -> str {
+    let kept = ""
+    let raw = std.text.from_utf8_slice(req.rx.view_range(0, req.body_span.off.to_u64())) ?? ""
+    let lines = raw.split("\r\n")
+    for i in 1..lines.len() {
+        let name = std.text.ascii_lower_str(lines[i].split(":")[0].trim())
+        if among(NOT_KEPT, name) || name.is_empty() || name.starts_with("sec-websocket-") { continue }
+        kept.push(lines[i])
+        kept.push("\r\n")
+    }
+    kept
+}

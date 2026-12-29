@@ -1,0 +1,40 @@
+namespace modulesdemo
+
+// This file is `/`, and the files in the folder `app` beside it are what comes below.
+module_router!()
+
+// A layout in the root file wraps every page.
+#[layout]
+fn root_layout(slot: Slot) -> View {
+    view! {
+        <html>
+            <head>dev.script()</head>
+            <body>
+                // `href!` gives the address a page has because of its place, so when a
+                // file moves, the links to it follow.
+                <nav>
+                    <a href=(href!(page))>"home"</a>
+                    " | "
+                    <a href=(href!(about.page))>"about"</a>
+                    " | "
+                    <a href=(href!(docs.page))>"docs"</a>
+                    " | "
+                    <a href=(href!(docs.install.page))>"install"</a>
+                    " | "
+                    <a href=(href!(marketing.pricing.page))>"pricing"</a>
+                </nav>
+                <hr>
+                (slot)
+            </body>
+        </html>
+    }
+}
+
+// A page in app.clot renders at /.
+#[page]
+fn page() -> View {
+    view! {
+        <h1>"home"</h1>
+        <p>"src/app.rs -> /"</p>
+    }
+}

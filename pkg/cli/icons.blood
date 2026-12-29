@@ -1,0 +1,118 @@
+namespace clotcli
+
+// The icons the views name. They come from `icons.json` beside `src`, which belongs in version control: only an
+// icon that isn't there yet is looked up in its set, and that is `icons/SET.json` if the app has its own, or
+// the one from Iconify.
+
+priv struct Icons {
+    priv folder: str
+    priv found: Vec<clotc.IconData> = []
+    priv missing: Vec<(str, str)> = []
+    priv saved: std.json.Value
+    priv sets: Vec<(str, std.json.Value)> = []
+    priv new: u64 = 0
+}
+
+priv fn icons_for(folder: str, w: clotc.Wanted) -> (Vec<clotc.IconData>, Vec<(str, str)>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    if w.icons.is_empty() && w.sets.is_empty() { return ([], []) }
+    let path = std.path.join(folder, "icons.json")
+    let all = Icons { folder: folder.clone(), saved: if std.sys.Fs.exists(path)? { parsed(std.sys.Fs.read_text(path)?, path)? } else { std.json.Value.parse("{}") ?? std.json.Value.from_u64(0) } }
+    for name in w.icons {
+        try { find_icon(mut all, name)? } catch { Trouble { message } => all.missing.push((clotc.icon_key(name), message)), _ => ? }
+    }
+    for (set, constants) in w.sets {
+        for c in constants {
+            try { find_constant(mut all, set, c)? } catch { Trouble { message } => all.missing.push((clotc.icon_key("$set $c"), message)), _ => ? }
+        }
+    }
+    if all.new > 0 {
+        // Sorted, so adding an icon changes one line.
+        all.found.sort_by { (a: clotc.IconData, b: clotc.IconData) -> Ordering => a.name.cmp(b.name) }
+        let lines = all.found.map { i => "  ${std.json.encode(i.name)}: { \"viewBox\": ${std.json.encode(i.view_box)}, \"body\": ${std.json.encode(i.body)} }" }
+        std.sys.write_text(path, "{\n${std.text.join(lines, ",\n")}\n}\n")?
+        say("clot: ${all.new} new icon${if all.new == 1 { "" } else { "s" }} in $path\n")
+    }
+    let Icons { found, missing, .. } = move all
+    (found, missing)
+}
+priv fn has_icon(all: Icons, name: str) -> bool {
+    for i in all.found { if i.name == name { return true } }
+    false
+}
+/// An icon by its name, such as `lucide:check`.
+priv fn find_icon(mut all: Icons, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    if has_icon(all, name) { return }
+    if all.saved.get_view(name) is .Some(v) {
+        all.found.push(clotc.IconData { name: name.clone(), view_box: text_field(v, "viewBox"), body: text_field(v, "body") })
+        return
+    }
+    let colon = name.find(":") catch { std.NotFound { .. } => fail Trouble { message: "`$name` isn't an icon's name. They look like `lucide:check`" } }
+    let at = set_at(mut all, name[0..colon].clone())?
+    let icon = from_set(all.sets[at].1, name[0..colon].clone(), name[colon + 1..name.len()].clone())?
+    all.found.push(icon)
+    all.new += 1
+}
+/// An icon by its set and constant, such as `feather` and `TRASH_2`.
+priv fn find_constant(mut all: Icons, prefix: str, constant: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    for key in names_in(all.saved) { if key.starts_with("$prefix:") && clotc.icon_constant(key[prefix.len() + 1..key.len()].clone()) == constant { return find_icon(mut all, key)? } }
+    let at = set_at(mut all, prefix)?
+    let names: Vec<str> = []
+    for part in ["icons", "aliases"] { if all.sets[at].1.get_view(part) is .Some(v) { for n in names_in(v) { names.push(n.clone()) } } }
+    for n in names { if clotc.icon_constant(n) == constant { return find_icon(mut all, "$prefix:$n")? } }
+    fail Trouble { message: "the icon set `$prefix` has no `$constant`${meant(constant, names.map { n => clotc.icon_constant(n) })}" }
+}
+
+priv fn names_in(v: std.json.Value) -> Vec<str> {
+    match v { .Object { keys, .. } => keys.view_of().to_vec(), _ => [] }
+}
+
+/// Where in [[Icons.sets]] the whole set is, downloaded once unless the app has its own.
+priv fn set_at(mut all: Icons, prefix: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    for i in 0..all.sets.len() { if all.sets[i].0 == prefix { return i } }
+    if !clotc.is_set_name(prefix) { fail Trouble { message: "`$prefix` isn't an icon set's name" } }
+    let own = std.path.join(all.folder, "icons/$prefix.json")
+    let path = if std.sys.Fs.exists(own)? { own } else { std.path.join(cache()?, "icons/$prefix.json") }
+    if !std.sys.Fs.exists(path)? {
+        say("clot: downloading the $prefix icons\n")
+        download("https://cdn.jsdelivr.net/npm/@iconify-json/$prefix@latest/icons.json", path) catch { Trouble { .. } => fail Trouble { message: "I couldn't download an icon set called `$prefix`. The sets are on https://icon-sets.iconify.design" }, _ => ? }
+    }
+    let set = parsed(std.sys.Fs.read_text(path)?, path)?
+    all.sets.push((prefix.clone(), set))
+    all.sets.len() - 1
+}
+
+priv fn parsed(text: str, path: str) -> std.json.Value fails { Trouble } {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Trouble { message: "$path isn't valid JSON" } }
+}
+priv fn text_field(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// One icon of an Iconify set, following aliases.
+priv fn from_set(set: std.json.Value, prefix: str, name: str) -> clotc.IconData fails { Trouble } {
+    let icons = set.get_view("icons") ?? fail Trouble { message: "the icon set `$prefix` has no icons in it" }
+    let at = name.clone()
+    // Size and position: an alias goes before the icon it leads to, and the set comes last.
+    let layers: Vec<std.json.Value> = []
+    for _ in 0..8 {
+        if icons.get_view(at) is .Some(icon) {
+            layers.push(icon.to_owned())
+            layers.push(set.clone())
+            for l in layers {
+                for turn in ["rotate", "hFlip", "vFlip"] {
+                    if l.get_view(turn).is_some() { fail Trouble { message: "`$prefix:$name` is a turned or mirrored icon, which clot can't draw" } }
+                }
+            }
+            let box = "${measure(layers, "left", "0")} ${measure(layers, "top", "0")} ${measure(layers, "width", "16")} ${measure(layers, "height", "16")}"
+            return clotc.IconData { name: "$prefix:$name", view_box: box, body: text_field(icon, "body") }
+        }
+        let aliases = set.get_view("aliases") ?? break
+        let to = aliases.get_view(at) ?? break
+        layers.push(to.to_owned())
+        at = text_field(to, "parent")
+    }
+    fail Trouble { message: "the icon set `$prefix` has no `$name`${meant(name, names_in(icons))}" }
+}
+
+priv fn measure(layers: Vec<std.json.Value>, key: str, otherwise: str) -> str {
+    for l in layers { if l.get_view(key) is .Some(v) { return v.encode() } }
+    otherwise.clone()
+}

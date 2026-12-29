@@ -1,0 +1,312 @@
+namespace clotweb
+
+// What a page says about itself: its title, its description, and what a link to it looks like where it's
+// shared. A page and every layout around it can say some of it, and the closest to the page wins, field
+// by field. `metadata.tags()` in the `<head>` writes it out.
+
+/// Where the app is on the internet, such as `https://example.com`. Whoever shows a link to a page needs
+/// its whole address, and a server can't know its own: `main` provides [[BaseUrl.Is]].
+pub shareable service BaseUrl {
+    /// Without a slash at the end.
+    fn as_str() -> str;
+    /// The address of `path`, which starts at the root of the app.
+    fn join(path: str) -> str { "${BaseUrl.as_str()}/${if path.starts_with("/") { path[1..path.len()] } else { path }}" }
+}
+/// `url` is the whole address of the app, with the path it's mounted at when it has one. What is wrong with
+/// one is said in the terminal too, as a program that stops only gives the name of its failure.
+pub layer BaseUrl.Is(url: str): BaseUrl needs { std.sys.Stdio } fails { BadBaseUrl } {
+    let base: str = told_base(url)?
+    fn as_str() -> str { base.clone() }
+}
+
+/// Why an address can't be the app's.
+@derive(Eq)
+pub struct BadBaseUrl { pub url: str, pub why: str }
+impl Show for BadBaseUrl { fn show(e: Self, mut out: str) { out.push("the base URL `${e.url}` ${e.why}") } }
+
+priv fn told_base(url: str) -> str needs { std.sys.Stdio } fails { BadBaseUrl } {
+    base_of(url) catch {
+        BadBaseUrl { url, why } => {
+            let bad = BadBaseUrl { url, why }
+            std.sys.Stdio.eprintln("clot: $bad")
+            fail bad
+        }
+    }
+}
+priv fn bad_base(url: str, why: str) -> BadBaseUrl { BadBaseUrl { url: url.clone(), why: why.clone() } }
+priv fn base_of(url: str) -> str fails { BadBaseUrl } {
+    if url.contains("#") { fail bad_base(url, "has a fragment, which the address of a website can't have") }
+    if url.contains("?") { fail bad_base(url, "has a query, which the address of a website can't have") }
+    let k = url.find("://") catch { std.NotFound { .. } => fail bad_base(url, "must be whole, like `https://example.com`") }
+    let scheme = std.text.ascii_lower_str(url[0..k].clone())
+    if scheme != "http" && scheme != "https" { fail bad_base(url, "must start with `http://` or `https://`") }
+    let rest = url[k + 3..url.len()].clone()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if rest.is_empty() || rest.starts_with("/") { fail bad_base(url, "has no host") }
+    let raw: [u8] = rest
+    for c in raw { if c <= ' ' || c >= 127 || c == '"' || c == '<' || c == '>' || c == '\\' || c == '`' { fail bad_base(url, "has a character that no address can have") } }
+    "$scheme://$rest"
+}
+
+/// One thing a page or layout can say: nothing, a value, or that there is none, whatever a layout says.
+priv enum Said<T> { Inherit, Set(T), Removed }
+impl<T> Default for Said<T> { fn default() -> Self { .Inherit } }
+/// Takes what `from` says when `to` says nothing.
+priv fn say_too<T>(mut to: Said<T>, move from: Said<T>) { if to is .Inherit { to = from } }
+priv fn set_or<T: Clone>(f: Said<T>, otherwise: Option<T>) -> Option<T> {
+    match f { .Set(v) => .Some(v.clone()), .Inherit => otherwise.clone(), .Removed => .None }
+}
+
+/// An address in metadata. Text and `href!` go where one is wanted too.
+pub enum Url {
+    Str(str)
+    /// The page itself, without its query.
+    Current
+}
+pub trait ToUrl { fn to_url(v: Self) -> Url }
+impl ToUrl for Url { fn to_url(v: Self) -> Url { v.clone() } }
+impl ToUrl for str { fn to_url(v: Self) -> Url { .Str(v.clone()) } }
+impl ToUrl for Href { fn to_url(v: Self) -> Url { .Str(v.resolve()) } }
+
+/// A whole address, or with `here` the start of one that the page's own path still has to follow.
+priv struct Whole { priv text: str, priv here: bool = false }
+priv fn whole(u: Url) -> Whole needs { BaseUrl } {
+    match u {
+        // `//example.com/x` is the address of another website.
+        .Str(text) => Whole { text: if text.starts_with("/") && !text.starts_with("//") { "${BaseUrl.as_str()}$text" } else { text.clone() } }
+        .Current => Whole { text: BaseUrl.as_str(), here: true }
+    }
+}
+priv fn at_path(w: Whole, path: str) -> Whole { if w.here { Whole { text: "${w.text}$path" } } else { w.clone() } }
+
+/// A picture to show with a link to the page.
+pub struct Image { pub url: Url, pub width: Option<u32> = .None, pub height: Option<u32> = .None, pub alt: Option<str> = .None }
+pub fn Image.new<U: ToUrl>(url: U) -> Image { Image { url: U.to_url(url) } }
+/// In pixels. Whoever shows the link can then make room for it before it's there.
+pub fn Image.size(move i: Image, width: u32, height: u32) -> Image { i.width = .Some(width); i.height = .Some(height); i }
+/// What it shows, for those who can't see it.
+pub fn Image.alt(move i: Image, alt: str) -> Image { i.alt = .Some(alt.clone()); i }
+pub trait ToImage { fn to_image(v: Self) -> Image }
+impl ToImage for Image { fn to_image(v: Self) -> Image { v.clone() } }
+impl ToImage for Url { fn to_image(v: Self) -> Image { Image { url: v.clone() } } }
+impl ToImage for str { fn to_image(v: Self) -> Image { Image { url: .Str(v.clone()) } } }
+impl ToImage for Href { fn to_image(v: Self) -> Image { Image.new(v) } }
+
+priv struct Shown { priv url: Whole, priv width: Option<u32>, priv height: Option<u32>, priv alt: Option<str> }
+
+/// What a page or layout says: `#[page("/about", with(Metadata.new().title("About")))]`. What it leaves
+/// out is up to the layouts around it.
+@derive(Default)
+pub struct Metadata {
+    priv title: Said<str>
+    priv description: Said<str>
+    priv canonical: Said<Whole>
+    priv viewport: Said<str>
+    priv robots: Robots
+    priv theme_color: Said<str>
+    priv open_graph: OpenGraph
+    priv twitter: Twitter
+}
+pub fn Metadata.new() -> Metadata { std.Default.default<Metadata>() }
+pub fn Metadata.title(move m: Metadata, title: str) -> Metadata { m.title = .Set(title.clone()); m }
+pub fn Metadata.description(move m: Metadata, description: str) -> Metadata { m.description = .Set(description.clone()); m }
+/// No description, whatever a layout says.
+pub fn Metadata.no_description(move m: Metadata) -> Metadata { m.description = .Removed; m }
+/// The address search engines should keep for this page, when it has several.
+pub fn Metadata.canonical<U: ToUrl>(move m: Metadata, url: U) -> Metadata needs { BaseUrl } { m.canonical = .Set(whole(U.to_url(url))); m }
+pub fn Metadata.no_canonical(move m: Metadata) -> Metadata { m.canonical = .Removed; m }
+/// How wide a phone makes the page. Every page has `width=device-width, initial-scale=1` without this.
+pub fn Metadata.viewport(move m: Metadata, viewport: str) -> Metadata { m.viewport = .Set(viewport.clone()); m }
+pub fn Metadata.no_viewport(move m: Metadata) -> Metadata { m.viewport = .Removed; m }
+/// What search engines may do with the page. As for the next two, a second call only changes what it says.
+pub fn Metadata.robots(move m: Metadata, move robots: Robots) -> Metadata { let old = std.mem.replace(mut m.robots, move robots); m.robots.fill(move old); m }
+/// The colour a phone gives the bar around the page.
+pub fn Metadata.theme_color(move m: Metadata, color: str) -> Metadata { m.theme_color = .Set(color.clone()); m }
+pub fn Metadata.no_theme_color(move m: Metadata) -> Metadata { m.theme_color = .Removed; m }
+/// What a link to the page looks like in a chat or a post.
+pub fn Metadata.open_graph(move m: Metadata, move graph: OpenGraph) -> Metadata { let old = std.mem.replace(mut m.open_graph, move graph); m.open_graph.fill(move old); m }
+/// What Twitter shows, where that differs.
+pub fn Metadata.twitter(move m: Metadata, move twitter: Twitter) -> Metadata { let old = std.mem.replace(mut m.twitter, move twitter); m.twitter.fill(move old); m }
+priv fn Metadata.fill(mut m: Metadata, move from: Metadata) {
+    let Metadata { title, description, canonical, viewport, robots, theme_color, open_graph, twitter } = move from
+    say_too(mut m.title, move title)
+    say_too(mut m.description, move description)
+    say_too(mut m.canonical, move canonical)
+    say_too(mut m.viewport, move viewport)
+    say_too(mut m.theme_color, move theme_color)
+    m.robots.fill(move robots)
+    m.open_graph.fill(move open_graph)
+    m.twitter.fill(move twitter)
+}
+
+/// Both are allowed unless someone says otherwise.
+@derive(Default)
+pub struct Robots { priv index: Said<bool>, priv follow: Said<bool> }
+pub fn Robots.new() -> Robots { std.Default.default<Robots>() }
+/// May the page be found with a search engine?
+pub fn Robots.index(move r: Robots, index: bool) -> Robots { r.index = .Set(index); r }
+/// May its links be followed?
+pub fn Robots.follow(move r: Robots, follow: bool) -> Robots { r.follow = .Set(follow); r }
+priv fn Robots.fill(mut r: Robots, move from: Robots) {
+    let Robots { index, follow } = move from
+    say_too(mut r.index, move index)
+    say_too(mut r.follow, move follow)
+}
+
+@derive(Copy, Eq)
+pub enum OpenGraphType { Website, Article }
+
+/// The title, the description and the address are those of the page unless this says otherwise.
+@derive(Default)
+pub struct OpenGraph {
+    priv title: Said<str>
+    priv description: Said<str>
+    priv url: Said<Whole>
+    priv site_name: Said<str>
+    priv kind: Said<OpenGraphType>
+    priv images: Said<Vec<Shown>>
+}
+pub fn OpenGraph.new() -> OpenGraph { std.Default.default<OpenGraph>() }
+pub fn OpenGraph.title(move g: OpenGraph, title: str) -> OpenGraph { g.title = .Set(title.clone()); g }
+pub fn OpenGraph.description(move g: OpenGraph, description: str) -> OpenGraph { g.description = .Set(description.clone()); g }
+pub fn OpenGraph.url<U: ToUrl>(move g: OpenGraph, url: U) -> OpenGraph needs { BaseUrl } { g.url = .Set(whole(U.to_url(url))); g }
+pub fn OpenGraph.site_name(move g: OpenGraph, name: str) -> OpenGraph { g.site_name = .Set(name.clone()); g }
+pub fn OpenGraph.kind(move g: OpenGraph, kind: OpenGraphType) -> OpenGraph { g.kind = .Set(kind); g }
+/// Adds a picture. The pictures of a page replace those of its layouts.
+pub fn OpenGraph.image<I: ToImage>(move g: OpenGraph, image: I) -> OpenGraph needs { BaseUrl } {
+    let i = I.to_image(image)
+    let all = match std.mem.replace(mut g.images, .Inherit) { .Set(v) => v, _ => [] }
+    all.push(Shown { url: whole(i.url), width: i.width, height: i.height, alt: i.alt.clone() })
+    g.images = .Set(all)
+    g
+}
+/// No picture, whatever a layout says.
+pub fn OpenGraph.no_images(move g: OpenGraph) -> OpenGraph { g.images = .Removed; g }
+priv fn OpenGraph.fill(mut g: OpenGraph, move from: OpenGraph) {
+    let OpenGraph { title, description, url, site_name, kind, images } = move from
+    say_too(mut g.title, move title)
+    say_too(mut g.description, move description)
+    say_too(mut g.url, move url)
+    say_too(mut g.site_name, move site_name)
+    say_too(mut g.kind, move kind)
+    say_too(mut g.images, move images)
+}
+
+@derive(Copy, Eq)
+pub enum TwitterCard { Summary, SummaryLargeImage }
+
+@derive(Default)
+pub struct Twitter { priv card: Said<TwitterCard>, priv site: Said<str>, priv creator: Said<str> }
+pub fn Twitter.new() -> Twitter { std.Default.default<Twitter>() }
+/// Without this, a page with a picture has a large one.
+pub fn Twitter.card(move t: Twitter, card: TwitterCard) -> Twitter { t.card = .Set(card); t }
+/// The account of the website, such as `@acme`.
+pub fn Twitter.site(move t: Twitter, site: str) -> Twitter { t.site = .Set(site.clone()); t }
+/// The account of whoever made the page.
+pub fn Twitter.creator(move t: Twitter, creator: str) -> Twitter { t.creator = .Set(creator.clone()); t }
+priv fn Twitter.fill(mut t: Twitter, move from: Twitter) {
+    let Twitter { card, site, creator } = move from
+    say_too(mut t.card, move card)
+    say_too(mut t.site, move site)
+    say_too(mut t.creator, move creator)
+}
+
+/// What a page and its layouts say together: `metadata()` in a page, layout or component.
+pub struct PageMetadata { priv all: Metadata }
+pub fn PageMetadata.title(p: PageMetadata) -> Option<str> { set_or(p.all.title, .None) }
+pub fn PageMetadata.description(p: PageMetadata) -> Option<str> { set_or(p.all.description, .None) }
+pub fn PageMetadata.canonical(p: PageMetadata) -> Option<str> { whole_text(p.all.canonical) }
+pub fn PageMetadata.viewport(p: PageMetadata) -> Option<str> { set_or(p.all.viewport, .Some("width=device-width, initial-scale=1")) }
+pub fn PageMetadata.theme_color(p: PageMetadata) -> Option<str> { set_or(p.all.theme_color, .None) }
+pub fn PageMetadata.robots(p: PageMetadata) -> PageRobots { PageRobots { index: set_or(p.all.robots.index, .None) ?? true, follow: set_or(p.all.robots.follow, .None) ?? true } }
+pub fn PageMetadata.open_graph(p: PageMetadata) -> PageOpenGraph {
+    let g = p.all.open_graph
+    PageOpenGraph {
+        title: set_or(g.title, p.title()), description: set_or(g.description, p.description()), site_name: set_or(g.site_name, .None), kind: set_or(g.kind, .None) ?? .Website,
+        url: match g.url { .Set(w) => .Some(w.text.clone()), .Inherit => p.canonical(), .Removed => .None },
+        images: (set_or(g.images, .None) ?? []).map { i => PageImage { url: i.url.text.clone(), width: i.width, height: i.height, alt: i.alt.clone() } },
+    }
+}
+pub fn PageMetadata.twitter(p: PageMetadata) -> PageTwitter {
+    let t = p.all.twitter
+    let pictured = if p.all.open_graph.images is .Set(all) { !all.is_empty() } else { false }
+    PageTwitter { card: set_or(t.card, .None) ?? if pictured { .SummaryLargeImage } else { .Summary }, site: set_or(t.site, .None), creator: set_or(t.creator, .None) }
+}
+priv fn whole_text(f: Said<Whole>) -> Option<str> { if f is .Set(w) { .Some(w.text.clone()) } else { .None } }
+
+@derive(Copy, Eq)
+pub struct PageRobots { pub index: bool, pub follow: bool }
+pub struct PageOpenGraph { pub title: Option<str>, pub description: Option<str>, pub url: Option<str>, pub site_name: Option<str>, pub kind: OpenGraphType, pub images: Vec<PageImage> }
+/// `url` is whole.
+pub struct PageImage { pub url: str, pub width: Option<u32>, pub height: Option<u32>, pub alt: Option<str> }
+pub struct PageTwitter { pub card: TwitterCard, pub site: Option<str>, pub creator: Option<str> }
+
+/// Joins what a page and its layouts say, the page first. Generated code calls this before it renders.
+pub fn describe(mut o: Out, req: http.Request, move levels: Vec<Metadata>) { describe_at(mut o, std.text.from_utf8_slice(req.path()) ?? "/", move levels) }
+priv fn describe_at(mut o: Out, path: str, move levels: Vec<Metadata>) {
+    let all = Metadata.new()
+    for m in move levels { all.fill(move m) }
+    if all.canonical is .Set(w) { all.canonical = .Set(at_path(w, path)) }
+    if all.open_graph.url is .Set(w) { all.open_graph.url = .Set(at_path(w, path)) }
+    if all.open_graph.images is .Set(images) { all.open_graph.images = .Set(images.map { i => Shown { url: at_path(i.url, path), ..i.clone() } }) }
+    o.page = .Some(PageMetadata { all })
+}
+/// What `metadata()` gives.
+pub fn metadata(o: Out) -> PageMetadata { o.page.clone() ?? PageMetadata { all: Metadata.new() } }
+
+/// `metadata.tags()`: everything the page says about itself, for its `<head>`.
+pub fn metadata_tags(mut o: Out) {
+    let page = metadata(o)
+    metadata_tag_charset(mut o)
+    metadata_tag_viewport(mut o, page)
+    metadata_tag_title(mut o, page)
+    metadata_tag_description(mut o, page)
+    metadata_tag_canonical(mut o, page)
+    metadata_tag_robots(mut o, page)
+    metadata_tag_theme_color(mut o, page)
+    metadata_tag_open_graph(mut o, page)
+    metadata_tag_twitter(mut o, page)
+}
+pub fn metadata_tag_charset(mut o: Out) { o.raw("<meta charset=\"utf-8\">") }
+pub fn metadata_tag_viewport(mut o: Out, page: PageMetadata) { tag_when(mut o, "<meta name=\"viewport\" content=\"", page.viewport()) }
+pub fn metadata_tag_title(mut o: Out, page: PageMetadata) {
+    if page.title() is .Some(title) {
+        o.raw("<title>")
+        escape_text(title, mut o.buf)
+        o.raw("</title>")
+    }
+}
+pub fn metadata_tag_description(mut o: Out, page: PageMetadata) { tag_when(mut o, "<meta name=\"description\" content=\"", page.description()) }
+pub fn metadata_tag_canonical(mut o: Out, page: PageMetadata) { tag_when(mut o, "<link rel=\"canonical\" href=\"", page.canonical()) }
+/// Nothing when everything is allowed, which is what no tag means.
+pub fn metadata_tag_robots(mut o: Out, page: PageMetadata) {
+    let r = page.robots()
+    if !r.index || !r.follow { tag(mut o, "<meta name=\"robots\" content=\"", if r.follow { "noindex" } else if r.index { "nofollow" } else { "noindex, nofollow" }) }
+}
+pub fn metadata_tag_theme_color(mut o: Out, page: PageMetadata) { tag_when(mut o, "<meta name=\"theme-color\" content=\"", page.theme_color()) }
+pub fn metadata_tag_open_graph(mut o: Out, page: PageMetadata) {
+    let g = page.open_graph()
+    tag(mut o, "<meta property=\"og:type\" content=\"", match g.kind { .Website => "website", .Article => "article" })
+    tag_when(mut o, "<meta property=\"og:title\" content=\"", g.title)
+    tag_when(mut o, "<meta property=\"og:description\" content=\"", g.description)
+    tag_when(mut o, "<meta property=\"og:site_name\" content=\"", g.site_name)
+    tag_when(mut o, "<meta property=\"og:url\" content=\"", g.url)
+    for i in g.images {
+        tag(mut o, "<meta property=\"og:image\" content=\"", i.url)
+        if i.width is .Some(n) { tag(mut o, "<meta property=\"og:image:width\" content=\"", "$n") }
+        if i.height is .Some(n) { tag(mut o, "<meta property=\"og:image:height\" content=\"", "$n") }
+        tag_when(mut o, "<meta property=\"og:image:alt\" content=\"", i.alt)
+    }
+}
+pub fn metadata_tag_twitter(mut o: Out, page: PageMetadata) {
+    let t = page.twitter()
+    tag(mut o, "<meta name=\"twitter:card\" content=\"", match t.card { .Summary => "summary", .SummaryLargeImage => "summary_large_image" })
+    tag_when(mut o, "<meta name=\"twitter:site\" content=\"", t.site)
+    tag_when(mut o, "<meta name=\"twitter:creator\" content=\"", t.creator)
+}
+priv fn tag(mut o: Out, start: str, value: str) {
+    o.raw(start)
+    escape_attribute(value, mut o.buf)
+    o.raw("\">")
+}
+priv fn tag_when(mut o: Out, start: str, value: Option<str>) { if value is .Some(v) { tag(mut o, start, v) } }

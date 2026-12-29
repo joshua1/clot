@@ -1,0 +1,11 @@
+/// Topcoat's `cloudflare-worker` example: an app that runs in a Cloudflare Worker.
+Package {
+    name: "edgedemo"
+    entry: "edgedemo.main"
+    ffi: Ffi { symbols: ["clot_fetch"] }
+    deps: [
+        Dep { name: "worker", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

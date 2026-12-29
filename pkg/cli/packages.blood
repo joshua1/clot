@@ -1,0 +1,108 @@
+namespace clotcli
+
+// `clot add`: copies a package that not every app needs into the app's `clot` folder, and names it in `package.blood`.
+
+/// A package an app can add: the folders it's made of, and the lines for `package.blood`.
+priv struct Extra { name: str, about: str, folders: Vec<str>, deps: Vec<str>, next: str }
+priv const CAPS: str = "caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]"
+priv fn extras() -> Vec<Extra> { [
+    Extra { name: "htmx", about: "what htmx's requests say, and answers that tell it what to do", folders: ["htmx"], deps: ["Dep { name: \"htmx\", $CAPS }"], next: "Load htmx in the layout, as in clot's htmx example." }
+    Extra { name: "datastar", about: "Datastar's signals, and the events that change a page", folders: ["datastar"], deps: ["Dep { name: \"datastar\", $CAPS }"], next: "Load Datastar in the layout, as in clot's datastar example." }
+    Extra { name: "alpine_ajax", about: "what Alpine AJAX asks for", folders: ["alpine_ajax"], deps: ["Dep { name: \"alpine_ajax\", $CAPS }"], next: "Load Alpine AJAX in the layout, as in clot's alpine-ajax example." }
+    Extra { name: "openapi", about: "a description of the app's API, for other programs", folders: ["openapi"], deps: ["Dep { name: \"openapi\", $CAPS }"], next: "Serve `openapi.OpenApi.new(\"My API\", \"1.0.0\").generate(openapi.router())?` from a route." }
+    Extra { name: "l10n", about: "translations, and numbers and dates in the visitor's language", folders: ["l10n", "fluent"], deps: ["Dep { name: \"l10n\", $CAPS }"], next: "Write `messages!(\"./l10n/{locale}.ftl\")` in src/app.clot, and put the texts in files such as src/l10n/en.ftl." }
+    Extra { name: "mail", about: "mail whose HTML is a view", folders: ["mail"], deps: ["Dep { name: \"mail\", $CAPS }"], next: "Provide a transport in main.blood, such as `mail.FileTransport(\"outbox\")`." }
+    Extra { name: "worker", about: "the app as a Cloudflare Worker", folders: ["worker"], deps: ["Dep { name: \"worker\", $CAPS, allow_ffi: true }"], next: "Clot's cloudflare-worker example has the files a Worker needs beside the app: `fetch` in main.blood, index.mjs, build.sh and wrangler.toml." }
+    Extra {
+        name: "rpc", about: "calls of blood-rpc procedures from pages", folders: ["rpc"], next: "Put `#[rpc]` on the layer that has your procedures."
+        deps: [
+            "Dep { name: \"clotrpc\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }"
+            "Dep { name: \"rpc\", source: .Git { url: \"https://github.com/kulterryan/blood-rpc.git\", tag: \"v0.2.0\", path: \"rpc\" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }"
+        ]
+    }
+] }
+priv fn extra_named(said: str) -> Extra fails { Trouble } {
+    let all = extras()
+    for x in all { if x.name == said.replace("-", "_") { return x.clone() } }
+    fail Trouble { message: "there is no package `$said`. These are: ${std.text.join(all.map { x => x.name.clone() }, ", ")}" }
+}
+/// The files of a package, by their path in `clot`.
+priv fn files_of(x: Extra) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    for (path, text) in optional() { if x.folders.contains(path.split("/")[0]) { files.push((path.clone(), text.clone())) } }
+    files
+}
+
+/// Where the `[` at `open` closes. Quoted text and comments don't count.
+priv fn closing(b: [u8], open: u64) -> Option<u64> {
+    let (depth, i) = (0u64, open)
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { i += 1; while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } } }
+        else if c == '/' && i + 1 < b.len() && b[i + 1] == '/' { while i < b.len() && b[i] != '\n' { i += 1 } }
+        else if c == '[' || c == '{' || c == '(' { depth += 1 }
+        else if c == ']' || c == '}' || c == ')' { depth -= 1; if depth == 0 { return if c == ']' { .Some(i) } else { .None } } }
+        i += 1
+    }
+    .None
+}
+/// `package.blood` with a package's lines, unless they are there. `None` if it isn't clear where they go.
+priv fn with_deps(manifest_text: str, x: Extra) -> Option<str> {
+    let text = manifest_text.clone()
+    let there = deps_of(plain_lines(text))
+    for dep in x.deps {
+        if there.contains(value_of(dep, "name:") ?? "") { continue }
+        // The list may follow a comment that has the word too.
+        let at: u64 = 0
+        for line in text.split("\n") { if line.trim().starts_with("deps:") && line.contains("[") { break }; at += line.len() + 1 }
+        if at >= text.len() { return .None }
+        let b: [u8] = text
+        while b[at] != '[' { at += 1 }
+        let .Some(end) = closing(b, at) else { return .None }
+        let before = text[..end].clone()
+        while before.ends_with(" ") || before.ends_with("\n") { before = before[..before.len() - 1].clone() }
+        text = "$before\n        $dep\n    ${text[end..]}"
+    }
+    .Some(text)
+}
+/// `workspace.blood` without the permissions that go through `http` to TLS: a package that uses TLS itself, as `mail`
+/// does, has its own, and Blood refuses both.
+priv fn without_tls_grants(text: str) -> str {
+    std.text.join(text.split("\n").filter { l => let t = l.trim(); !(t.starts_with("Grant { via: [\"http\", \"tls\"]") || t.starts_with("Grant { via: [\"http\", \"tls.io\"]")) }, "\n")
+}
+
+/// `clot add NAME...`.
+priv fn add_packages(folder: str, names: Vec<str>, force: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let all = extras()
+    if names.is_empty() {
+        for x in all { let name = x.name.clone(); while name.len() < 13 { name.push(" ") }; say("$name${x.about}\n") }
+        return 0
+    }
+    let chosen: Vec<Extra> = []
+    for n in names { chosen.push(extra_named(n)?) }
+    let app = std.sys.Fs.resolve(folder)?
+    let root = workspace_of(app) ?? app.clone()
+    if !is_there(std.path.join(root, "clot/web")) { fail Trouble { message: "there is no copy of clot in $root. `clot add` works in an app that `clot new` made" } }
+    let (package, space) = (std.path.join(app, "package.blood"), std.path.join(root, "workspace.blood"))
+    let deps = std.sys.Fs.read_text(package)?
+    let grants = text_at(space)
+    // Nothing is written before all of it is known to work.
+    let files: Vec<(str, str)> = []
+    for x in chosen {
+        deps = with_deps(deps, x) ?? fail Trouble { message: "I can't find the list `deps: [...]` in $package. Add to it:\n\n  ${std.text.join(x.deps, "\n  ")}\n" }
+        if x.name == "mail" { grants = without_tls_grants(grants) }
+        for (path, text) in files_of(x) {
+            let full = std.path.join(root, "clot/$path")
+            if is_there(full) && text_at(full) == text { continue }
+            if is_there(full) && !force { fail Trouble { message: "clot/$path is there already, and isn't the one this version of clot has. `--force` replaces it" } }
+            files.push((full, text.clone()))
+        }
+    }
+    for (path, text) in files { std.sys.Fs.make_dir_all(std.path.parent(path) ?? root)?; std.sys.write_text(path, text)? }
+    if deps != std.sys.Fs.read_text(package)? { std.sys.write_text(package, deps)? }
+    if grants != text_at(space) { std.sys.write_text(space, grants)? }
+    for x in chosen { say("clot: `${x.name}` is in clot/${std.text.join(x.folders, " and clot/")}. ${x.next}\n") }
+    let locked = lock(root)
+    if !locked.is_empty() { fail Trouble { message: "I couldn't fetch Blood's packages, so run `blood pkg lock` first:\n$locked" } }
+    0
+}

@@ -1,0 +1,42 @@
+namespace tododemo
+
+test "a page shows what a procedure added" {
+    provide { Todos.Memory, std.sys.Stdio.Capture } {
+        provide { tododemo.clotapp.Live, Api, rpc.Observer.Noop, rpc.Http } {
+            provide { rpc.Call.Loopback } {
+                let api = rpc.Client.new("http://local")
+                let milk = api.call(ADD, NewTodo { title: Title("Buy <milk>") })?
+                assert api.call(FINISH, ById { id: milk.id })?.done
+                assert (try api.call(FINISH, ById { id: 9 })).err() == .Some(rpc.not_found("no todo 9"))
+                assert api.call(LIST, rpc.Empty {})?.len() == 1
+            }
+            assert (clotweb.ask(http.TestReq.get("/")).body_text()?).contains("<li><s>Buy &lt;milk&gt;</s></li>")
+        }
+    }
+}
+
+/// The answer to the browser's call of `proc`, by its place in the app.
+priv fn from_browser(proc: u64, input: str) -> (u16, str) needs { clotweb.Pages, std.sys.Stdio } {
+    let url = clotweb.Pages.procedures()[proc].pattern.clone()
+    let res = clotweb.ask(http.TestReq.post(url).header("Content-Type", "application/json").body_text("[$input]"))
+    (res.status, (res.body_text() ?? "?").replace("\"", "'"))
+}
+
+test "a page's own code calls the same procedures" {
+    provide { Todos.Memory, std.sys.Stdio.Capture } {
+        provide { tododemo.clotapp.Live } {
+            let (ok, added) = from_browser(0, "{\"t\":\"Record\",\"v\":{\"title\":\"Buy <milk>\"}}")
+            assert ok == 200
+            assert added == "{'t':'Result','ok':{'t':'Record','v':{'id':{'t':'usize','bits':64,'v':'1'},'title':'Buy <milk>','done':false}}}"
+            // The type's rule holds here too, and the message says what it is.
+            let (refused, why) = from_browser(0, "{\"t\":\"Record\",\"v\":{\"title\":\"\"}}")
+            assert refused == 200
+            assert why.starts_with("{'t':'Result','err':{'t':'Record','v':{'code':'invalid_input','message':'")
+            assert why.contains("Title")
+            let (_s, missing) = from_browser(1, "{\"t\":\"Record\",\"v\":{\"id\":{\"t\":\"usize\",\"bits\":64,\"v\":\"9\"}}}")
+            assert missing.contains("'code':'not_found','message':'no todo 9'")
+            assert from_browser(1, "{\"id\":9}").0 == 400
+            assert Todos.all().len() == 1
+        }
+    }
+}

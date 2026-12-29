@@ -1,0 +1,64 @@
+// Lets visitors choose the language of the app.
+namespace admin.language
+
+messages!("{mod}/l10n/{locale}.ftl")
+
+@derive(http.Query)
+pub struct Choice {
+    locale: l10n.Locale,
+    return_to: str,
+}
+
+#[route(POST)]
+pub fn choose(Form(form): Form<Choice>) needs { Cookies } fails { Error } {
+    if !admin.locales().contains(form.locale) { fail bad_request("unsupported language") }
+    admin.choose_locale(form.locale)
+    fail admin.common.see_back(form.return_to)
+}
+
+/// A button that opens a menu of the app's languages and switches to the one picked.
+#[component]
+pub fn language_menu(return_to: str) -> View needs { l10n.Here } {
+    let menu = element_id()
+    let current = l10n.locale()
+
+    view! {
+        dropdown_menu(
+            dropdown_menu_trigger(
+                target: menu,
+                attrs: attributes! {
+                    class=(admin.ui.button_variants(admin.ui.ButtonVariant.Ghost, admin.ui.ButtonSize.Icon))
+                    aria-label=(t!(change_language))
+                    title=(t!(change_language))
+                },
+                icon(data: iconify_icon!("lucide:languages"))
+            )
+            dropdown_menu_content(
+                id: menu,
+                align: admin.ui.FloatingAlign.End,
+                <form method="post" action=(href!(choose))>
+                    <input type="hidden" name="return_to" value=(return_to)>
+                    for option in admin.locales() {
+                        dropdown_menu_item(
+                            attrs: attributes! {
+                                type="submit"
+                                name="locale"
+                                value=(option)
+                                lang=(option.id())
+                                aria-current=(then_some(option == current, "true"))
+                            },
+                            // Names each language in itself, such as "Deutsch".
+                            (t!(language).resolve_in(option))
+                            if option == current {
+                                icon(
+                                    data: iconify_icon!("lucide:check"),
+                                    attrs: attributes! { class="ml-auto" }
+                                )
+                            }
+                        )
+                    }
+                </form>
+            )
+        )
+    }
+}

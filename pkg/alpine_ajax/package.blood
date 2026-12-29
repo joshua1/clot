@@ -1,0 +1,8 @@
+/// Helpers for apps that use [Alpine AJAX](https://alpine-ajax.js.org): what its requests ask for.
+Package {
+    name: "alpine_ajax"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,77 @@
+namespace clotweb
+
+/// Writes `v` for the browser and reads it back.
+priv fn there_and_back<T: Js>(v: T) -> T fails { Unfit } {
+    let b = std.bytes.Bytes.new()
+    T.json(v, mut b)
+    T.from_js(std.json.Cursor.new(plain_json(b)))?
+}
+priv fn fits<T: Js>(json: str) -> bool { (try T.from_js(std.json.Cursor.new(json))).is_ok() }
+
+test "every value comes back as it was" {
+    assert there_and_back(std.i64.MIN)? == std.i64.MIN
+    assert there_and_back(std.u64.MAX)? == std.u64.MAX
+    assert there_and_back(-5i32)? == -5
+    assert there_and_back(200u8)? == 200
+    assert there_and_back(7u32)? == 7
+    assert there_and_back(0.5f64)? == 0.5
+    assert there_and_back(true)?
+    let text: str = "a \"b\" <c> & &quot; &amp;lt; \\ \n é"
+    assert there_and_back(text)? == text
+    let list: Vec<Option<str>> = [.Some("x"), .None]
+    assert there_and_back(list)? == list
+}
+test "a value of another type is refused" {
+    assert fits<i64>("{\"t\":\"i64\",\"bits\":64,\"v\":\"5\"}")
+    for bad in ["5", "\"5\"", "null", "{}", "{\"t\":\"i64\",\"bits\":64,\"v\":5}", "{\"t\":\"i64\",\"bits\":32,\"v\":\"5\"}",
+        "{\"t\":\"i32\",\"bits\":64,\"v\":\"5\"}", "{\"t\":\"i64\",\"bits\":64,\"v\":\"05\"}", "{\"t\":\"i64\",\"bits\":64,\"v\":\"+5\"}",
+        "{\"t\":\"i64\",\"bits\":64,\"v\":\"9223372036854775808\"}", "{\"t\":\"i64\",\"bits\":64,\"v\":\"\"}"] { assert !fits<i64>(bad) }
+    assert !fits<u8>("{\"t\":\"u8\",\"bits\":8,\"v\":\"256\"}")
+    assert !fits<i32>("{\"t\":\"i32\",\"bits\":32,\"v\":\"2147483648\"}")
+    assert !fits<u64>("{\"t\":\"usize\",\"bits\":64,\"v\":\"-1\"}")
+    assert !fits<bool>("1") && !fits<str>("true") && !fits<f64>("\"1\"")
+    assert !fits<Vec<bool>>("{\"t\":\"Vec\",\"bits\":64,\"v\":[true,1]}")
+    assert !fits<Vec<bool>>("[true]")
+}
+
+type Percent = u8 where self <= 100
+@derive(Eq, Show, Js)
+struct Place { street: str, city: str }
+@derive(Eq, Show, Js)
+struct Parcel { weight: u32, to: Place, full: Percent, notes: Vec<str>, outcome: Result<u16, str> }
+
+priv fn parcel() -> Parcel { Parcel { weight: 3, to: Place { street: "1 \"A\" St", city: "<Oslo>" }, full: 40, notes: ["a & b"], outcome: .Err("late") } }
+
+test "records come back as they were" {
+    assert there_and_back(parcel())? == parcel()
+    let good: Result<u16, str> = .Ok(7)
+    assert there_and_back(good)? == good
+    there_and_back(())?
+    let b = std.bytes.Bytes.new()
+    Js.json(Place { street: "x", city: "y" }, mut b)
+    assert b.to_str()?.replace("&quot;", "'") == "{'t':'Record','v':{'street':'x','city':'y'}}"
+}
+test "a record with other fields, or one that breaks a rule, is refused" {
+    let place = "{\"t\":\"Record\",\"v\":{\"street\":\"x\",\"city\":\"y\"}}"
+    assert fits<Place>(place)
+    for (old, new) in [("city", "town"), ("\"city\":\"y\"", "\"city\":1"), (",\"city\":\"y\"", ""), ("\"y\"", "\"y\",\"zip\":\"1\""), ("Record", "Vec"), ("\"y\"", "\"y\",\"city\":\"z\"")] {
+        assert !fits<Place>(place.replace(old, new))
+    }
+    let b = std.bytes.Bytes.new()
+    Js.json(parcel(), mut b)
+    let json = std.text.from_utf8(plain_json(b))?
+    assert fits<Parcel>(json)
+    assert !fits<Parcel>(json.replace("\"v\":\"40\"", "\"v\":\"101\""))
+}
+test "an argument as ordinary JSON" {
+    let b = std.bytes.Bytes.new()
+    Js.json(parcel(), mut b)
+    let json = std.text.from_utf8(plain_json(b))?
+    let whole = json.replace(",\"outcome\":{\"t\":\"Result\",\"err\":\"late\"}", "")
+    assert Sent { args: [whole] }.plain(0)? == "{\"weight\":3,\"to\":{\"street\":\"1 \\\"A\\\" St\",\"city\":\"<Oslo>\"},\"full\":40,\"notes\":[\"a & b\"]}"
+    let some = "[{\"t\":\"Option\",\"v\":null},{\"t\":\"Option\",\"v\":true},{\"t\":\"str\",\"v\":\"x\"},1.5,{\"t\":\"usize\",\"bits\":64,\"v\":\"18446744073709551615\"},{\"t\":\"i64\",\"bits\":64,\"v\":\"-7\"}]"
+    assert Sent { args: [some] }.plain(0)? == "[null,true,\"x\",1.5,18446744073709551615,-7]"
+    for bad in ["{}", "{\"a\":1}", "{\"t\":\"i64\",\"v\":\"1,2\"}", "{\"t\":\"Signal\",\"v\":true}", "{\"t\":\"Record\",\"v\":1}", "{\"t\":1,\"v\":1}"] {
+        assert (try Sent { args: [bad.clone()] }.plain(0)).is_err()
+    }
+}

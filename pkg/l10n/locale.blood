@@ -1,0 +1,158 @@
+namespace l10n
+
+/// The text isn't a locale.
+@derive(Eq)
+pub struct BadLocale { pub text: str, pub why: str }
+impl std.Show for BadLocale { fn show(e: BadLocale, mut out: str) { out.push("`${e.text}` isn't a locale: ${e.why}") } }
+
+/// Which way a language is written.
+@derive(Eq, Copy)
+pub enum Direction { Ltr, Rtl }
+/// `ltr` or `rtl`, as in `<html dir=(…)>`.
+pub fn Direction.as_str(d: Direction) -> str { match d { .Ltr => "ltr", .Rtl => "rtl" } }
+impl std.Show for Direction { fn show(d: Direction, mut out: str) { out.push(d.as_str()) } }
+impl clotweb.Attr for Direction { fn attr(d: Self, mut o: clotweb.Out, open: str) { clotweb.Attr.attr(d.as_str(), mut o, open) } }
+impl clotweb.Node for Direction { fn put(d: Self, mut o: clotweb.Out) { clotweb.Node.put(d.as_str(), mut o) } }
+
+/// A language with an optional script and country: `en`, `zh-Hant`, `de-CH`.
+@derive(Eq, Hash)
+pub struct LanguageId { priv tag: fluent.Tag }
+impl std.Show for LanguageId { fn show(id: LanguageId, mut out: str) { out.push(id.tag.id()) } }
+impl clotweb.Attr for LanguageId { fn attr(id: Self, mut o: clotweb.Out, open: str) { clotweb.Attr.attr(id.tag.id(), mut o, open) } }
+impl clotweb.Node for LanguageId { fn put(id: Self, mut o: clotweb.Out) { clotweb.Node.put(id.tag.id(), mut o) } }
+/// `und` when the language isn't known.
+pub fn LanguageId.language(id: LanguageId) -> str { id.tag.language.clone() }
+/// `Hant` of `zh-Hant`.
+pub fn LanguageId.script(id: LanguageId) -> Option<str> { id.tag.script.clone() }
+/// `CH` of `de-CH`. It can also be a larger area, as in `es-419`.
+pub fn LanguageId.country(id: LanguageId) -> Option<str> { id.tag.country.clone() }
+/// `valencia` of `ca-valencia`.
+pub fn LanguageId.variants(id: LanguageId) -> Vec<str> { id.tag.variants.clone() }
+/// The way the language is written, for `<html dir=(…)>`.
+pub fn LanguageId.direction(id: LanguageId) -> Direction { if id.tag.right_to_left() { .Rtl } else { .Ltr } }
+/// With names that are no longer used replaced: `iw` becomes `he`.
+pub fn LanguageId.canonicalize(id: LanguageId) -> LanguageId { LanguageId { tag: id.tag.canonical() } }
+/// With the script and country that go without saying: `en` becomes `en-Latn-US`.
+pub fn LanguageId.maximize(id: LanguageId) -> LanguageId { LanguageId { tag: id.tag.likely() } }
+
+/// A language as someone wants it: a [[LanguageId]], and what follows it in a tag such as `en-u-hc-h12`.
+@derive(Eq, Hash)
+pub struct Locale { priv tag: fluent.Tag }
+impl std.Show for Locale { fn show(l: Locale, mut out: str) { out.push("${l.tag}") } }
+impl clotweb.Attr for Locale { fn attr(l: Self, mut o: clotweb.Out, open: str) { clotweb.Attr.attr("${l.tag}", mut o, open) } }
+impl clotweb.Node for Locale { fn put(l: Self, mut o: clotweb.Out) { clotweb.Node.put("${l.tag}", mut o) } }
+/// Reads `de-CH`. In a `.clot` file, `locale!("de-CH")` is checked while the app is built and can't fail.
+pub fn Locale.parse(text: str) -> Locale fails { BadLocale } {
+    let read: Result<fluent.Tag, fluent.BadTag> = try fluent.Tag.parse(text)
+    match read { .Ok(tag) => Locale { tag }, .Err(e) => fail BadLocale { text: e.tag.clone(), why: e.why.clone() } }
+}
+/// Compiled code calls this for `locale!("…")`, whose text the compiler has checked.
+pub fn Locale.clot_known(text: str) -> Locale { Locale { tag: (try fluent.Tag.parse(text)).ok() ?? fluent.Tag.unknown() } }
+/// The locale that stands for none, `und`.
+pub fn Locale.unknown() -> Locale { Locale { tag: fluent.Tag.unknown() } }
+pub fn Locale.id(l: Locale) -> LanguageId { let tag = l.tag.clone(); tag.extensions = ""; LanguageId { tag } }
+/// What follows the language, as `u-hc-h12`, or nothing.
+pub fn Locale.extensions(l: Locale) -> str { l.tag.extensions.clone() }
+pub fn Locale.canonicalize(l: Locale) -> Locale { Locale { tag: l.tag.canonical() } }
+/// The way the language is written: the same as `id().direction()`.
+pub fn Locale.direction(l: Locale) -> Direction { l.id().direction() }
+
+/// In an address, a locale is a part of the path or a value of the query.
+impl http.ParamValue for Locale {
+    fn from_param(value: str) -> Self fails { http.ParamError } {
+        let read: Result<Locale, BadLocale> = try Locale.parse(value)
+        match read { .Ok(l) => l.clone(), .Err(_) => fail http.ParamError.InvalidValue { text: value.clone(), expected: "a locale" } }
+    }
+    fn write_param(value: Self, mut out: str) { out.push("${value.tag}") }
+}
+priv fn json_locale(at: u64, text: str) -> Locale fails { std.json.Bad } {
+    let read: Result<Locale, BadLocale> = try Locale.parse(text)
+    match read { .Ok(l) => l.clone(), .Err(_) => fail std.json.Bad { at, field: .None, expected: "a locale", found: .Str } }
+}
+/// In JSON, a locale is text.
+impl std.Json for Locale {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json("${x.tag}", mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { json_locale(at, std.Json.from_json(bytes, mut at)?)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { json_locale(at, std.Json.from_json(bytes, mut at)?)? }
+    fn absent() -> Self fails { std.json.Bad } { json_locale(0, std.Json.absent()?)? }
+}
+
+/// The locale of `available` that suits `requested` best, going through what's requested in order. A language in
+/// another country suits too: whoever wants `en-GB` gets `en-US` when that's what there is. Another script doesn't, as
+/// not everyone who reads `zh-Hans` reads `zh-Hant`.
+pub fn negotiate(requested: Vec<Locale>, available: Vec<Locale>) -> Option<Locale> {
+    let same: Vec<fluent.Tag> = []
+    let likely: Vec<fluent.Tag> = []
+    for a in available { let c = a.tag.canonical(); c.extensions = ""; likely.push(c.likely()); same.push(c) }
+    for r in requested {
+        let want = r.tag.canonical()
+        want.extensions = ""
+        for i in 0..same.len() { if same[i] == want { return .Some(available[i].clone()) } }
+        let wide = want.likely()
+        for i in 0..likely.len() { if same_language(likely[i], wide) && likely[i].country == wide.country { return .Some(available[i].clone()) } }
+        for i in 0..likely.len() { if same_language(likely[i], wide) { return .Some(available[i].clone()) } }
+    }
+    .None
+}
+priv fn same_language(a: fluent.Tag, b: fluent.Tag) -> bool { a.language == b.language && a.script == b.script }
+
+/// The locale of `available` whose texts are right for `locale`: itself, or one it falls back to, as `de` for `de-CH`.
+/// Other than `negotiate` this never picks another language or another country.
+pub fn lookup(locale: Locale, available: Vec<Locale>) -> Option<Locale> {
+    let forms: Vec<str> = []
+    for a in available { forms.push(a.tag.form()) }
+    let found = locale.tag.found_in(forms)
+    if found.is_empty() { .None } else { .Some(available[found[0]].clone()) }
+}
+
+/// The languages the visitor's browser asks for, the most wanted one first. Pass them to [[negotiate]].
+pub fn accept_language(req: http.Request) -> Vec<Locale> { wanted(req.header("accept-language") ?? "") }
+priv fn wanted(header: str) -> Vec<Locale> {
+    let found: Vec<(u64, Locale)> = []
+    for entry in header.split(",") {
+        let parts = entry.split(";")
+        let weight: Option<u64> = .Some(1000)
+        for i in 1..parts.len() {
+            let p = parts[i].clone()
+            let eq: Option<u64> = try p.find("=")
+            let .Some(k) = eq else { weight = .None; break }
+            if std.text.ascii_lower_str(p[0..k].trim().clone()) == "q" { weight = weight_of(p[k + 1..].trim().clone()) }
+            if weight is .None { break }
+        }
+        let tag = parts[0].trim().clone()
+        let .Some(w) = weight else { continue }
+        if w == 0 || tag == "*" { continue }
+        let read: Option<Locale> = (try Locale.parse(tag)).ok()
+        if read is .Some(l) { found.push((w, l.canonicalize())) }
+    }
+    // Those wanted as much as each other stay in the order they're in.
+    let out: Vec<Locale> = []
+    for _ in 0..found.len() {
+        let best: u64 = 0
+        for i in 1..found.len() { if found[i].0 > found[best].0 { best = i } }
+        out.push(found[best].1.clone())
+        found[best].0 = 0
+    }
+    out
+}
+/// `0.8` is 800. There are three digits after the point at most.
+priv fn weight_of(text: str) -> Option<u64> {
+    let parts = text.split(".")
+    let after = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if parts.len() > 2 || after.len() > 3 { return .None }
+    let n: u64 = match parts[0] { "0" => 0, "1" => 1000, _ => return .None }
+    let scale: u64 = 100
+    for i in 0..after.len() {
+        let c = after.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n += (c - '0').to_u64() * scale
+        scale = scale / 10
+    }
+    if n > 1000 { .None } else { .Some(n) }
+}
+
+/// The locale that what's being made is for. Provide it in a `#[layer]`: `provide { l10n.In(locale) } { next.run(req)? }`.
+pub service Here { fn now() -> Locale; }
+pub layer In(at: Locale): Here { fn now() -> Locale { at.clone() } }
+/// The locale of whoever this is for.
+pub fn locale() -> Locale needs { Here } { Here.now() }

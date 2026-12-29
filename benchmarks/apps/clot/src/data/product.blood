@@ -1,0 +1,62 @@
+namespace harbor
+
+/// The product fields that lists show.
+@derive(std.Json)
+pub struct ProductSummary {
+    pub id: u32
+    pub slug: str
+    pub name: str
+    pub category: str
+    pub price_cents: u32
+    pub compare_at_cents: Option<u32>
+    pub rating: f64
+    pub review_count: u32
+    pub stock: u32
+    pub color: Color
+    pub tagline: str
+    pub created_at: Day
+    pub featured: bool
+}
+
+/// A product from `products.json`.
+@derive(std.Json)
+pub struct Product {
+    @std.Json(flatten)
+    pub summary: ProductSummary
+    pub description: str
+    pub specs: Vec<Spec>
+    pub related: Vec<u32>
+    pub reviews: Vec<Review>
+}
+
+/// The most a customer can add to the cart at once.
+pub fn ProductSummary.max_quantity(p: ProductSummary) -> u32 { std.num.min(p.stock, 10) }
+pub fn ProductSummary.is_sold_out(p: ProductSummary) -> bool { p.stock == 0 }
+/// The rating in tenths of a star, for example `43` for a 4.3 rating.
+pub fn ProductSummary.rating_tenths(p: ProductSummary) -> u32 { (p.rating * 10.0).round().to_u32() }
+
+/// One row of a product's specification table.
+@derive(std.Json)
+pub struct Spec { pub label: str, pub value: str }
+
+/// A customer review of a product.
+@derive(std.Json)
+pub struct Review { pub author: str, pub rating: u32, pub title: str, pub body: str, pub date: Day }
+
+/// The color swatch of a product.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Color { Charcoal, Sand, Sage, Navy, Terracotta, Ochre, Plum, Sky }
+
+pub fn Color.label(c: Color) -> str {
+    match c {
+        .Charcoal => "Charcoal"
+        .Sand => "Sand"
+        .Sage => "Sage"
+        .Navy => "Navy"
+        .Terracotta => "Terracotta"
+        .Ochre => "Ochre"
+        .Plum => "Plum"
+        .Sky => "Sky"
+    }
+}

@@ -1,0 +1,5 @@
+namespace runtimedemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, runtimedemo.Orders.Memory, runtimedemo.clotapp.Live } { clotweb.start(4710)? }
+}

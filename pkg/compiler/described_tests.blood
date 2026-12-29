@@ -1,0 +1,57 @@
+namespace clotc
+
+priv const ACME: str = "#[layout(with(Metadata.new().title(\"Acme\")))]\nfn root(slot: Slot) -> View { view! { <head>metadata.tags()</head>(slot) } }\n"
+
+test "a page is described before it's rendered, by itself first and then by its layouts" {
+    let (page, app) = both("$ACME#[page(\"/about\", with(Metadata.new().title(\"About\").no_description()))]\nfn about() -> View { view! { x } }\n")
+    assert page.contains("pub fn clot_meta_root(clot_req: http.Request) -> clotweb.Metadata { let _ = clot_req; clotweb.Metadata.new().title(\"Acme\") }")
+    assert page.contains("pub fn clot_meta_about(clot_req: http.Request) -> clotweb.Metadata { let _ = clot_req; clotweb.Metadata.new().title(\"About\").no_description() }")
+    assert page.contains("clotweb.metadata_tags(mut clot_o);")
+    assert app.contains("0 => { clotweb.describe(mut clot_o, req, [app.clot_meta_about(req), app.clot_meta_root(req)]); app.root(mut clot_o, { mut clot_o => app.about(mut clot_o); }); }")
+}
+test "metadata can come from what the page takes from the request" {
+    let (page, app) = both("$ACME#[page(\n    \"/products/{id}\",\n    with({\n        let p = find(id)?\n        Metadata.new().title(p.name).open_graph(OpenGraph.new().image(Image.new(\"/a.png\").alt(\"$$id\")))\n    }),\n)]\nfn product(id: u32, req: Request) -> View needs { Db } fails { Error, Lost } { view! { (find(id)?.name) } }\n")
+    let lines = page.lines()
+    assert lines[5].starts_with("pub fn clot_meta_product(clot_req: http.Request) -> clotweb.Metadata needs { Db, clotweb.BaseUrl } fails { clotweb.Error, Lost } { let id: u32 = clotweb.path_value<u32>(clot_req, 0) ?? return clotweb.Metadata.new(); ")
+    // Each line stays where it was.
+    assert lines[6] == "        let p = find(id)?" && lines[7].contains("clotweb.OpenGraph.new().image(clotweb.Image.new(\"/a.png\").alt(\"$$id\"))") && lines[10].contains("fn product(mut clot_o: clotweb.Out, id: u32, req: http.Request)")
+    assert app.contains("[try { app.clot_meta_product(req)? } catch { clotweb.Error { status, message, headers } => fail clotweb.Error { status, message, headers }, _ => fail clotweb.broken(\"app.Lost\") }, app.clot_meta_root(req)]); ")
+    assert app.contains("pub layer Live: clotweb.Pages needs { app.Db, clotweb.BaseUrl } {")
+}
+test "the request itself, text with values, and a layout with a part of its address" {
+    let (page, app) = both("#[layout(\"/{shop}\", with(Metadata.new().title(\"Shop $$shop\")))]\nfn shop(shop: str, slot: Slot) -> View { view! { metadata.tags() (slot) } }\n#[page(\"/{shop}/all\", with(Metadata.new().description(host(req))))]\nfn all(req: Request) -> View { view! { x } }\n")
+    assert page.contains("pub fn clot_meta_shop(clot_req: http.Request) -> clotweb.Metadata fails { clotweb.Error } { let shop: str = clotweb.path_value<str>(clot_req, 0)")
+    assert page.contains("pub fn clot_meta_all(clot_req: http.Request, req: http.Request) -> clotweb.Metadata fails { clotweb.Error } {")
+    assert app.contains("clotweb.describe(mut clot_o, req, [app.clot_meta_all(req, req)?, app.clot_meta_shop(req)?]); ")
+}
+test "a component reads the metadata, also under Topcoat's names" {
+    let (page, app) = both("#[layout(with(Metadata.new().title(\"Acme\")))]\nfn root(slot: Slot) -> View { view! { heading() metadata::tag::title(metadata: metadata()) (slot) } }\n#[component]\nfn heading() -> View { let page = metadata(); view! { <h1>(page.title())</h1> metadata.tag.robots(metadata: page) } }\n#[page(\"/\")]\nfn home() -> View { view! { x } }\n")
+    assert page.contains("let page = clotweb.metadata(clot_o);") && page.contains("clotweb.metadata_tag_robots(mut clot_o, page);")
+    assert page.contains("clotweb.metadata_tag_title(mut clot_o, clotweb.metadata(clot_o));")
+    assert app.contains("clotweb.describe(")
+}
+test "an app that says nothing is compiled as before" {
+    let (_p, app) = both("#[layout]\nfn root(slot: Slot) -> View { view! { metadata.tags() (slot) } }\n#[page(\"/\")]\nfn home() -> View { view! { x } }\n")
+    assert !app.contains("describe") && app.contains("_req: http.Request")
+    // Only pages that show it work it out.
+    let (_q, some) = both("$ACME#[page(\"/\")]\nfn home() -> View { view! { x } }\n#[route(GET \"/api\")]\nfn api() -> str { \"\" }\n")
+    assert some.split("clotweb.describe(").len() == 2
+}
+test "a layer goes around the metadata too" {
+    let (_p, app) = both("#[layer(\"/in\")]\nfn gate(req: Request, next: Next<User>) -> Response fails { Error } { provide { User.Is(1) } { next.run(req)? } }\n#[page(\"/in\", with(Metadata.new().title(User.name())))]\nfn a() -> View needs { User } { view! { metadata.tags() } }\n")
+    assert app.contains("{ clot_o.restart(); clotweb.describe(mut clot_o, req, [app.clot_meta_a(req)]); app.a(mut clot_o); clotweb.paged(mut clot_o) }")
+    assert app.contains("pub layer Live: clotweb.Pages {")
+}
+test "mistakes in metadata are explained" {
+    explained([
+        ("#[page(\"/\", with(Metadata.new()))]\nfn home() -> View { view! { x } }\n", "nothing shows this"),
+        ("#[layout(with(Metadata.new()))]\nfn root(slot: Slot) -> View { view! { (slot) } }\n#[page(\"/\")]\nfn home() -> View { view! { x } }\n", "nothing shows this"),
+        ("#[page(\"/\", with())]\nfn home() -> View { view! { x } }\n", "say what in here"),
+        ("#[page(\"/\", with(Metadata.new()), with(Metadata.new()))]\nfn home() -> View { view! { x } }\n", "write one `with(Metadata...)`"),
+        ("#[page(\"/\" with(Metadata.new()))]\nfn home() -> View { view! { x } }\n", "expected a comma"),
+        ("#[page(\"/\", title: \"x\")]\nfn home() -> View { view! { x } }\n", "takes an address in quotes"),
+        ("fn metadata() -> str { \"\" }\n", "a name of clot's own"),
+        ("fn other() -> str { metadata().title() ?? \"\" }\n", "only works in a component"),
+        ("#[shard]\nfn list() -> View { view! { (metadata().title()) } }\n", "without its page"),
+    ])
+}

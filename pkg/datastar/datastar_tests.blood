@@ -1,0 +1,63 @@
+namespace datastar
+
+@derive(std.Json, Eq, Show)
+priv struct Counter { priv count: u64 }
+
+/// What goes over the line.
+priv fn sent<T: clotweb.IntoResponse>(move patch: T) -> str {
+    let r = clotweb.respond(move patch)
+    assert r.header("Content-Type") == .Some("text/event-stream")
+    assert r.header("Cache-Control") == .Some("no-cache")
+    match r.body { .Text(t) => t, _ => "?" }
+}
+priv fn header_of<P: clotweb.IntoResponseParts>(move part: P, name: str) -> str { clotweb.respond((move part, "x")).header(name) ?? "none" }
+
+test "elements go line by line" {
+    assert sent(PatchElements.new("<div id=\"a\">1</div>\n<div id=\"b\">2</div>")) == "event: datastar-patch-elements\ndata: elements <div id=\"a\">1</div>\ndata: elements <div id=\"b\">2</div>\n\n"
+}
+test "the selector, mode and view transition come before the elements" {
+    let patch = PatchElements.new("<li>new</li>").selector("#feed").mode(.Prepend).use_view_transition(true)
+    assert sent(move patch) == "event: datastar-patch-elements\ndata: selector #feed\ndata: mode prepend\ndata: useViewTransition true\ndata: elements <li>new</li>\n\n"
+    assert sent(PatchElements.remove("#stale")) == "event: datastar-patch-elements\ndata: selector #stale\ndata: mode remove\n\n"
+}
+test "a selector can't bring elements of its own" {
+    for s in ["#feed\nelements <img src=x onerror=alert(1)>", "#feed\relements <img>", "#feed\r\nelements <img>"] {
+        assert clotweb.respond(PatchElements.new("<p>safe</p>").selector(s)).status == 500
+        assert clotweb.respond(PatchElements.remove(s)).status == 500
+        assert clotweb.respond((DatastarSelector { value: s.clone() }, "x")).status == 500
+    }
+}
+test "an id and a retry follow the data" {
+    let patch = PatchElements.new("<div>x</div>").id("42").retry(std.time.seconds(2))
+    assert sent(move patch) == "event: datastar-patch-elements\ndata: elements <div>x</div>\nid: 42\nretry: 2000\n\n"
+}
+test "signals are JSON" {
+    assert sent(PatchSignals.new("{\"count\":1}")) == "event: datastar-patch-signals\ndata: signals {\"count\":1}\n\n"
+    assert sent(PatchSignals.json(Counter { count: 2 })) == "event: datastar-patch-signals\ndata: signals {\"count\":2}\n\n"
+    assert sent(PatchSignals.new("{\"theme\":\"dark\"}").only_if_missing(true)) == "event: datastar-patch-signals\ndata: onlyIfMissing true\ndata: signals {\"theme\":\"dark\"}\n\n"
+}
+test "a script is an element that takes itself away" {
+    assert sent(ExecuteScript.new("console.log('hi')")) == "event: datastar-patch-elements\ndata: selector body\ndata: mode append\ndata: elements <script data-effect=\"el.remove()\">console.log('hi')</script>\n\n"
+    assert sent(ExecuteScript.new("import('/app.js')").auto_remove(false).attributes(["type=\"module\""])) == "event: datastar-patch-elements\ndata: selector body\ndata: mode append\ndata: elements <script type=\"module\">import('/app.js')</script>\n\n"
+    assert sent(ExecuteScript.new("let a = 1\nconsole.log(a)").auto_remove(false)) == "event: datastar-patch-elements\ndata: selector body\ndata: mode append\ndata: elements <script>let a = 1\ndata: elements console.log(a)</script>\n\n"
+}
+test "several events make one answer" {
+    let both = [PatchSignals.json(Counter { count: 1 }).event(), PatchElements.remove("#a").event()].to_vec()
+    assert sent(move both) == "event: datastar-patch-signals\ndata: signals {\"count\":1}\n\nevent: datastar-patch-elements\ndata: selector #a\ndata: mode remove\n\n"
+}
+test "headers for a plain answer" {
+    assert header_of(DatastarSelector { value: "#feed" }, DATASTAR_SELECTOR) == "#feed"
+    assert header_of(DatastarMode { value: .Append }, DATASTAR_MODE) == "append"
+    assert header_of(DatastarUseViewTransition { value: true }, DATASTAR_USE_VIEW_TRANSITION) == "true"
+    assert header_of(DatastarOnlyIfMissing { value: false }, DATASTAR_ONLY_IF_MISSING) == "false"
+    assert header_of(DatastarScriptAttributes.new(Counter { count: 1 }), DATASTAR_SCRIPT_ATTRIBUTES) == "{\"count\":1}"
+}
+test "signals come in the address for GET and in the body otherwise" {
+    assert clotweb.taken<Signals<Counter>>(clotweb.request_of(http.TestReq.get("/counter?a=1&datastar=%7B%22count%22%3A1%7D"))?)?.value == Counter { count: 1 }
+    assert clotweb.taken<Signals<Counter>>(clotweb.request_of(http.TestReq.post("/counter").body_json("{\"count\":2}"))?)?.value == Counter { count: 2 }
+    let missing = try clotweb.taken<Signals<Counter>>(clotweb.request_of(http.TestReq.get("/counter"))?)
+    assert (missing.err() ?? fail std.NotFound {}).message == "bad request: failed to read the `datastar` query parameter: missing field `datastar`"
+    assert clotweb.taken<Option<Signals<Counter>>>(clotweb.request_of(http.TestReq.post("/counter"))?)? is .None
+    let theirs = clotweb.taken<Option<Signals<Counter>>>(clotweb.request_of(http.TestReq.post("/counter").header("Datastar-Request", "true").body_json("{\"count\":3}"))?)?
+    assert (theirs ?? fail std.NotFound {}).value == Counter { count: 3 }
+}

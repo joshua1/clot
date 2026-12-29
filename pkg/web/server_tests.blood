@@ -1,0 +1,196 @@
+namespace clotweb
+
+priv fn job_at(place: u64) -> Job { Job { place, kind: 0, args: "", identity: 0 } }
+
+priv fn text_of(s: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(s); b }
+
+priv fn part_of(s: str, more: Vec<Job>) -> Out { Out { buf: text_of(s), jobs: more.clone() } }
+/// What the threads of a server share, without any threads.
+priv fn with_lines(body: (view Lines) -> () fails E) fails E {
+    let l = plain_lines()
+    defer release_lines(move l)
+    body(l)?
+}
+
+/// Everything a response has to send right now, and whether it's finished.
+priv fn sent(l: Lines, reply: Reply) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let done = l.pull(reply, mut out) is .Done
+    (out.to_str() ?? "?", done)
+}
+
+test "each visitor gets their own regions" {
+    with_lines() { l =>
+        // These two were one and the same when a reply's numbers were mixed into one.
+        let ada = Reply { connection: 5, request: 3 }
+        let bob = Reply { connection: 6, request: 0 }
+        l.open(ada, text_of("ada's page"), [job_at(1)], [], false)
+        l.open(bob, text_of("bob's page"), [job_at(1)], [], false)
+        assert sent(l, ada) == ("ada's page", false)
+        assert sent(l, bob) == ("bob's page", false)
+        for _ in 0..2 {
+            let p = l.next().unwrap_or(Pending { flight: ada, job: job_at(9) })
+            l.finish(p.flight, p.job, p.job.place, part_of(if p.flight == ada { "for ada" } else { "for bob" }, []))
+        }
+        let (a, a_done) = sent(l, ada)
+        let (b, b_done) = sent(l, bob)
+        assert a_done && b_done
+        assert a.contains("for ada") && !a.contains("for bob")
+        assert b.contains("for bob") && !b.contains("for ada")
+    }
+}
+
+test "a region inside a region keeps the page open, and a visitor who left is forgotten" {
+    with_lines() { l =>
+        let ada = Reply { connection: 1, request: 1 }
+        l.open(ada, text_of("page"), [job_at(1)], [], false)
+        let _ = l.next()
+        l.finish(ada, job_at(1), 1, part_of("outer", [job_at(2)]))
+        assert !sent(l, ada).1
+        let _ = l.next()
+        l.finish(ada, job_at(2), 2, part_of("inner", []))
+        let (last, done) = sent(l, ada)
+        assert done && last.contains("inner") && !last.contains("outer")
+
+        l.open(ada, text_of("page"), [job_at(1)], [], false)
+        let _ = l.next()
+        l.forget(ada)
+        l.finish(ada, job_at(1), 1, part_of("late", [job_at(2)]))
+        let out = std.bytes.Bytes.new()
+        assert l.pull(ada, mut out) is .Abort
+    }
+}
+
+/// A page and a shard that show signal 7 of their place, and a page that fails halfway.
+priv layer Small: Pages {
+    fn routes() -> Vec<Route> { [Route { pattern: "/", id: 0 }, Route { pattern: "/posts/{id}", id: 4 }] }
+    fn page(id: u64, _req: http.Request, mut o: Out, _l: view Lines) -> Answer {
+        if id == 4 { o.raw("<p>half a page"); return .Failed }
+        let n = signal(mut o, 7, 1i64)
+        depends(mut o, n)
+        depends(mut o, n)
+        o.raw("<p>${n.get()}</p>")
+        .Done
+    }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+    fn shards() -> Vec<Route> { [Route { pattern: "/_clot/shards/rows", id: 0 }] }
+    fn shard(_id: u64, args: Sent, _req: http.Request, mut o: Out, _l: view Lines) -> Answer {
+        try {
+            args.expect(1)?
+            let find: str = argument(args, 0)?
+            let n = signal(mut o, 7, 1i64)
+            escape_text("$find ${n.get()}", mut o.buf)
+            .Done
+        } catch { Unfit {} => .Refused }
+    }
+    fn procedures() -> Vec<Route> { [Route { pattern: "/_clot/procedures/double", id: 0 }, Route { pattern: "/api/broken", id: 1 }] }
+    fn procedure(id: u64, args: Sent, _req: http.Request, mut o: Out, _l: view Lines) -> Answer {
+        if id == 1 { o.raw("half"); return .Failed }
+        try {
+            args.expect(2)?
+            let n: u64 = argument(args, 0)?
+            let unit: str = argument(args, 1)?
+            give(mut o, "${n * 2} $unit")
+            .Done
+        } catch { Unfit {} => .Refused }
+    }
+}
+
+/// The answer to a request the browser script makes, and its body.
+priv fn asked(move req: http.TestReq) -> (u16, str) needs { Pages, std.sys.Stdio } {
+    let res = ask(req.header("Content-Type", "application/json").header("X-Topcoat-Runtime", "true").header("Sec-Fetch-Site", "same-origin"))
+    (res.status, res.body_text() ?? "?")
+}
+/// What a page with identity 0 calls its signal 7, and the value 5 for it.
+priv fn five() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(mixed(0, 7), 16, .Lower)
+    "\"${b.into_str_lossy()}\":{\"t\":\"i64\",\"bits\":64,\"v\":\"5\"}"
+}
+
+test "a page that fails is a 500 without its half, and is reported" {
+    provide { std.sys.Stdio.Capture, Small } {
+        let (status, body) = asked(http.TestReq.get("/posts/3"))
+        assert status == 500
+        assert !body.contains("half")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/posts/{id} failed")
+    }
+}
+test "a page renders again with the browser's signals" {
+    provide { std.sys.Stdio.Capture, Small } {
+        let (_s, first) = asked(http.TestReq.get("/"))
+        assert first.ends_with("<p>1</p>")
+        assert first.split("::topcoat::dep(").len() == 2
+        let (status, again) = asked(http.TestReq.post("/").body_text("{\"signals\":{${five()}}}"))
+        assert status == 200
+        assert again.ends_with("<p>5</p>")
+        // One that doesn't fit its type counts as absent.
+        let (_t, odd) = asked(http.TestReq.post("/").body_text("{\"signals\":{${five().replace("i64", "u8")}}}"))
+        assert odd.ends_with("<p>1</p>")
+        let (_f, frames) = asked(http.TestReq.post("/").header("Accept", "application/x-ndjson").body_text("{\"signals\":{${five()}}}"))
+        assert frames.starts_with("{\"t\":\"snapshot\",\"html\":\"")
+        assert frames.ends_with("<p>5</p>\"}\n")
+    }
+}
+test "a shard renders with arguments from the browser, in its own place" {
+    provide { std.sys.Stdio.Capture, Small } {
+        let shard = http.TestReq.post("/_clot/shards/rows")
+        let body = "{\"args\":[\"<b>\"],\"signals\":{${five()}}}"
+        assert asked(shard.clone().header("X-Topcoat-Identity", "0000000000000000").body_text(body)).1.ends_with("&lt;b&gt; 5")
+        // Elsewhere, the same signal is another one.
+        assert asked(shard.clone().header("X-Topcoat-Identity", "0000000000000001").body_text(body)).1.ends_with("&lt;b&gt; 1")
+        for bad in ["", "{", "{\"args\":[]}", "{\"args\":[1]}", "{\"args\":[\"a\",\"b\"]}", "{\"args\":[\"a\"],\"signals\":{\"zz\":1}}"] {
+            assert asked(shard.clone().header("X-Topcoat-Identity", "0000000000000000").body_text(bad)).0 == 400
+        }
+        for identity in ["", "1", "000000000000000g", "00000000000000000"] { assert asked(shard.clone().header("X-Topcoat-Identity", identity).body_text(body)).0 == 400 }
+    }
+}
+test "requests from other websites and forms are turned away" {
+    provide { std.sys.Stdio.Capture, Small } {
+        let post = http.TestReq.post("/").body_text("{}").header("Content-Type", "application/json")
+        let script = post.clone().header("X-Topcoat-Runtime", "true")
+        assert ask(script).status == 200
+        assert ask(script.clone().header("Sec-Fetch-Site", "cross-site")).status == 403
+        assert ask(script.clone().header("Sec-Fetch-Site", "same-site")).status == 403
+        assert ask(script.clone().header("Origin", "https://evil.example")).status == 403
+        assert ask(script.clone().header("Origin", "null")).status == 403
+        assert ask(post).status == 405
+        assert ask(http.TestReq.post("/").body_text("{}").header("X-Topcoat-Runtime", "true")).status == 400
+        // Reading a page from a link elsewhere is fine.
+        assert ask(http.TestReq.get("/").header("Sec-Fetch-Site", "cross-site")).status == 200
+    }
+}
+test "a procedure answers in JSON, and only calls that fit reach it" {
+    provide { std.sys.Stdio.Capture, Small } {
+        let double = http.TestReq.post("/_clot/procedures/double")
+        let six = "{\"t\":\"usize\",\"bits\":64,\"v\":\"6\"}"
+        assert asked(double.clone().body_text("[$six,\"<b> \\\" & &quot;\"]")) == (200, "\"12 <b> \\\" & &quot;\"")
+        for bad in ["", "[", "{}", "null", "[$six]", "[$six,\"a\",\"b\"]", "[\"a\",$six]", "[$six,\"a\"] x"] {
+            assert asked(double.clone().body_text(bad)).0 == 400
+        }
+        assert asked(http.TestReq.get("/_clot/procedures/double")).0 == 405
+        let (status, body) = asked(http.TestReq.post("/api/broken").body_text("[]"))
+        assert status == 500 && !body.contains("half")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/api/broken failed")
+        let whole = double.clone().body_text("[$six,\"a\"]")
+        assert ask(whole.clone().header("Content-Type", "application/json")).status == 200
+        assert ask(whole.clone().header("Content-Type", "text/plain")).status == 400
+        assert ask(whole.clone().header("Content-Type", "application/json").header("Sec-Fetch-Site", "cross-site")).status == 403
+    }
+}
+/// Whether an answer says that its connection ends, for a client that waits to hear about it or not.
+priv fn says_close(waiting: bool) -> bool {
+    let l = plain_lines()
+    let sent = parted(http.Outcome.Reply(http.Response.text(200, "ok")), Wish { waiting }, Compression {}, l, Reply { connection: 1, request: 1 })
+    release_lines(move l)
+    let .Reply(r) = move sent else { return false }
+    let head = head_of(r)
+    close_if_last(mut head)
+    assert !head.headers.contains(LAST_MARK)
+    head.header("connection") is .Some(_)
+}
+test "an HTTP/1.0 client that waits for its connection to be kept gets it closed" {
+    assert says_close(true)
+    assert !says_close(false)
+}

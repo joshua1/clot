@@ -1,0 +1,10 @@
+namespace modulesdemo.docs.install
+
+// Folders add their part: docs/install.clot -> /docs/install.
+#[page]
+fn page() -> View {
+    view! {
+        <h1>"install"</h1>
+        <p>"src/app/docs/install.rs -> /docs/install"</p>
+    }
+}

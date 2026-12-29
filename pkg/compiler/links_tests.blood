@@ -1,0 +1,44 @@
+namespace clotc
+
+priv const PAGES: str = "#[page(\"/\")]\nfn home() -> View { view! { x } }\n#[page(\"/posts/{post_id}\")]\nfn post(post_id: u64) -> View { view! { x } }\n#[route(GET \"/users/{id}/files/{*rest}\")]\nfn file(id: u32, rest: Vec<str>) -> str { \"\" }\n#[component]\nfn card() -> View { view! { x } }\n"
+/// What `href!` becomes in a page of its own.
+priv fn link(call: str) -> str {
+    let (page, _app) = both("$PAGES#[page(\"/links/{n}\")]\nfn links(n: u64) -> View { view! { <a href=($call)>x</a> } }\n")
+    let at = page.find("clotweb.address(mut clot_o, \" href=\\\"\", ") ?? return page
+    let rest = page[at + 40..page.len()].clone()
+    rest[0..rest.find("); clot_o.raw(") ?? rest.len()].clone()
+}
+
+test "a link is made from the page or route it leads to" {
+    assert link("href!(home)") == "clotweb.Href.clot_to(\"/\")"
+    assert link("href!(post, post_id: n + 1)") == "clotweb.Href.clot_to(\"/posts/\").clot_part<u64>(n + 1)"
+    // In any order, and with more after it.
+    assert link("href!(file, rest: [\"a\", \"b\"], id: 7).fragment(\"top\")") ==
+        "clotweb.Href.clot_to(\"/users/\").clot_part<u32>(7).clot_then(\"/files/\").clot_rest([\"a\", \"b\"]).fragment(\"top\")"
+    // The page says which type a part has. One of the app's own has to say so itself.
+    assert both("#[page(\"/a/{k}\")]\nfn a(k: Kind) -> View { view! { <a href=(href!(a, k: k))>x</a> } }\n").0.contains(".clot_part(k)")
+    assert link("href!(app.home,)") == "clotweb.Href.clot_to(\"/\")"
+    assert link("href!(\"/other/{x}/y\", x: n)") == "clotweb.Href.clot_to(\"/other/\").clot_part(n).clot_then(\"/y\")"
+}
+priv fn line_with(text: str, what: str) -> u64 {
+    let lines = text.split("\n")
+    for i in 0..lines.len() { if lines[i].contains(what) { return i } }
+    0
+}
+test "a link works in ordinary code too, over several lines" {
+    let src = "$PAGES#[route(POST \"/new\")]\nfn new() -> Error {\n    see_other(href!(\n        post,\n        post_id: 3,\n    ))\n}\nfn last() {}\n"
+    let (page, _app) = both(src)
+    assert page.contains("clotweb.see_other(clotweb.Href.clot_to(\"/posts/\").clot_part<u64>(")
+    assert line_with(page, "fn last()") == line_with("namespace app\n$src", "fn last()")
+}
+test "links that lead nowhere are explained" {
+    for (call, want) in [
+        ("href!(hom)", "there is no page or route called `hom`"), ("href!(card)", "`card` has no address"), ("href!(post)", "is at `/posts/{post_id}`, so it needs `post_id`"),
+        ("href!(post, id: 3)", "has no part called `id`. It has `post_id`"), ("href!(home, id: 3)", "has no part called `id`"), ("href!(post, post_id: 1, post_id: 2)", "`post_id` is given twice"),
+        ("href!()", "`href!` starts with a page or route"), ("href!(\"https://a.example\")", "starts with `/`"), ("href!(post, 3)", "give each part by its name"), ("href!(post post_id: 3)", "a comma"),
+    ] {
+        let got = link(call)
+        if !got.contains(want) { dbg((call.clone(), got.clone())) }
+        assert got.contains(want)
+    }
+}

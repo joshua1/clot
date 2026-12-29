@@ -1,0 +1,3 @@
+/// Reads Fluent files and language tags. Clot's compiler checks and packs an app's messages with it, and `l10n` shows
+/// them; an app uses `l10n`.
+Package { name: "fluent" }

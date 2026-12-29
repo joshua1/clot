@@ -1,0 +1,5 @@
+namespace fontdemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fontdemo.clotapp.Live } { clotweb.start(4870)? }
+}

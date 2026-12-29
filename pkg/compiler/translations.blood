@@ -1,0 +1,225 @@
+namespace clotc
+
+// `clot l10n check`: whether every language has the messages that the app uses, and the app gives them what they need.
+
+/// What there is to say about the messages of one `messages!`.
+pub struct SetCheck {
+    /// Where the macro is.
+    pub at: Spot
+    /// The path as it's written.
+    pub path: str
+    pub coverage: Vec<Coverage>
+    /// The mistakes first, and then what might be one.
+    pub found: Vec<Finding>
+}
+/// A line and column in a file, whose path starts at the app's folder.
+@derive(Eq)
+pub struct Spot { pub path: str, pub line: u64, pub column: u64 }
+impl std.Show for Spot { fn show(p: Spot, mut out: str) { out.push("${p.path}:${p.line}:${p.column}") } }
+/// How many of the `keys` that the app uses a language has, with those it takes from related ones.
+@derive(Eq)
+pub struct Coverage { pub locale: str, pub keys: u64, pub missing: Vec<str> }
+/// `serious` ones make a text that's wrong or missing.
+@derive(Eq)
+pub struct Finding { pub serious: bool, pub at: Spot, pub message: str }
+
+/// A `t!`: the module whose messages it means, its key, the names of its arguments, and where the key is.
+priv struct Call { space: str, key: str, args: Vec<str>, at: u64 }
+/// The same in an app.
+priv struct Used { key: str, args: Vec<str>, at: Spot }
+/// Where an entry is: the language, the file and its number there.
+@derive(Copy)
+priv struct Found { locale: u64, file: u64, entry: u64 }
+
+/// Checks every `messages!` of an app against the calls that each file has.
+priv fn check_sets(app: App, files: Vec<Source>, calls: Vec<(u64, Call)>) -> Vec<SetCheck> {
+    app.sets.map { s =>
+        let own: Vec<Used> = []
+        for (f, c) in calls { if c.space == s.space { own.push(Used { key: c.key.clone(), args: c.args.clone(), at: place_in(files[f], c.at) }) } }
+        checked(s, place_in(files[s.file], s.at), own)
+    }
+}
+priv fn place_in(f: Source, at: u64) -> Spot { let p = problem(f.path, f.text, Bad { at, message: "" }); Spot { path: "src/${f.path}", line: p.line, column: p.column } }
+
+priv fn checked(s: Set, at: Spot, calls: Vec<Used>) -> SetCheck {
+    let found: Vec<Finding> = []
+    // For each language, the ones it takes messages from, itself first.
+    let forms: Vec<str> = s.locales.map { l => l.tag.form() }
+    let chains: Vec<Vec<u64>> = s.locales.map { l => l.tag.found_in(forms) }
+    check_calls(s, chains, calls, mut found)
+    check_references(s, chains, mut found)
+    check_unused(s, calls, mut found)
+    let keys: Vec<str> = []
+    for c in calls { if !keys.contains(c.key) { keys.push(c.key.clone()) } }
+    keys.sort()
+    let coverage: Vec<Coverage> = []
+    for i in 0..s.locales.len() { coverage.push(Coverage { locale: "${s.locales[i].tag}", keys: keys.len(), missing: keys.filter { k => pattern_of(s, chains[i], k) is .None } }) }
+    let order: Vec<(str, Finding)> = []
+    for f in found { order.push(("${if f.serious { "a" } else { "b" }} ${f.at.path} ${padded(f.at.line)} ${padded(f.at.column)}", f.clone())) }
+    // Findings at one place stay in their order.
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    SetCheck { at: at.clone(), path: s.written.clone(), coverage, found: order.map { o => o.1.clone() } }
+}
+priv fn padded(n: u64) -> str { let s = "$n"; while s.len() < 9 { s = "0$s" }; s }
+
+/// The entry called `id`, in the first language of `chain` that has one.
+priv fn definition_of(s: Set, chain: Vec<u64>, id: str) -> Option<Found> {
+    for l in chain { for f in 0..s.locales[l].files.len() { for e in 0..s.locales[l].files[f].entries.len() { if s.locales[l].files[f].entries[e].name == id { return .Some(Found { locale: l, file: f, entry: e }) } } } }
+    .None
+}
+priv fn entry_at(s: Set, k: Found) -> fluent.Entry { s.locales[k.locale].files[k.file].entries[k.entry].clone() }
+priv fn pattern_in(e: fluent.Entry, attribute: Option<str>) -> Option<Vec<fluent.Element>> {
+    let .Some(name) = attribute else { return e.value.clone() }
+    for a in e.attributes { if a.name == name { return .Some(a.value.clone()) } }
+    .None
+}
+/// The pattern of `search` or `search.placeholder`.
+priv fn pattern_of(s: Set, chain: Vec<u64>, key: str) -> Option<Vec<fluent.Element>> {
+    let (id, attribute) = halves(key)
+    if definition_of(s, chain, id) is .Some(k) { pattern_in(entry_at(s, k), attribute) } else { .None }
+}
+priv fn halves(key: str) -> (str, Option<str>) {
+    let dot: Option<u64> = try key.find(".")
+    if dot is .Some(i) { (key[0..i].clone(), .Some(key[i + 1..key.len()].clone())) } else { (key.clone(), .None) }
+}
+
+/// All expressions of a pattern, with those in selectors, variants and arguments.
+priv fn expressions(elements: Vec<fluent.Element>, mut out: Vec<fluent.Expression>) {
+    for e in elements { if e is .Place { value } { expressions_in(value, mut out) } }
+}
+priv fn expressions_in(e: fluent.Expression, mut out: Vec<fluent.Expression>) {
+    match e {
+        .Select { selector, variants } => { expressions_in(selector, mut out); for v in variants { expressions(v.value, mut out) }; return }
+        .Nested { inner } => { expressions_in(inner, mut out); return }
+        .Term { arguments, named, .. } => { out.push(e.clone()); for a in arguments { expressions_in(a, mut out) }; for n in named { expressions_in(n.value, mut out) }; return }
+        .Function { arguments, named, .. } => { out.push(e.clone()); for a in arguments { expressions_in(a, mut out) }; for n in named { expressions_in(n.value, mut out) }; return }
+        _ => {}
+    }
+    out.push(e.clone())
+}
+/// The arguments a pattern uses, also in the messages within it. Terms don't see them.
+priv fn variables(s: Set, chain: Vec<u64>, pattern: Vec<fluent.Element>, mut names: Vec<str>) {
+    let followed: Vec<str> = []
+    let left: Vec<Vec<fluent.Element>> = [pattern.clone()]
+    let i: u64 = 0
+    while i < left.len() {
+        let all: Vec<fluent.Expression> = []
+        expressions(left[i], mut all)
+        i += 1
+        for e in all {
+            match e {
+                .Variable { name, .. } => if !names.contains(name) { names.push(name.clone()) }
+                .Message { name, attribute, .. } => {
+                    let key = if attribute is .Some(a) { "$name.$a" } else { name.clone() }
+                    if followed.contains(key) { continue }
+                    followed.push(key.clone())
+                    if pattern_of(s, chain, key) is .Some(p) { left.push(p.clone()) }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn check_calls(s: Set, chains: Vec<Vec<u64>>, calls: Vec<Used>, mut found: Vec<Finding>) {
+    for c in calls {
+        let missing: Vec<str> = []
+        let used: Vec<str> = []
+        for i in 0..s.locales.len() {
+            if pattern_of(s, chains[i], c.key) is .Some(p) { variables(s, chains[i], p, mut used) } else { missing.push("${s.locales[i].tag}") }
+        }
+        if missing.len() == s.locales.len() {
+            let like = nearest_key(s, c.key)
+            found.push(Finding { serious: true, at: c.at.clone(), message: if like.is_empty() { "no locale has `${c.key}`" } else { "no locale has `${c.key}`; did you mean `$like`?" } })
+            continue
+        }
+        if !missing.is_empty() { found.push(Finding { serious: true, at: c.at.clone(), message: "`${c.key}` is missing in ${std.text.join(missing, ", ")}" }) }
+        used.sort()
+        for v in used { if !c.args.contains(v) { found.push(Finding { serious: true, at: c.at.clone(), message: "`${c.key}` uses `$$$v`, but `t!` doesn't pass it" }) } }
+        for a in c.args { if !used.contains(a) { found.push(Finding { serious: false, at: c.at.clone(), message: "no locale uses the argument `$a` of `${c.key}`" }) } }
+    }
+}
+
+/// What's wrong with a mention of a message or term, and where that is.
+priv fn broken(s: Set, chain: Vec<u64>, e: fluent.Expression) -> Option<(u64, str)> {
+    let (id, attribute, at) = match e {
+        .Message { name, attribute, at } => (name.clone(), attribute.clone(), at)
+        .Term { name, attribute, at, .. } => ("-$name", attribute.clone(), at)
+        _ => return .None
+    }
+    let .Some(k) = definition_of(s, chain, id) else { return .Some((at, "`$id` is not defined")) }
+    if pattern_in(entry_at(s, k), attribute) is .Some(_) { return .None }
+    .Some((at, if attribute is .Some(a) { "`$id` has no attribute `$a`" } else { "`$id` has no value" }))
+}
+/// Finds mentions of what isn't there. A message that a language takes from a related one is looked at again there: it
+/// can mention something that this language has in another way.
+priv fn check_references(s: Set, chains: Vec<Vec<u64>>, mut found: Vec<Finding>) {
+    for i in 0..s.locales.len() {
+        for l in chains[i] {
+            for f in 0..s.locales[l].files.len() {
+                let file = s.locales[l].files[f]
+                for n in 0..file.entries.len() {
+                    let entry = file.entries[n]
+                    if l != i && !(definition_of(s, chains[i], entry.name) is .Some(k) && k.locale == l && k.file == f && k.entry == n) { continue }
+                    let all: Vec<fluent.Expression> = []
+                    if entry.value is .Some(v) { expressions(v, mut all) }
+                    for a in entry.attributes { expressions(a.value, mut all) }
+                    for e in all {
+                        let .Some((at, why)) = broken(s, chains[i], e) else { continue }
+                        if l != i && broken(s, chains[l], e) is .Some(_) { continue }
+                        found.push(Finding { serious: true, at: in_fluent(s, l, f, at), message: if l == i { why } else { "$why in ${s.locales[i].tag}" } })
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn in_fluent(s: Set, locale: u64, file: u64, at: u64) -> Spot { let (line, column) = s.locales[locale].files[file].position(at); Spot { path: s.paths[locale][file].clone(), line, column } }
+
+priv fn check_unused(s: Set, calls: Vec<Used>, mut found: Vec<Finding>) {
+    let used: Vec<str> = calls.map { c => halves(c.key).0 }
+    for l in s.locales { for f in l.files { for entry in f.entries {
+        let all: Vec<fluent.Expression> = []
+        if entry.value is .Some(v) { expressions(v, mut all) }
+        for a in entry.attributes { expressions(a.value, mut all) }
+        for e in all { if e is .Message { name, .. } { used.push(name.clone()) } }
+    } } }
+    for l in 0..s.locales.len() { for f in 0..s.locales[l].files.len() { for entry in s.locales[l].files[f].entries {
+        if entry.name.starts_with("-") || used.contains(entry.name) { continue }
+        used.push(entry.name.clone())
+        found.push(Finding { serious: false, at: in_fluent(s, l, f, entry.at), message: "no `t!` uses `${entry.name}`" })
+    } } }
+}
+
+/// The key that `key` is most likely a slip of, or nothing.
+priv fn nearest_key(s: Set, key: str) -> str {
+    let most = std.num.max(key.len() / 3, 1)
+    let best: Option<(u64, str)> = .None
+    for l in s.locales { for f in l.files { for e in f.entries {
+        if e.name.starts_with("-") { continue }
+        let names: Vec<str> = if e.value is .Some(_) { [e.name.clone()] } else { [] }
+        for a in e.attributes { names.push("${e.name}.${a.name}") }
+        for n in names {
+            let d = distance(key, n)
+            let better = if best is .Some(b) { d < b.0 || (d == b.0 && n.cmp(b.1) == .Less) } else { d <= most }
+            if better { best = .Some((d, n.clone())) }
+        }
+    } } }
+    if best is .Some(b) { b.1.clone() } else { "" }
+}
+/// How many letters to add, take away, change or swap with the next to get from `a` to `b`.
+priv fn distance(a: str, b: str) -> u64 {
+    let rows: Vec<Vec<u64>> = []
+    for i in 0..a.len() + 1 {
+        let row: Vec<u64> = []
+        for k in 0..b.len() + 1 {
+            if i == 0 || k == 0 { row.push(i + k); continue }
+            let same = a.byte(i - 1) == b.byte(k - 1)
+            let n = std.num.min(std.num.min(rows[i - 1][k], row[k - 1]) + 1, rows[i - 1][k - 1] + if same { 0 } else { 1 })
+            if i > 1 && k > 1 && a.byte(i - 1) == b.byte(k - 2) && a.byte(i - 2) == b.byte(k - 1) { n = std.num.min(n, rows[i - 2][k - 2] + 1) }
+            row.push(n)
+        }
+        rows.push(row)
+    }
+    rows[a.len()][b.len()]
+}

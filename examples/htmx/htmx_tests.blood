@@ -1,0 +1,17 @@
+namespace htmxdemo
+
+test "htmx gets the fragment, and a browser the page around it" {
+    provide { std.sys.Stdio.Capture, Counter.FromZero, htmxdemo.clotapp.Live } {
+        let whole = clotweb.ask(http.TestReq.get("/")).body_text() ?? ""
+        let part = clotweb.ask(http.TestReq.get("/").header("HX-Request", "true")).body_text() ?? ""
+        assert whole.starts_with("<!DOCTYPE html>") && whole.contains("hx-post=\"/increment\"") && whole.contains("<body hx-boost=\"true\">$part</body>")
+        assert part.starts_with("<h1>Count: ")
+    }
+}
+test "a click counts, and tells the page so" {
+    provide { std.sys.Stdio.Capture, Counter.FromZero, htmxdemo.clotapp.Live } {
+        let _ = clotweb.ask(http.TestReq.post("/increment"))
+        let answer = clotweb.ask(http.TestReq.post("/increment").header("HX-Request", "true"))
+        assert (answer.body_text() ?? "") == "<span id=\"count\">2</span>" && (answer.header("HX-Trigger") ?? "") == "counted"
+    }
+}

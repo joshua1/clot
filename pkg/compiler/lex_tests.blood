@@ -1,0 +1,33 @@
+namespace clotc
+
+test "a group skips brackets inside strings, characters and comments" {
+    let src = "(a, \")\", ')', \"$${f(\")\")}\", [1, 2] // )\n)x"
+    assert at(src, skip_group(src, 0)?) == 'x'
+}
+test "raw strings end at their own hashes" {
+    let src = "r#\"a \"b\" c\"#;"
+    let (text, end) = literal(src, 0)?
+    assert text == "a \"b\" c"
+    assert at(src, end) == ';'
+}
+test "template text decodes escapes and keeps a dollar" {
+    let (text, _end) = literal("\"$5 \\\"x\\\" \\u{1f44b} \\d+\"", 0)?
+    assert text == "$$5 \"x\" 👋 \\d+"
+}
+test "quoting survives a round trip" {
+    assert quoted("a\"b\\c$$d\n") == "\"a\\\"b\\\\c$$$$d\\n\""
+}
+test "a wrong closer is reported at the opener" {
+    let r = try skip_group("(a]", 0)
+    assert r is .Err(e) && e.at == 0
+}
+test "text in a template closes nothing" {
+    for body in [
+        "<p>Don't panic :)</p>", "<p>5\" pipe, 1) one</p>", "\"a } b\"", "tell me if you know", "if name == \"}\" { yes }", "card(title: \"it's )\", Don't)",
+        "<input type=\"text\" value=(f(\")\")) @click=$(|e| go(\"}\"))>", "<script>if (a) { b(\"</p>\") }</script>", "match x { \"}\" => \"{\", _ => <b>x</b> }", "// it's } fine\n",
+        "guard(fallback: |e| { if bad(e) { fail E { why: \"again: $${e.why}\" } }; view! { Don't :) } }, <p>5\" pipe</p>)", "row(item: Item { name: \"a :)\", at: [f(\")\")] }, n: a.b(\"}\"), it's)",
+    ] {
+        let src = "{$body}!"
+        assert at(src, skip_template(src, 0)?) == '!'
+    }
+}

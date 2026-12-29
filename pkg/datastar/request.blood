@@ -1,0 +1,30 @@
+namespace datastar
+
+/// `true` on every request that Datastar makes.
+pub const DATASTAR_REQUEST: str = "datastar-request"
+pub const DATASTAR_SELECTOR: str = "datastar-selector"
+pub const DATASTAR_MODE: str = "datastar-mode"
+pub const DATASTAR_USE_VIEW_TRANSITION: str = "datastar-use-view-transition"
+pub const DATASTAR_ONLY_IF_MISSING: str = "datastar-only-if-missing"
+pub const DATASTAR_SCRIPT_ATTRIBUTES: str = "datastar-script-attributes"
+
+/// Is this a request that Datastar made?
+pub fn datastar_request(req: http.Request) -> bool { req.header(DATASTAR_REQUEST) == .Some("true") }
+
+/// The page's signals, which Datastar sends along with every request: in the address for GET, and as JSON in the body
+/// otherwise. In a `.clot` file: `fn add(datastar.Signals(cart): datastar.Signals<Cart>)`.
+pub struct Signals<T> { pub value: T }
+impl<T: std.Json> clotweb.FromRequest for Signals<T> {
+    fn from_request(req: http.Request) -> Self fails { clotweb.Error } {
+        if req.method() is .Get {
+            let sent = clotweb.query_text(req, "datastar") ?? fail clotweb.bad_request("failed to read the `datastar` query parameter: missing field `datastar`")
+            return Signals { value: clotweb.json_value<T>(sent)? }
+        }
+        let clotweb.Json { value } = clotweb.taken<clotweb.Json<T>>(req)?
+        Signals { value }
+    }
+}
+/// Nothing when it isn't Datastar that asks.
+impl<T: std.Json> clotweb.OptionalFromRequest for Signals<T> {
+    fn from_request(req: http.Request) -> Option<Self> fails { clotweb.Error } { if datastar_request(req) { .Some(clotweb.taken<Signals<T>>(req)?) } else { .None } }
+}

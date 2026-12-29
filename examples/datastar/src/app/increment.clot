@@ -1,0 +1,19 @@
+namespace datastardemo.increment
+
+#[route(POST)]
+fn increment(datastar.Signals(counter): datastar.Signals<datastardemo.Counter>) -> Vec<SseEvent> {
+    let count = counter.count + 1
+
+    let entry = view! {
+        <li>
+            "Counted to "
+            (count)
+        </li>
+    }
+
+    // One event updates the counter signal, the other appends the log entry.
+    [
+        datastar.PatchSignals.json(datastardemo.Counter { count }).event(),
+        datastar.PatchElements.new(entry.html).selector("#log").mode(.Append).event(),
+    ]
+}

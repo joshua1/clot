@@ -1,0 +1,18 @@
+namespace harbor
+
+@derive(std.Json)
+struct ErrorBody { error: str }
+
+/// A request the API can't do anything with.
+fn invalid(why: str) -> Error { Error { status: StatusCode.UNPROCESSABLE_ENTITY, message: why.clone() } }
+/// Something the API doesn't have.
+fn missing(what: str) -> Error { Error { status: StatusCode.NOT_FOUND, message: "$what not found" } }
+
+/// Answers what goes wrong in the JSON API with a JSON body.
+#[layer]
+fn api_errors(req: Request, next: Next) -> Response fails { Error } {
+    next.run(req) catch { error => {
+        if PageError.of(error).is_none() { fail error }
+        clotweb.respond((error.status, Json(ErrorBody { error: error.message.clone() })))
+    } }
+}

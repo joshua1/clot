@@ -1,0 +1,31 @@
+namespace hello
+
+// The folders and files below `src` give pages, layouts and routes their addresses.
+module_router!()
+
+#[page]
+fn home() -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>
+                <title>"Hello world"</title>
+
+                // Reloads the browser when `clot dev` rebuilds the app.
+                dev.script()
+            </head>
+            <body>hello(name: "World")</body>
+        </html>
+    }
+}
+
+#[component]
+fn hello(name: str) -> View {
+    view! {
+        <h1>
+            "Hello, "
+            (name)
+            "!"
+        </h1>
+    }
+}

@@ -1,0 +1,106 @@
+namespace suspensedemo
+
+#[page("/")]
+fn home() -> View fails { Error } { fail redirect(href!(suspense_page)) }
+
+#[layout]
+fn layout(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head><title>"Suspense"</title></head>
+            <body>
+                <nav>
+                    <a href=(href!(suspense_page))>"Suspense"</a>
+                    " | "
+                    <a href=(href!(error_boundary_page))>"Error boundary"</a>
+                    " | "
+                    <a href=(href!(redirect_page))>"Redirect"</a>
+                </nav>
+                (slot)
+            </body>
+        </html>
+    }
+}
+
+// Stands in for a slow database query or upstream request.
+fn wait(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+// The shell and the fallback reach the browser right away; the content
+// replaces the fallback in place once it has rendered.
+#[page("/suspense")]
+fn suspense_page() -> View {
+    view! {
+        <h1>"Suspense"</h1>
+        suspense(fallback: view! { <p>"Loading..."</p> }, content())
+    }
+}
+
+#[component]
+fn content() -> View needs { std.sys.Clock } {
+    wait(2000)
+    view! { <p>"This content took two seconds to load."</p> }
+}
+
+// Each section streams in behind its own fallback. The first lookup fails,
+// but the boundary around it turns the error into a message in place, and
+// the section next to it is unaffected.
+#[page("/error-boundary")]
+fn error_boundary_page() -> View {
+    view! {
+        <h1>"Error boundary"</h1>
+        error_boundary(
+            fallback: |error| view! {
+                <p>
+                    "The first section is unavailable: "
+                    (error.message)
+                </p>
+            },
+            suspense(
+                fallback: view! { <p>"Loading the first section..."</p> },
+                failing()
+            )
+        )
+        suspense(
+            fallback: view! { <p>"Loading the second section..."</p> },
+            succeeding()
+        )
+    }
+}
+
+#[component]
+fn failing() -> View needs { std.sys.Clock } fails { Error } {
+    wait(1000)
+    fail Error { status: StatusCode.BAD_GATEWAY, message: "the upstream service is unreachable" }
+}
+
+#[component]
+fn succeeding() -> View needs { std.sys.Clock } {
+    wait(2000)
+    view! { <p>"The second section loaded on its own."</p> }
+}
+
+// The check finishes after the page is sent with the fallback, so its
+// redirect can no longer become a redirect response. It streams to the
+// browser as a client-side navigation to the login page instead.
+#[page("/redirect")]
+fn redirect_page() -> View {
+    view! {
+        <h1>"Redirect"</h1>
+        suspense(fallback: view! { <p>"Checking your session..."</p> }, session())
+    }
+}
+
+#[component]
+fn session() -> View needs { std.sys.Clock } fails { Error } {
+    wait(2000)
+    fail redirect(href!(login))
+}
+
+#[page("/redirect/login")]
+fn login() -> View {
+    view! {
+        <h1>"Log in"</h1>
+        <p>"The page redirected here after it had already started streaming."</p>
+    }
+}

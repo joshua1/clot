@@ -1,0 +1,30 @@
+namespace clotweb
+
+test "a header's parameters are read with and without quotes" {
+    let head = "form-data; name=\"a;b\"; FileName=\"c \\\"d\\\".png\" ; size=12"
+    assert parameter(head, "name") == .Some("a;b")
+    assert parameter(head, "filename") == .Some("c \"d\".png")
+    assert parameter(head, "size") == .Some("12")
+    assert parameter(head, "form-data") is .None
+    assert parameter("multipart/form-data", "boundary") is .None
+    assert parameter("multipart/form-data; boundary=", "boundary") == .Some("")
+}
+
+priv fn shown(body: str) -> str {
+    let out = ""
+    for f in fields_in(body, "XX") ?? return "none" { out.push("[${f.name ?? "-"}|${f.file_name ?? "-"}|${f.content_type ?? "-"}|${f.text()}]") }
+    out
+}
+test "a form's fields and files are taken apart" {
+    let name = "Content-Disposition: form-data; name="
+    assert shown("--XX\r\n$name\"a\"\r\n\r\n1\r\n--XX\r\ncontent-disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n--X\r\n\r\n--XX--\r\n") ==
+        "[a|-|-|1][f|x.txt|text/plain|hi\r\n--X\r\n]"
+    // Text before the first boundary, spaces after one, a field that is empty and one without headers.
+    assert shown("before\r\n--XX  \r\n$name\"a\"\r\n\r\n\r\n--XX\r\n\r\nbare\r\n--XX--") == "[a|-|-|][-|-|-|bare]"
+    assert shown("--XX--") == ""
+}
+test "a form that stops early is refused" {
+    let whole = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XX--"
+    assert shown(whole) == "[a|-|-|1]"
+    for n in 0..whole.len() { assert shown(whole[0..n].clone()) == "none" }
+}

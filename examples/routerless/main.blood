@@ -1,0 +1,10 @@
+namespace routerless
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, Site.Titled("Routerless clot") } {
+        for name in ["Ada & Grace", "World"] {
+            let html = provide { Reader.Named(name) } { render() }
+            std.sys.Stdio.write_out("$html\n")?
+        }
+    }
+}

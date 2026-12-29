@@ -1,0 +1,65 @@
+namespace NAME
+
+//? database
+/// A todo item, kept in the database.
+@derive(sql.Row)
+pub struct Todo {
+    pub id: i64
+    pub title: str
+    pub done: bool
+}
+
+/// Every todo, oldest first.
+pub fn Todo.list() -> Vec<Todo> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, done FROM todos ORDER BY id".query_as<Todo>()?
+}
+
+/// Adds a todo that is not done yet. What goes into `sql"…"` with a `$` is sent as a value, never as SQL.
+pub fn Todo.add(title: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO todos(title, done) VALUES($title, FALSE)".exec()?
+}
+
+/// Marks a todo as done, or as not done if it already is.
+pub fn Todo.toggle(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE todos SET done = NOT done WHERE id = $id".exec()?
+}
+
+/// Removes a todo.
+pub fn Todo.remove(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM todos WHERE id = $id".exec()?
+}
+//? else
+/// A todo item.
+pub struct Todo {
+    pub id: i64
+    pub title: str
+    pub done: bool
+}
+
+/// The todo list. The app decides in `main.blood` where it is kept.
+pub service Todos {
+    /// Every todo, oldest first.
+    fn list() -> Vec<Todo>;
+    /// Adds a todo that is not done yet.
+    fn add(title: str);
+    /// Marks a todo as done, or as not done if it already is.
+    fn toggle(id: i64);
+    fn remove(id: i64);
+}
+
+/// Keeps the list until the app stops.
+pub layer Todos.InMemory: Todos {
+    let todos: std.sync.Mutex<Vec<Todo>> = std.sync.Mutex.new<Vec<Todo>>([])
+
+    fn list() -> Vec<Todo> { todos.with { mut all => all.clone() } }
+    fn add(title: str) {
+        todos.with { mut all =>
+            let last: i64 = 0
+            for t in all { last = std.num.max(last, t.id) }
+            all.push(Todo { id: last + 1, title: title.clone(), done: false })
+        }
+    }
+    fn toggle(id: i64) { todos.with { mut all => for i in 0..all.len() { if all[i].id == id { all[i].done = !all[i].done } } } }
+    fn remove(id: i64) { todos.with { mut all => all = all.filter { t => t.id != id } } }
+}
+//? end

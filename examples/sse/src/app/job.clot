@@ -1,0 +1,20 @@
+namespace ssedemo.job
+
+@derive(std.Json)
+struct Progress { percent: u8 }
+
+#[route(GET)]
+fn job(sse: Sse) -> Response fails { Error } {
+    // Unlike the ticks, this stream ends: the browser closes the connection
+    // once it receives the `done` event.
+    sse.stream() { mut events =>
+        let percent: u8 = 0
+        while percent < 100 {
+            events.pause(std.time.millis(400))?
+            events.send(SseEvent.new().event("progress").json_data(Progress { percent }))?
+            percent += 10
+        }
+        events.pause(std.time.millis(400))?
+        events.send(SseEvent.new().event("done").data("finished"))?
+    }?
+}

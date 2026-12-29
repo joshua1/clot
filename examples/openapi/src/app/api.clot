@@ -1,0 +1,14 @@
+namespace openapidemo.api
+
+// The `Operation` on this layer documents every route under `/api`. Each of
+// them inherits the tag, the security requirement, and the 401 response.
+#[layer(
+    with(openapi.Operation.new()
+        .tag("users")
+        .security("token")
+        .response(StatusCode.UNAUTHORIZED, "The token is missing or wrong."))
+)]
+fn api(req: Request, next: Next) -> Response fails { Error } {
+    if req.header("authorization") != .Some("Bearer topcoat-demo") { fail unauthorized() }
+    next.run(req)?
+}

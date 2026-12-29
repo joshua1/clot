@@ -1,0 +1,9 @@
+namespace harbor
+
+module_param!(product_id)
+
+/// `GET /api/products/{id}`: one product with all its fields.
+#[route(GET)]
+fn product(#[path_param(error = missing("product"))] product_id: u32) -> Json<Product> needs { Shop } fails { Error } {
+    Json(Shop.product(product_id) ?? fail missing("product"))
+}

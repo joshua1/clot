@@ -1,0 +1,7 @@
+namespace sessiondemo
+
+// clot makes the session's token and carries it in a cookie. Where the records live is up to the app:
+// here, the `Database` in services.blood, which is gone when the app stops.
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, clotweb.SessionOptions.Usual, sessiondemo.Database.InMemory, sessiondemo.clotapp.Live } { clotweb.start(4800)? }
+}

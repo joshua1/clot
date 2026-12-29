@@ -1,0 +1,9 @@
+/// Topcoat's `tailwind` example: a stylesheet of the utility classes the views use.
+Package {
+    name: "tailwinddemo"
+    entry: "tailwinddemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,14 @@
+/// `clotrpc`: lets a page's own code in the browser call blood-rpc procedures. Only apps that use
+/// blood-rpc need it.
+Package {
+    name: "clotrpc"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep {
+            name: "rpc"
+            source: .Git { url: "https://github.com/kulterryan/blood-rpc.git", tag: "v0.2.0", path: "rpc" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

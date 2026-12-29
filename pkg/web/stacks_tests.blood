@@ -1,0 +1,154 @@
+namespace clotweb
+
+// Runs that are put aside, with the small stacks an app has. What they show is tested in live_tests.blood.
+
+/// Runs `body` with `live` threads that carry at most `most` runs, each on a stack of its own.
+@inline
+priv fn with_stacks(live: u64, most: u64, body: (view Lines) -> () fails E) needs { Pages, std.sys.Stdio, std.tasks.Tasks } fails E {
+    let l = new_lines(live, most, 1, true, .None)
+    defer release_lines(move l)
+    scope {
+        let open = fork { live_threads(l) }
+        let parts = fork { region_workers(l, 1) }
+        defer {
+            l.close()
+            std.tasks.Task.join_ok(move open)
+            std.tasks.Task.join_ok(move parts)
+        }
+        body(l)?
+    }
+}
+
+/// How deep `n` calls go, each with half a kilobyte of its own to remember.
+@inline(never)
+priv fn deep(n: u64) -> u64 {
+    let mine = [n; 64]
+    if n == 0 { 0 } else { deep(n - 1) + mine[n % 64] / n }
+}
+/// `/room` says how often there was news, with what it remembers in between. `/work` has other threads do something.
+priv layer Chatting: Pages needs { Stacks, Topics, std.tasks.Tasks } {
+    fn routes() -> Vec<Route> { [] }
+    fn page(_id: u64, _req: http.Request, mut _o: Out, _l: view Lines) -> Answer { .Failed }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+    fn has_live() -> bool { true }
+    fn is_many() -> bool { Stacks.is_many() }
+    fn on_stack(stack: u64, who: u64, job: () -> ()) -> u64 { Stacks.run(stack, who, job) }
+    fn nap(l: view Lines, id: RunId, until: Option<u64>) { l.nap(id, until) }
+    fn endpoints() -> Vec<Endpoint> { ["/room", "/work"].to_vec().map { p => Endpoint { method: .Get, pattern: p.clone(), keeps: .Events } } }
+    fn endpoint(id: u64, req: http.Request, l: view Lines, run: Option<RunId>) -> Answer {
+        provide { Streams.Of(l, run) } {
+            let made: Result<http.Response, Error> = try { if id == 0 { room(req)? } else { do_work()? } }
+            .Reply(match made { .Ok(r) => r, .Err(e) => respond(e) })
+        }
+    }
+}
+priv fn room(req: http.Request) -> http.Response needs { Streams, Topics } fails { Error } {
+    let name = last_event_id(req) ?? "nobody"
+    let number = std.num.parse_u64(name.replace("v", "")) ?? 0
+    let on = Topics.subscribe("room")
+    Sse.here().stream() { mut events =>
+        let seen: Vec<str> = []
+        for i in 0..3 {
+            provide { std.mem.Arena } {
+                // Scratch memory is the thread's own, and has to be this visitor's again afterwards.
+                let mine = std.slice.new<u64>(300, number + i)
+                events.wait_for(mut on)?
+                for n in mine { if n != number + i { fail broken("somebody else's scratch memory") } }
+                seen.push("news $i for $name, long enough to be kept somewhere else")
+            }
+            // Every tenth goes deeper than a megabyte.
+            if i == 2 && name.ends_with("7") { assert deep(6000) == 6000 }
+            events.send(SseEvent.new().data("$name ${seen.len()} ${seen[0].len()} ${deep(200)}"))?
+        }
+    }?
+}
+priv fn do_work() -> http.Response needs { Streams, std.tasks.Tasks } fails { Error } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    Sse.here().stream() { mut events =>
+        scope {
+            let a = fork { for _i in 0..5 { rest_a_little(); let _ = count.fetch_add(1, .Relaxed) } }
+            defer std.tasks.Task.join_ok(move a)
+            let b = fork { for _i in 0..5 { let _ = count.fetch_add(1, .Relaxed) } }
+            defer std.tasks.Task.join_ok(move b)
+            // The work goes on while this waits.
+            while count.load(.Relaxed) < 10 { events.pause(std.time.millis(1))? }
+        }
+        events.send(SseEvent.new().data("did ${count.load(.Relaxed)}"))?
+    }?
+}
+/// Opens `/room` for visitor `n`.
+priv fn come_in(l: view Lines, n: u64) -> (u16, Reply) needs { Pages, std.sys.Stdio } {
+    let flight = Reply { connection: n, request: 1 }
+    let .Some(req) = request_with("Last-Event-ID: v$n\r\n", "/room") else { return (0, flight) }
+    (status_of(stream(0, req, l, Way { flight }, "the route")), flight)
+}
+priv fn status_of(out: http.Outcome) -> u16 { match out { .Pull { head, .. } => head.status, .Reply(r) => r.status, _ => 0 } }
+/// Do `n` runs wait now?
+priv fn all_wait(l: Lines, n: u64) -> bool {
+    for _i in 0..3000 {
+        if l.board.with({ mut b => let naps: u64 = 0; for r in b.runs { if r.stack != 0 { naps += 1 } }; naps == n }) { return true }
+        rest_a_little()
+    }
+    false
+}
+
+test "hundreds wait on two threads, and each goes on where it was" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics.Memory } {
+        provide { Stacks.Small } { provide { Chatting } {
+            with_stacks(2, 500) { l =>
+                for n in 0..500 { assert come_in(l, n).0 == 200 }
+                assert come_in(l, 500).0 == 503
+                assert all_wait(l, 500)
+                // Some leave without a word.
+                for n in 0..500 { if n % 5 == 0 { l.forget(Reply { connection: n, request: 1 }) } }
+                assert all_wait(l, 400)
+                for i in 1..=3 {
+                    Topics.publish("room")
+                    for n in 0..500 {
+                        if n % 5 == 0 { continue }
+                        let name = "v$n"
+                        assert rest_of(l, Reply { connection: n, request: 1 }, 1) == "data: $name $i ${"news 0 for $name, long enough to be kept somewhere else".len()} 200\n\n"
+                    }
+                    if i < 3 { assert all_wait(l, 400) }
+                }
+                assert all_over(l)
+                assert l.board.with { mut b => b.runs.len() } == 500
+            }
+        } }
+    }
+}
+test "a stream can have other threads do something meanwhile" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics.Memory } {
+        provide { Stacks.Small } { provide { Chatting } {
+            with_stacks(1, 10) { l =>
+                let all: Vec<Reply> = []
+                for n in 0..4 {
+                    let flight = Reply { connection: n, request: 1 }
+                    let .Some(req) = request_with("", "/work") else { assert false; return }
+                    assert status_of(stream(1, req, l, Way { flight }, "the route")) == 200
+                    all.push(flight)
+                }
+                for flight in all { assert rest_of(l, flight) == "data: did 10\n\n" }
+                assert all_over(l)
+            }
+        } }
+    }
+}
+test "the server stops with everyone still there" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics.Memory } {
+        provide { Stacks.Small } { provide { Chatting } {
+            with_stacks(3, 100) { l =>
+                for n in 0..100 { assert come_in(l, n).0 == 200 }
+                assert all_wait(l, 100)
+            }
+        } }
+    }
+}
+test "alarms go off in order" {
+    let all: Vec<Alarm> = []
+    for at in [5u64, 3, 9, 1, 7, 3, 8, 2] { add_alarm(mut all, Alarm { at, run: NOBODY, nap: 0 }) }
+    let order: Vec<u64> = []
+    while !all.is_empty() { order.push(all[0].at); drop_alarm(mut all) }
+    assert order == [1, 2, 3, 3, 5, 7, 8, 9]
+}

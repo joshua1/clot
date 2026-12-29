@@ -1,0 +1,54 @@
+namespace l10ndemo.locale
+
+// The locale is the first part of the URL, as in /en or /de.
+module_param!(path_locale)
+
+// Sets the locale for every page in this module. Each `t!` translates into it.
+#[layer]
+fn layer(req: Request, #[path_param(error = not_found)] path_locale: l10n.Locale, next: Next<l10n.Here>) -> Response fails { Error } {
+    // Any locale can be typed into the URL, so reject the ones without messages.
+    if !t.locales().contains(path_locale) { fail not_found() }
+    provide { l10n.In(path_locale) } { next.run(req)? }
+}
+
+#[layout]
+fn layout(slot: Slot) -> View needs { l10n.Here } {
+    view! {
+        <!DOCTYPE html>
+        // Set `lang` and `dir` to match the locale.
+        <html lang=(l10n.locale().id()) dir=(l10n.locale().id().direction())>
+            <head>
+                <title>(t!(title))</title>
+                dev.script()
+            </head>
+            <body>
+                nav()
+
+                (slot)
+            </body>
+        </html>
+    }
+}
+
+/// Displays a link to this page for each available translation locale.
+#[component]
+fn nav() -> View needs { l10n.Here } {
+    view! {
+        <nav>
+            for link_locale in t.locales() {
+                <a
+                    href=(href!(l10ndemo.locale.page, path_locale: link_locale))
+                    lang=(link_locale.id())
+                    if link_locale == l10n.locale() {
+                        aria-current="page"
+                    }
+                >
+                    // Names each language in itself, like "Deutsch", by translating into
+                    // the link's locale instead of the page's.
+                    (t!(language).resolve_in(link_locale))
+                </a>
+                " "
+            }
+        </nav>
+    }
+}

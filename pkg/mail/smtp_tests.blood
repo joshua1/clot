@@ -1,0 +1,148 @@
+namespace mail
+
+// The SMTP conversation against a server that follows a script: `S:` lines are what it says, `C:` lines what it has to
+// hear, and `TLS` is where the connection has to become a TLS one.
+
+priv struct Played { priv at: u64 = 0, priv secure: bool = false, priv part: str = "", priv wrong: str = "" }
+priv service Script { fn result(r: Result<(), Error>) -> str }
+priv layer Wire.Scripted(steps: Vec<str>): Wire, Script {
+    let state: std.sync.Mutex<Played> = std.sync.Mutex.new(Played {})
+    defer over(move state)
+    fn send(bytes: [u8]) fails { Error } {
+        let off = state.with { mut p =>
+            p.part.push(std.text.from_utf8_slice(bytes) ?? "?")
+            while p.part.contains("\r\n") {
+                let end = p.part.find("\r\n") ?? 0
+                let line = p.part[0..end].clone()
+                p.part = p.part[end + 2..].clone()
+                let want = steps.get_cloned(p.at) ?? "nothing"
+                if "C: $line" != want && p.wrong.is_empty() { p.wrong = "heard `$line` instead of `$want`" }
+                p.at += 1
+            }
+            !p.wrong.is_empty()
+        }
+        if off { fail not_sent("off the script") }
+    }
+    fn begin_reply(to_mail: bool) {}
+    fn line() -> str fails { Error } {
+        let next: Option<str> = state.with { mut p =>
+            let step = steps.get_cloned(p.at) ?? ""
+            if step.starts_with("S: ") { p.at += 1; Option.Some(step[3..].clone()) } else { Option.None }
+        }
+        next ?? fail not_sent(SLOW)
+    }
+    fn secure(host: str) fails { Error } {
+        state.with { mut p =>
+            let want = steps.get_cloned(p.at) ?? "nothing"
+            if want != "TLS $host" { p.wrong = "TLS with $host instead of `$want`" }
+            p.at += 1
+            p.secure = true
+        }
+    }
+    fn is_secure() -> bool { state.with { p => p.secure } }
+    fn result(r: Result<(), Error>) -> str {
+        let (at, wrong) = state.with { p => (p.at, p.wrong.clone()) }
+        if !wrong.is_empty() { return wrong }
+        let end = if at < steps.len() { ", and `${steps[at]}` was still to come" } else { "" }
+        match r { .Ok(_) => "sent$end", .Err(.NotSent { why, later }) => "$why${if later { " (later)" } else { "" }}$end", .Err(e) => "$e$end" }
+    }
+}
+priv fn over(move state: std.sync.Mutex<Played>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn a_mail(to: Vec<str>, text: str, name: str = "ada") -> Mail fails { Error } {
+    let b = Mail.builder().from(Mailbox.new("$name@example.com")?).text(text).date(std.time.Timestamp { ns: 0 }).message_id("<1@example.com>")
+    for one in to { b = b.to([Mailbox.new(one)?]) }
+    b.build()?
+}
+priv fn whole(s: Smtp, m: Mail) needs { Wire } fails { Error } { let offers = greet(s)?; hand_over(m, m.formatted(), offers)? }
+priv fn play(s: Smtp, steps: Vec<str>, to: Vec<str> = [], text: str = "Hi", name: str = "ada") -> str {
+    let m = a_mail(if to.is_empty() { ["bob@example.com"] } else { to.clone() }, text, name) catch { e => return "$e" }
+    provide { Wire.Scripted(steps) } { let r = try whole(s, m); Script.result(r) }
+}
+priv const HELLO: str = "C: EHLO [127.0.0.1]"
+priv fn headers(to: str) -> Vec<str> { ["C: From: ada@example.com", "C: Date: Thu, 01 Jan 1970 00:00:00 +0000", "C: Message-ID: <1@example.com>", "C: To: $to", "C: MIME-Version: 1.0", "C: Content-Type: text/plain; charset=utf-8", "C: Content-Transfer-Encoding: 7bit", "C: "] }
+priv fn all(parts: Vec<Vec<str>>) -> Vec<str> { let out: Vec<str> = []; for p in parts { for x in p { out.push(x.clone()) } }; out }
+
+test "smtp: a mail over a plain connection" {
+    let steps = all([["S: 220 mail.example.com", HELLO, "S: 250-mail.example.com", "S: 250 SIZE 1000", "C: MAIL FROM:<ada@example.com>", "S: 250 ok", "C: RCPT TO:<bob@example.com>", "S: 250 ok", "C: DATA", "S: 354 go on"], headers("bob@example.com"), ["C: Hi", "C: .", "S: 250 got it"]])
+    assert play(Smtp.unencrypted("localhost"), steps) == "sent"
+}
+test "smtp: everyone gets it once, and a line that is a dot stays one" {
+    let steps = all([["S: 220 hi", HELLO, "S: 250 hi", "C: MAIL FROM:<ada@example.com>", "S: 250 ok", "C: RCPT TO:<bob@example.com>", "S: 250 ok", "C: RCPT TO:<eve@example.com>", "S: 251 forwarded", "C: DATA", "S: 354 go on"], headers("bob@example.com, BOB@example.com, eve@example.com"), ["C: ..", "C: ..x", "C: y", "C: .", "S: 250 got it"]])
+    assert play(Smtp.unencrypted("localhost"), steps, ["bob@example.com", "BOB@example.com", "eve@example.com"], ".\n.x\ny") == "sent"
+}
+test "smtp: TLS from the start, and a password" {
+    let steps = all([["TLS smtp.example.com", "S: 220 hi", HELLO, "S: 250-hi", "S: 250-AUTH LOGIN PLAIN", "S: 250 8BITMIME", "C: AUTH PLAIN AHVzZXIAcGFzcw==", "S: 235 welcome", "C: MAIL FROM:<ada@example.com>", "S: 250 ok", "C: RCPT TO:<bob@example.com>", "S: 250 ok", "C: DATA", "S: 354 go on"], headers("bob@example.com"), ["C: Hi", "C: .", "S: 250 got it"]])
+    assert play(Smtp.relay("smtp.example.com").credentials("user", "pass"), steps) == "sent"
+}
+test "smtp: TLS when asked, after which the server says again what it can do" {
+    let steps = all([["S: 220 hi", HELLO, "S: 250-hi", "S: 250-AUTH PLAIN", "S: 250 STARTTLS", "C: STARTTLS", "S: 220 go on", "TLS smtp.example.com", HELLO, "S: 250-hi", "S: 250 AUTH=LOGIN", "C: AUTH LOGIN", "S: 334 VXNlcm5hbWU6", "C: dXNlcg==", "S: 334 UGFzc3dvcmQ6", "C: cGFzcw==", "S: 235 welcome", "C: MAIL FROM:<ada@example.com>", "S: 250 ok", "C: RCPT TO:<bob@example.com>", "S: 250 ok", "C: DATA", "S: 354 go on"], headers("bob@example.com"), ["C: Hi", "C: .", "S: 250 got it"]])
+    assert play(Smtp.starttls("smtp.example.com").credentials("user", "pass"), steps) == "sent"
+}
+test "smtp: a server without TLS hears nothing more" {
+    assert play(Smtp.starttls("smtp.example.com").credentials("user", "pass"), ["S: 220 hi", HELLO, "S: 250-hi", "S: 250 AUTH PLAIN"]) == "the server doesn't offer TLS (STARTTLS)"
+    assert play(Smtp.starttls("smtp.example.com"), ["S: 220 hi", HELLO, "S: 250 STARTTLS"]) == "the server doesn't offer TLS (STARTTLS)"
+    assert play(Smtp.starttls("smtp.example.com"), ["S: 220 hi", HELLO, "S: 250-hi", "S: 250 STARTTLS", "C: STARTTLS", "S: 454 not now"]) == "the server answered `454 not now` (later)"
+}
+test "smtp: what a server refuses, and whether later can help" {
+    let begin: Vec<str> = ["S: 220 hi", HELLO, "S: 250 hi", "C: MAIL FROM:<ada@example.com>", "S: 250 ok", "C: RCPT TO:<bob@example.com>"]
+    assert play(Smtp.unencrypted("localhost"), all([begin.clone(), ["S: 550-No such", "S: 550 user"]])) == "the server answered `550 No such user`"
+    assert play(Smtp.unencrypted("localhost"), all([begin, ["S: 451 busy"]])) == "the server answered `451 busy` (later)"
+    assert play(Smtp.unencrypted("localhost"), ["S: 554 go away"]) == "the server answered `554 go away`"
+    assert play(Smtp.unencrypted("localhost").credentials("user", "no"), ["S: 220 hi", HELLO, "S: 250-hi", "S: 250 AUTH PLAIN", "C: AUTH PLAIN AHVzZXIAbm8=", "S: 535 wrong password"]) == "the server answered `535 wrong password`"
+    assert play(Smtp.unencrypted("localhost").credentials("user", "no"), ["S: 220 hi", HELLO, "S: 250-hi", "S: 250 AUTH CRAM-MD5"]) == "the server offers no way to log in that this knows (PLAIN or LOGIN)"
+}
+test "smtp: a mail the server can't take isn't offered" {
+    assert play(Smtp.unencrypted("localhost"), ["S: 220 hi", HELLO, "S: 250-hi", "S: 250 SIZE 10"]).starts_with("it has ")
+    assert play(Smtp.unencrypted("localhost"), ["S: 220 hi", HELLO, "S: 250 hi"], [], "Hi", "ädä") == "an address has letters that the server doesn't take (SMTPUTF8)"
+}
+test "smtp: letters of other scripts in an address" {
+    let steps: Vec<str> = ["S: 220 hi", HELLO, "S: 250-hi", "S: 250-8BITMIME", "S: 250 SMTPUTF8", "C: MAIL FROM:<ädä@example.com> SMTPUTF8 BODY=8BITMIME", "S: 250 ok", "C: RCPT TO:<bob@xn--mnchen-3ya.de>", "S: 250 ok", "C: DATA", "S: 354 go on",
+        "C: From: ädä@example.com", "C: Date: Thu, 01 Jan 1970 00:00:00 +0000", "C: Message-ID: <1@example.com>", "C: To: bob@münchen.de", "C: MIME-Version: 1.0", "C: Content-Type: text/plain; charset=utf-8", "C: Content-Transfer-Encoding: 7bit", "C: ", "C: Hi", "C: .", "S: 250 got it"]
+    assert play(Smtp.unencrypted("localhost"), steps, ["bob@münchen.de"], "Hi", "ädä") == "sent"
+}
+test "smtp: what isn't SMTP" {
+    for line in ["HTTP/1.1 400 Bad Request", "2x0 hi", "22", "220_hi", "999 hi", "", "120 hi"] { assert play(Smtp.unencrypted("localhost"), ["S: $line"]) == "the server answered with something that isn't SMTP (later)" }
+    assert play(Smtp.unencrypted("localhost"), ["S: 220-hi", "S: 250 hi"]) == "the server answered with something that isn't SMTP (later)"
+    let long: Vec<str> = []
+    for _i in 0..101 { long.push("S: 220-hi") }
+    assert play(Smtp.unencrypted("localhost"), long).starts_with("the server answered with something that isn't SMTP")
+    assert play(Smtp.unencrypted("localhost"), []) == "$SLOW (later)"
+}
+test "smtp: a password with a line end stays here" {
+    assert play(Smtp.unencrypted("localhost").credentials("user", "a\r\nRSET"), ["S: 220 hi", HELLO, "S: 250-hi", "S: 250 AUTH PLAIN", "C: AUTH PLAIN AHVzZXIAYQ0KUlNFVA=="]) == "$SLOW (later)"
+}
+test "smtp: lines out of what comes in" {
+    let unread = std.bytes.of_str("220-a\r\n220 b\n25")
+    let start: u64 = 0
+    assert (try next_line(mut unread, mut start)).ok() == .Some(.Some("220-a"))
+    assert (try next_line(mut unread, mut start)).ok() == .Some(.Some("220 b"))
+    assert (try next_line(mut unread, mut start)).ok() == .Some(.None)
+    unread.push_bytes("0 c\r\n")
+    assert (try next_line(mut unread, mut start)).ok() == .Some(.Some("250 c"))
+    assert unread.is_empty() && start == 0
+    let long: Vec<u8> = []
+    for _i in 0..5000 { long.push(65) }
+    assert (try next_line(mut long, mut start)).is_err()
+}
+
+priv fn read_url(url: str) -> str {
+    let s = Smtp.from_url(url) catch { e => return "$e" }
+    "${s.host} ${s.to_port} ${if s.secure == .AtOnce { "at once" } else if s.secure == .Asked { "asked" } else { "never" }} ${s.username} ${s.password.expose()}"
+}
+test "smtp: settings from an address" {
+    assert read_url("smtps://user:pass@smtp.example.com:465") == "smtp.example.com 465 at once user pass"
+    assert read_url("smtps://smtp.example.com") == "smtp.example.com 465 at once  "
+    assert read_url("smtp://me%40example.com:p%3Ass%2Fx@smtp.example.com:587?tls=required") == "smtp.example.com 587 asked me@example.com p:ss/x"
+    assert read_url("smtp://localhost:1025") == "localhost 1025 never  "
+    assert read_url("smtp://[::1]:1025") == "::1 1025 never  "
+    assert read_url("smtp://localhost") == "localhost 25 never  "
+    assert read_url("https://example.com").starts_with("invalid settings: the SMTP address has to start with")
+    assert read_url("smtp://example.com?tls=opportunistic").starts_with("invalid settings: ")
+    assert read_url("nonsense") == "invalid settings: the SMTP address isn't a URL"
+    // A password never ends up in a message.
+    assert !read_url("smtp://user:secret@exa mple.com").contains("secret")
+}
+test "files have the moment and part of the id in their names" {
+    assert file_name(std.time.Timestamp { ns: 1_709_251_199_000_000_000 }, "<1a2b.3c4d5e@host.example>") == "20240229-235959-1a2b3c4d.eml"
+}

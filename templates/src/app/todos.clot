@@ -1,0 +1,301 @@
+namespace NAME.todos
+
+//? runtime
+TODOS_PAGE
+fn page() -> ViewNEEDS {
+    // The text in the input, kept in the browser.
+    let title = signal("")
+    // Increased after every change, so the list renders again with the new todos.
+    let revision = signal(0u32)
+
+    view! {
+        //? ui
+        <main class="mx-auto max-w-2xl px-4 py-16">
+            <h1 class="text-3xl font-semibold tracking-tight">"Todos"</h1>
+            <form
+                class="mt-4 flex gap-2"
+                @submit=$(async |e: Event| {
+                    e.prevent_default();
+                    add(title.get()).await;
+                    title.set("");
+                    revision.increment();
+                })
+            >
+                input(
+                    attrs: attributes! {
+                        type="text"
+                        placeholder="What needs doing?"
+                        required=""
+                        :value=$(title.get())
+                        @input=$(|e: Event| title.set(e.target.value))
+                    }
+                )
+                button(attrs: attributes! { type="submit" }, "Add")
+            </form>
+            todo_list(revision: revision)
+        </main>
+        //? else
+        //? tailwind
+        <main class="mx-auto max-w-2xl px-4 py-16">
+            <h1 class="text-3xl font-bold">"Todos"</h1>
+            <form
+                class="mt-4"
+                @submit=$(async |e: Event| {
+                    e.prevent_default();
+                    add(title.get()).await;
+                    title.set("");
+                    revision.increment();
+                })
+            >
+                <input
+                    class="rounded border px-2 py-1"
+                    type="text"
+                    placeholder="What needs doing?"
+                    required=""
+                    :value=$(title.get())
+                    @input=$(|e: Event| title.set(e.target.value))
+                >
+                " "
+                <button class="rounded border px-3 py-1" type="submit">"Add"</button>
+            </form>
+            todo_list(revision: revision)
+        </main>
+        //? else
+        <main>
+            <h1>"Todos"</h1>
+            <form
+                @submit=$(async |e: Event| {
+                    e.prevent_default();
+                    add(title.get()).await;
+                    title.set("");
+                    revision.increment();
+                })
+            >
+                <input
+                    type="text"
+                    placeholder="What needs doing?"
+                    required=""
+                    :value=$(title.get())
+                    @input=$(|e: Event| title.set(e.target.value))
+                >
+                " "
+                <button type="submit">"Add"</button>
+            </form>
+            todo_list(revision: revision)
+        </main>
+        //? end
+        //? end
+    }
+}
+
+/// The todo list, rendered on the server again whenever `revision` changes.
+#[shard]
+fn todo_list(revision: Signal<u32>) -> ViewNEEDS {
+    // Reading the revision on the server makes the list depend on it.
+    let _ = revision.get()
+    let todos = LIST.list()FAIL
+
+    view! {
+        if todos.is_empty() {
+            <pMT4>"Nothing to do."</p>
+        } else {
+            <ulSPACED>
+                for todo in todos {
+                    // Browser code can only capture plain values, such as the id.
+                    let id = todo.id
+                    //? ui
+                    <li class="flex items-center gap-2">
+                        button(
+                            variant: NAME.ui.ButtonVariant.Outline,
+                            size: NAME.ui.ButtonSize.Sm,
+                            attrs: attributes! {
+                                @click=$(async |_e: Event| {
+                                    toggle(id).await;
+                                    revision.increment();
+                                })
+                            },
+                            if todo.done {
+                                "Undo"
+                            } else {
+                                "Done"
+                            }
+                        )
+                        if todo.done {
+                            <s>(todo.title)</s>
+                        } else {
+                            <span>(todo.title)</span>
+                        }
+                        button(
+                            variant: NAME.ui.ButtonVariant.Ghost,
+                            size: NAME.ui.ButtonSize.Sm,
+                            attrs: attributes! {
+                                @click=$(async |_e: Event| {
+                                    remove(id).await;
+                                    revision.increment();
+                                })
+                            },
+                            "Delete"
+                        )
+                    </li>
+                    //? else
+                    <liROW>
+                        <button
+                            //? tailwind
+                            class="rounded border px-3 py-1"
+                            //? end
+                            @click=$(async |_e: Event| {
+                                toggle(id).await;
+                                revision.increment();
+                            })
+                        >
+                            if todo.done {
+                                "Undo"
+                            } else {
+                                "Done"
+                            }
+                        </button>
+                        if todo.done {
+                            <s>(todo.title)</s>
+                        } else {
+                            <span>(todo.title)</span>
+                        }
+                        <button
+                            //? tailwind
+                            class="rounded border px-3 py-1"
+                            //? end
+                            @click=$(async |_e: Event| {
+                                remove(id).await;
+                                revision.increment();
+                            })
+                        >
+                            "Delete"
+                        </button>
+                    </li>
+                    //? end
+                }
+            </ul>
+        }
+    }
+}
+
+// Procedures run on the server when the browser calls them. Their arguments come from the browser, so check
+// them like anything else in a request.
+
+/// Adds a todo unless its title is blank.
+#[procedure]
+fn add(title: str)NEEDS {
+    let title = title.trim()
+    if !title.is_empty() { LIST.add(title)FAIL }
+}
+
+/// Marks a todo as done, or as not done if it already is.
+#[procedure]
+fn toggle(id: i64)NEEDS { LIST.toggle(id)FAIL }
+
+/// Removes a todo.
+#[procedure]
+fn remove(id: i64)NEEDS { LIST.remove(id)FAIL }
+//? else
+TODOS_PAGE
+fn page() -> ViewNEEDS {
+    let todos = LIST.list()FAIL
+
+    view! {
+        <mainMAIN>
+            //? ui
+            <h1 class="text-3xl font-semibold tracking-tight">"Todos"</h1>
+            <form class="mt-4 flex gap-2" method="post" action=(href!(create))>
+                input(
+                    attrs: attributes! {
+                        type="text"
+                        name="title"
+                        placeholder="What needs doing?"
+                        required=""
+                    }
+                )
+                button(attrs: attributes! { type="submit" }, "Add")
+            </form>
+            //? else
+            <h1HEADING>"Todos"</h1>
+            <formMT4 method="post" action=(href!(create))>
+                <input
+                    //? tailwind
+                    class="rounded border px-2 py-1"
+                    //? end
+                    type="text"
+                    name="title"
+                    placeholder="What needs doing?"
+                    required=""
+                >
+                " "
+                <buttonBUTTON type="submit">"Add"</button>
+            </form>
+            //? end
+            if todos.is_empty() {
+                <pMT4>"Nothing to do."</p>
+            } else {
+                <ulSPACED>
+                    for todo in todos {
+                        <liROW>
+                            <form method="post" action=(href!(TODO_AT.toggle, todo_id: todo.id))>
+                                //? ui
+                                button(
+                                    variant: NAME.ui.ButtonVariant.Outline,
+                                    size: NAME.ui.ButtonSize.Sm,
+                                    attrs: attributes! { type="submit" },
+                                    if todo.done {
+                                        "Undo"
+                                    } else {
+                                        "Done"
+                                    }
+                                )
+                                //? else
+                                <buttonBUTTON type="submit">
+                                    if todo.done {
+                                        "Undo"
+                                    } else {
+                                        "Done"
+                                    }
+                                </button>
+                                //? end
+                            </form>
+                            if todo.done {
+                                <s>(todo.title)</s>
+                            } else {
+                                <span>(todo.title)</span>
+                            }
+                            <form method="post" action=(href!(TODO_AT.delete, todo_id: todo.id))>
+                                //? ui
+                                button(
+                                    variant: NAME.ui.ButtonVariant.Ghost,
+                                    size: NAME.ui.ButtonSize.Sm,
+                                    attrs: attributes! { type="submit" },
+                                    "Delete"
+                                )
+                                //? else
+                                <buttonBUTTON type="submit">"Delete"</button>
+                                //? end
+                            </form>
+                        </li>
+                    }
+                </ul>
+            }
+        </main>
+    }
+}
+
+/// The fields of the form that adds a todo.
+@derive(http.Query)
+struct NewTodo {
+    title: str
+}
+
+CREATE_ROUTE
+fn create(Form(new_todo): Form<NewTodo>)ROUTE_NEEDS {
+    let title = new_todo.title.trim()
+    if !title.is_empty() { LIST.add(title)FAIL }
+
+    // Redirect back to the list, so a reload does not submit the form again.
+    fail see_other(href!(page))
+}
+//? end

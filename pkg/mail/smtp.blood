@@ -1,0 +1,57 @@
+namespace mail
+
+// The settings of the SMTP transport. How it talks to a server is in `smtp_session.blood` and `smtp_wire.blood`, which
+// are adapted from vein (https://github.com/igbanam/vein, commit b4f1add, MIT, see `LICENSE-vein`).
+
+/// When the connection becomes a TLS one: at once, after the server was asked for it, or never.
+@derive(Copy, Eq)
+priv enum Secure { AtOnce, Asked, Never }
+
+/// How to reach an SMTP server, for [[SmtpTransport]]:
+///
+///     mail.SmtpTransport(mail.Smtp.relay("smtp.example.com").credentials("username", "password"))
+pub struct Smtp {
+    priv host: str
+    priv to_port: u16
+    priv secure: Secure
+    priv username: str = ""
+    priv password: std.Redacted<str> = std.Redacted.new("")
+    priv patience: std.time.Duration = std.time.seconds(60)
+}
+/// A server that speaks TLS from the start, at port 465.
+pub fn Smtp.relay(host: str) -> Smtp { Smtp { host: host.clone(), to_port: 465, secure: .AtOnce } }
+/// A server at port 587 that turns to TLS when it's asked to (`STARTTLS`). Nothing is sent to one that doesn't.
+pub fn Smtp.starttls(host: str) -> Smtp { Smtp { host: host.clone(), to_port: 587, secure: .Asked } }
+/// A server at port 25, without TLS: anyone on the way can read the mails and the password. It's for a server on your own
+/// machine while you build the app: `mail.Smtp.unencrypted("localhost").port(1025)`.
+pub fn Smtp.unencrypted(host: str) -> Smtp { Smtp { host: host.clone(), to_port: 25, secure: .Never } }
+pub fn Smtp.port(move s: Smtp, port: u16) -> Smtp { s.to_port = port; s }
+pub fn Smtp.credentials(move s: Smtp, username: str, password: str) -> Smtp { s.username = username.clone(); s.password = std.Redacted.new(password.clone()); s }
+/// How long the server may take for each step. It's 60 seconds unless you say so.
+pub fn Smtp.timeout(move s: Smtp, timeout: std.time.Duration) -> Smtp { s.patience = timeout; s }
+/// Reads the settings from an address, such as one in an environment variable:
+///
+/// - `smtps://user:pass@smtp.example.com:465` speaks TLS from the start.
+/// - `smtp://user:pass@smtp.example.com:587?tls=required` turns to TLS.
+/// - `smtp://localhost:1025` has no TLS, for a server on your own machine.
+///
+/// The name and the password are URL-encoded.
+pub fn Smtp.from_url(url: str) -> Smtp fails { Error } {
+    // The address isn't in the messages, as it can have a password.
+    let u = std.url.parse(url) catch { _ => fail .InvalidSettings { why: "the SMTP address isn't a URL" } }
+    let query = u.query ?? ""
+    let s = if u.scheme == "smtps" && query.is_empty() { Smtp.relay(u.host) }
+        else if u.scheme == "smtp" && query == "tls=required" { Smtp.starttls(u.host) }
+        else if u.scheme == "smtp" && query.is_empty() { Smtp.unencrypted(u.host) }
+        else { fail .InvalidSettings { why: "the SMTP address has to start with `smtps://`, or with `smtp://` and end with `?tls=required` or nothing" } }
+    if u.host.is_empty() { fail .InvalidSettings { why: "the SMTP address has no host" } }
+    // An IPv6 address has brackets in a URL only.
+    if u.host.starts_with("[") { s.host = u.host[1..u.host.len() - 1].clone() }
+    if u.port is .Some(p) { s.to_port = p }
+    if !u.userinfo.is_empty() {
+        let (name, word) = ("", "")
+        try { std.url.decode_component(u.username(), mut name)?; std.url.decode_component(u.password(), mut word)? } catch { _ => fail .InvalidSettings { why: "the name or password in the SMTP address isn't URL-encoded" } }
+        s = s.credentials(name, word)
+    }
+    s
+}

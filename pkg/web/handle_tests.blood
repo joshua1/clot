@@ -1,0 +1,33 @@
+namespace clotweb
+
+/// One address that says what it was sent, and one that fails.
+priv layer Handing: Pages {
+    fn routes() -> Vec<Route> { [] }
+    fn page(_id: u64, _req: http.Request, mut _o: Out, _l: view Lines) -> Answer { .Failed }
+    fn part(_kind: u64, _args: str, mut _o: Out, _l: view Lines) -> Option<Error> { .None }
+    fn file(_name: str) -> Option<File> { .None }
+    fn endpoints() -> Vec<Endpoint> { [Endpoint { method: .Post, pattern: "/echo" }, Endpoint { method: .Get, pattern: "/fail" }] }
+    fn endpoint(id: u64, req: http.Request, _l: view Lines, _run: Option<RunId>) -> Answer {
+        if id == 1 { return .Failed }
+        let text = std.text.from_utf8_slice(req.body_bytes()) ?? "?"
+        .Reply(http.Response.text(200, "${req.header("host") ?? "-"} ${req.header("x-one") ?? "-"} ${req.header("accept-encoding") ?? "-"} $text").with_added_header("Set-Cookie", "a=1").with_added_header("Set-Cookie", "b=2"))
+    }
+}
+priv fn said_in(a: Handled) -> str { std.text.from_utf8_slice(a.body) ?? "?" }
+
+test "a request goes in as JavaScript has it, and its answer comes out" {
+    provide { std.sys.Stdio.Capture, Handing } {
+        let got = handle("POST /echo?a=1\nhost: example.com\nx-one: 1: 2\naccept-encoding: gzip\ncontent-length: 99", "hi")
+        assert got.status == 200 && said_in(got) == "example.com 1: 2 - hi"
+        assert got.headers.contains("Set-Cookie: a=1\nSet-Cookie: b=2\n") && !got.headers.lower().contains("content-length")
+    }
+}
+test "what can't be answered says so" {
+    provide { std.sys.Stdio.Capture, Handing } {
+        assert handle("PROPFIND /\nhost: example.com", "").status == 501
+        assert handle("", "").status == 501
+        assert handle("GET /no\nhost: example.com", "").status == 404
+        assert handle("GET /fail\nhost: example.com", "").status == 500
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("the route GET /fail failed")
+    }
+}

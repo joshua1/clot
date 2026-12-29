@@ -1,0 +1,15 @@
+namespace websocketdemo
+
+test "the home page loads the script that talks to the socket" {
+    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, websocketdemo.clotapp.Live } {
+        let r = clotweb.ask(http.TestReq.get("/"))
+        assert r.status == 200
+        assert (r.body_text() ?? "").contains("<script src=\"/_clot/files/echo-")
+    }
+}
+test "an ordinary request to the socket's address is refused" {
+    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, websocketdemo.clotapp.Live } {
+        assert clotweb.ask(http.TestReq.get("/echo")).status == 400
+        assert clotweb.ask(http.TestReq.post("/echo")).status == 405
+    }
+}

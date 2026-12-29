@@ -1,0 +1,21 @@
+namespace modulesdemo.docs
+
+// A layout in docs.clot wraps /docs and what is below it, such as /docs/install.
+#[layout]
+fn docs_layout(slot: Slot) -> View {
+    view! {
+        <section>
+            <p>"docs layout"</p>
+            (slot)
+        </section>
+    }
+}
+
+// A page in docs.clot renders at /docs.
+#[page]
+fn page() -> View {
+    view! {
+        <h1>"docs"</h1>
+        <p>"src/app/docs.rs -> /docs"</p>
+    }
+}

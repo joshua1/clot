@@ -1,0 +1,24 @@
+namespace slice
+
+// The other way to write HTML: Blood's own `html"..."` strings. They are plain values, so they
+// work in any function and any `.blood` file. Signals, `$(...)` and components need `view!`.
+#[page("/about")]
+fn about() -> View {
+    let topics = ["Pages", "Views & <layouts>"]
+    let list = view! {
+        <ul>
+            for topic in topics {
+                <li>(topic)</li>
+            }
+        </ul>
+    }
+
+    html"""
+        <h1>About</h1>
+        <p>This page is one string, with a view inside it:</p>
+        $list
+        <footer>${signature("Ada & Bob", "javascript:alert(1)")}</footer>
+        """
+}
+
+fn signature(name: str, site: str) -> html.Html { html"<a href=\"$site\">$name</a>" }

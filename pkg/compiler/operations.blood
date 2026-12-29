@@ -1,0 +1,80 @@
+namespace clotc
+
+// What routes say about themselves in an OpenAPI document: `#[route(GET, with(openapi.Operation.new().tag("users")))]`,
+// from the optional package `openapi`. The text becomes a function of its own, as a page's metadata does. The app's own
+// file has `router()`, which lists the routes with what they and the layers and layouts around them say.
+
+/// An operation: the full name of the function it's about, and where it is.
+priv struct Op { priv owner: str, priv from: u64, priv to: u64 }
+
+priv fn is_operation(what: str) -> bool { what.starts_with("openapi.Operation.") }
+
+/// The operation in the attribute at `i`, which ends at `end`.
+priv fn operation_in(b: [u8], i: u64, end: u64) -> Option<(u64, u64)> fails { Bad } {
+    let k = skip_blank(b, i + 2)
+    let open = skip_blank(b, word_end(b, k))
+    if at(b, open) != '(' { return .None }
+    let found: Option<(u64, u64)> = .None
+    k = open + 1
+    while k < end - 1 {
+        if is_the_word(b, k, "with") && at(b, k + 4) == '(' {
+            let next = skip_group(b, k + 4)?
+            let (f, t) = trimmed(b, k + 5, next - 1)
+            if is_operation(text_of(b, f, t)) {
+                if found.is_some() { fail Bad { at: k, message: "write one `with(openapi.Operation...)`, with everything in it" } }
+                found = .Some((f, t))
+            }
+            k = next
+            continue
+        }
+        k = skip_token(b, k)?
+    }
+    found
+}
+
+priv fn operation_name(function: str) -> str { "clot_operation_$function" }
+
+/// Writes the function for an operation where its attribute is, so mistakes in it are reported there.
+priv fn operation_function(mut g: Gen, b: [u8], app: App, op: Op, function: str) fails { Bad } {
+    sync(mut g, op.from)
+    say(mut g, "pub fn ${operation_name(function)}() -> openapi.Operation { ")
+    g.names = []
+    g.p = op.from
+    let _ = code(mut g, b, app, op.to, false)?
+    say(mut g, " } ")
+}
+
+/// The call that gives the operation of function `full`, if it has one.
+priv fn operation_of(app: App, s: Sig) -> Option<str> {
+    for o in app.ops { if o.owner == s.full { return .Some("${space_of(s)}.${operation_name(s.name)}()") } }
+    .None
+}
+
+/// The function `router()` of the app's own file. Nothing for an app without any of this.
+priv fn router_function(app: App, files: Vec<Source>) -> str {
+    let asked = false
+    for f in files { asked = asked || f.text.contains("openapi.router()") }
+    if app.ops.is_empty() && !asked { return "" }
+    let list = ""
+    for r in app.routes { list.push(listed_route(app, r.methods, r.path, r.sig, [])) }
+    for s in app.sigs {
+        let .Page(path) = s.role else { continue }
+        // `not_found!()` answers what isn't there.
+        if s.any { continue }
+        let layouts: Vec<(u64, u64)> = []
+        for i in 0..app.sigs.len() { if app.sigs[i].role is .Layout(at) { if covers(at, path) { layouts.push((at.len(), i)) } } }
+        layouts.sort_by { a, b => b.0.cmp(a.0) }
+        list.push(listed_route(app, ["Get"], path, s, layouts.map { l => app.sigs[l.1].clone() }))
+    }
+    "\n/// This app's routes and pages, for an OpenAPI document.\npub fn router() -> Vec<openapi.Route> { [\n$list] }\n"
+}
+/// One route with what it says itself, then what is around it says, from the inside out.
+priv fn listed_route(app: App, methods: Vec<str>, path: str, s: Sig, layouts: Vec<Sig>) -> str {
+    let all: Vec<str> = []
+    if operation_of(app, s) is .Some(o) { all.push(o) }
+    for l in layouts { if operation_of(app, l) is .Some(o) { all.push(o) } }
+    let around = layers_at(app, path)
+    for i in 0..around.len() { if operation_of(app, app.layers[around[around.len() - 1 - i]].sig) is .Some(o) { all.push(o) } }
+    let names = std.text.join(methods.map { m => quoted(std.text.ascii_upper_str(m)) }, ", ")
+    "    openapi.Route { methods: [$names], path: ${quoted(served(path))}, operations: [${std.text.join(all, ", ")}] },\n"
+}

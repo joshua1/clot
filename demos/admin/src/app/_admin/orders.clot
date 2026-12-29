@@ -1,0 +1,383 @@
+namespace admin.shell.orders
+
+messages!("{mod}/l10n/{locale}.ftl")
+
+const PER_PAGE: u64 = 20
+
+/// URL parameters for the initial list. Pagination clicks update a signal without
+/// changing the URL; opening a page link in a new tab uses these parameters.
+#[query_params(error = redirect("?"))]
+pub struct OrdersQuery {
+    q: Option<str>,
+    status: Option<admin.OrderStatus>,
+    sort: Option<admin.OrderSort>,
+    page: Option<u64>,
+}
+
+fn OrdersQuery.of(text: str, status: Option<admin.OrderStatus>, sort: admin.OrderSort) -> OrdersQuery {
+    OrdersQuery {
+        q: then_some(!text.is_empty(), text),
+        status,
+        sort: then_some(sort != .Newest, sort),
+        page: .None,
+    }
+}
+
+/// Marks the order pages as part of the orders section.
+#[layout(with(admin.shell.Section.Orders))]
+fn section(slot: Slot) -> View { view! { (slot) } }
+
+#[page]
+pub fn page(query: OrdersQuery) -> View needs { l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let _ = admin.require_user()?
+    let initial_status = if query.status is .Some(status) { status.slug() } else { "" }
+    let initial_sort = (query.sort ?? .Newest).slug()
+
+    let search = signal(query.q.clone() ?? "")
+    let status = signal(initial_status.clone())
+    let sort = signal(initial_sort.clone())
+    let page_number = signal(query.page ?? 1u64)
+    let search_id = element_id()
+    let status_id = element_id()
+    let sort_id = element_id()
+
+    view! {
+        <section
+            class="overflow-hidden rounded-xl border border-border bg-card \
+                text-card-foreground shadow-xs"
+        >
+            <div class="flex flex-col gap-2 p-3 sm:flex-row sm:items-center">
+                <div class="relative sm:max-w-xs sm:flex-1">
+                    <label for=(search_id) class="sr-only">(t!(search))</label>
+                    icon(
+                        data: iconify_icon!("lucide:search"),
+                        attrs: attributes! {
+                            class="pointer-events-none absolute top-1/2 left-3 size-4 \
+                                -translate-y-1/2 text-muted-foreground"
+                        }
+                    )
+                    input(
+                        attrs: attributes! {
+                            id=(search_id)
+                            type="search"
+                            placeholder=(t!(search.placeholder))
+                            class="pl-9"
+                            :value=$(search.get())
+                            @input=$(|e: Event| {
+                                search.set(e.target.value)
+                                page_number.set(1)
+                            })
+                        }
+                    )
+                </div>
+                <div class="grid grid-cols-2 gap-2 sm:ml-auto sm:flex">
+                    <label for=(status_id) class="sr-only">(t!(status_filter))</label>
+                    select(
+                        attrs: attributes! {
+                            id=(status_id)
+                            class="sm:w-40"
+                            :value=$(status.get())
+                            @change=$(|e: Event| {
+                                status.set(e.target.value)
+                                page_number.set(1)
+                            })
+                        },
+                        <option value="" selected=(initial_status.is_empty())>
+                            (t!(status_filter.all))
+                        </option>
+                        for option in admin.ORDER_STATUSES {
+                            <option
+                                value=(option.slug())
+                                selected=(initial_status == option.slug())
+                            >
+                                (status_label(option))
+                            </option>
+                        }
+                    )
+                    <label for=(sort_id) class="sr-only">(t!(sort))</label>
+                    select(
+                        attrs: attributes! {
+                            id=(sort_id)
+                            class="sm:w-40"
+                            :value=$(sort.get())
+                            @change=$(|e: Event| {
+                                sort.set(e.target.value)
+                                page_number.set(1)
+                            })
+                        },
+                        for option in admin.ORDER_SORTS {
+                            <option
+                                value=(option.slug())
+                                selected=(initial_sort == option.slug())
+                            >
+                                (sort_label(option))
+                            </option>
+                        }
+                    )
+                </div>
+            </div>
+
+            order_list(
+                search: $(search),
+                status: $(status),
+                sort: $(sort),
+                page_number: $(page_number)
+            )
+        </section>
+    }
+}
+
+#[shard]
+fn order_list(
+    search: Signal<str>,
+    status: Signal<str>,
+    sort: Signal<str>,
+    page_number: Signal<u64>,
+) -> View needs { l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    // Shards can be requested without the page layout, so they need their own sign-in check.
+    let _ = admin.require_user()?
+
+    let selected = admin.OrderStatus.parse(status.get())
+    let sort = admin.OrderSort.parse(sort.get()) ?? .Newest
+    let filter = admin.OrderSearch { status: selected, text: search.get() }
+    let count = filter.count()?
+
+    let shown = admin.components.ListPage.of(count, PER_PAGE, page_number.get())
+
+    view! {
+        if count == 0 {
+            <div class="flex flex-col items-center gap-3 px-6 py-16 text-center">
+                <span
+                    class="flex size-10 items-center justify-center rounded-full \
+                        bg-foreground/5 text-muted-foreground"
+                >
+                    icon(data: iconify_icon!("lucide:package-search"))
+                </span>
+                <div class="flex flex-col gap-1">
+                    <p class="font-medium">(t!(no_results))</p>
+                    <p class="text-sm text-muted-foreground">
+                        (t!(no_results.description))
+                    </p>
+                </div>
+                button(
+                    variant: admin.ui.ButtonVariant.Outline,
+                    size: admin.ui.ButtonSize.Sm,
+                    attrs: attributes! {
+                        type="button"
+                        @click=$(|_e: Event| {
+                            search.set("")
+                            status.set("")
+                            page_number.set(1)
+                        })
+                    },
+                    (t!(clear_filters))
+                )
+            </div>
+        } else {
+            suspense(
+                fallback: view! { order_rows_skeleton(rows: shown.items()) },
+                order_rows(filter: filter.clone(), sort: sort, number: shown.number)
+            )
+
+            list_pagination(
+                page: shown,
+                href: href!(page).query(OrdersQuery.of(filter.text, selected, sort)),
+                number: $(page_number)
+            )
+        }
+    }
+}
+
+#[component]
+fn order_rows(
+    filter: admin.OrderSearch,
+    sort: admin.OrderSort,
+    number: u64,
+) -> View needs { l10n.Here, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let orders = filter.page(sort, number, PER_PAGE)?
+
+    view! {
+        table(
+            order_columns()
+            table_body(
+                for order in orders {
+                    table_row(
+                        attrs: attributes! { class="relative" },
+                        table_cell(
+                            attrs: attributes! { class="font-medium tabular-nums" },
+                            link(
+                                href: href!(orders.id.page, order_id: order.id),
+                                attrs: attributes! { class="after:absolute after:inset-0" },
+                                "#"
+                                (order.id)
+                            )
+                        )
+                        table_cell(
+                            <div class="flex items-center gap-3">
+                                avatar(
+                                    size: admin.ui.AvatarSize.Sm,
+                                    avatar_fallback((admin.initials(order.customer_name)))
+                                )
+                                <div class="flex max-w-64 min-w-0 flex-col">
+                                    <span class="truncate font-medium">
+                                        (order.customer_name)
+                                    </span>
+                                    <span class="truncate text-xs text-muted-foreground">
+                                        (order.customer_email)
+                                    </span>
+                                </div>
+                            </div>
+                        )
+                        table_cell(status_badge(status: order.status))
+                        table_cell(
+                            attrs: attributes! {
+                                class="text-muted-foreground tabular-nums"
+                            },
+                            (item_count(order.units))
+                        )
+                        table_cell(
+                            attrs: attributes! { class="text-muted-foreground" },
+                            <time
+                                datetime=(order.placed_at)
+                                title=(admin.common.timestamp(order.placed_at))
+                            >
+                                time_ago(timestamp: order.placed_at)
+                            </time>
+                        )
+                        table_cell(
+                            attrs: attributes! {
+                                class="text-right font-medium tabular-nums"
+                            },
+                            (admin.common.money(order.total))
+                        )
+                    )
+                }
+            )
+        )
+    }
+}
+
+#[component]
+fn order_rows_skeleton(rows: u64) -> View needs { l10n.Here } {
+    view! {
+        table(
+            attrs: attributes! { aria-busy="true" },
+            order_columns()
+            table_body(
+                for _ in 0..rows {
+                    table_row(
+                        table_cell(skeleton(attrs: attributes! { class="h-4 w-10" }))
+                        table_cell(
+                            <div class="flex items-center gap-3">
+                                avatar(
+                                    size: admin.ui.AvatarSize.Sm,
+                                    skeleton(attrs: attributes! { class="size-full" })
+                                )
+                                <div class="flex max-w-64 min-w-0 flex-col">
+                                    <div class="flex h-5 items-center">
+                                        skeleton(
+                                            attrs: attributes! { class="h-3.5 w-28 max-w-full" }
+                                        )
+                                    </div>
+                                    <div class="flex h-4 items-center">
+                                        skeleton(
+                                            attrs: attributes! { class="h-3 w-44 max-w-full" }
+                                        )
+                                    </div>
+                                </div>
+                            </div>
+                        )
+                        table_cell(skeleton(attrs: attributes! { class="h-5.5 w-20" }))
+                        table_cell(skeleton(attrs: attributes! { class="h-4 w-14" }))
+                        table_cell(skeleton(attrs: attributes! { class="h-4 w-20" }))
+                        table_cell(
+                            skeleton(attrs: attributes! { class="ml-auto h-4 w-16" })
+                        )
+                    )
+                }
+            )
+        )
+    }
+}
+
+#[component]
+fn order_columns() -> View needs { l10n.Here } {
+    view! {
+        table_header(
+            table_row(
+                table_head((t!(column_order)))
+                table_head(attrs: attributes! { class="w-full" }, (t!(column_customer)))
+                table_head((t!(column_status)))
+                table_head((t!(column_items)))
+                table_head((t!(column_placed)))
+                table_head(
+                    attrs: attributes! { class="text-right" },
+                    (t!(column_total))
+                )
+            )
+        )
+    }
+}
+
+#[component]
+pub fn status_badge(status: admin.OrderStatus) -> View needs { l10n.Here } {
+    let dot: str = match status {
+        .Pending => class!("bg-amber-500"),
+        .Paid => class!("bg-sky-500"),
+        .Shipped => class!("bg-violet-500"),
+        .Delivered => class!("bg-emerald-500"),
+        .Cancelled => class!("bg-muted-foreground/60"),
+        .Refunded => class!("bg-rose-500"),
+    }
+
+    view! {
+        badge(
+            variant: admin.ui.BadgeVariant.Outline,
+            <span class=(class!("size-1.5 rounded-full", dot))></span>
+            (status_label(status))
+        )
+    }
+}
+
+/// Shows recent timestamps as elapsed time, such as `3 hours ago`.
+/// After a week, shows a date such as `Oct 12, 2026`.
+#[component]
+pub fn time_ago(timestamp: admin.Moment) -> View needs { l10n.Here, std.sys.Clock } {
+    let minutes = timestamp.minutes_until(admin.Moment.now())
+
+    view! {
+        if minutes < 1 {
+            (t!(just_now))
+        } else if minutes < 60 {
+            (t!(minutes_ago, count: minutes))
+        } else if minutes < 24 * 60 {
+            (t!(hours_ago, count: minutes / 60))
+        } else if minutes < 7 * 24 * 60 {
+            (t!(days_ago, count: minutes / (24 * 60)))
+        } else {
+            (l10n.DateTime.new(timestamp).date_style(.Medium).resolve())
+        }
+    }
+}
+
+pub fn item_count(count: u64) -> str needs { l10n.Here } { t!(item_count, count: count) }
+
+fn status_label(status: admin.OrderStatus) -> str needs { l10n.Here } {
+    match status {
+        .Pending => t!(status_pending),
+        .Paid => t!(status_paid),
+        .Shipped => t!(status_shipped),
+        .Delivered => t!(status_delivered),
+        .Cancelled => t!(status_cancelled),
+        .Refunded => t!(status_refunded),
+    }
+}
+
+fn sort_label(sort: admin.OrderSort) -> str needs { l10n.Here } {
+    match sort {
+        .Newest => t!(sort_newest),
+        .Oldest => t!(sort_oldest),
+        .HighestTotal => t!(sort_highest_total),
+        .LowestTotal => t!(sort_lowest_total),
+    }
+}

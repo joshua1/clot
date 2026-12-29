@@ -1,0 +1,109 @@
+namespace clotcli
+
+// Which files an app is made of. `clot dev` looks at them a few times a second rather than asking the system
+// to tell: that works on every kind of folder, and costs next to nothing for the few files there are.
+
+/// Every folder a build reads: the app's own first, then the workspace's packages it uses.
+priv fn folders_of(app: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = [app.clone()]
+    let .Some(root) = workspace_of(app) else { return found }
+    let packages: Vec<(str, str)> = []
+    for dir in members_of(root) {
+        let text = manifest(dir)
+        if value_of(text, "name:") is .Some(name) { packages.push((name, dir.clone())) }
+    }
+    let i: u64 = 0
+    while i < found.len() {
+        for name in deps_of(manifest(found[i])) {
+            for p in packages { if p.0 == name && !found.contains(p.1) { found.push(p.1.clone()) } }
+        }
+        i += 1
+    }
+    found
+}
+/// The folder at or above `folder` that has a `workspace.blood`.
+priv fn workspace_of(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let at = folder.clone()
+    loop {
+        if is_there(std.path.join(at, "workspace.blood")) { return .Some(at) }
+        let up = std.path.parent(at) ?? return .None
+        if up == at || up.is_empty() { return .None }
+        at = up
+    }
+}
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { let t: Option<str> = try std.sys.Fs.read_text(path); t ?? "" }
+/// `package.blood` without the lines that are comments.
+priv fn manifest(folder: str) -> str needs { std.sys.Fs } { plain_lines(text_at(std.path.join(folder, "package.blood"))) }
+priv fn plain_lines(text: str) -> str { std.text.join(text.lines().filter { l => !l.trim().starts_with("//") }, "\n") }
+/// The text in quotes after the first `key`.
+priv fn value_of(text: str, key: str) -> Option<str> {
+    let parts = text.split(key)
+    if parts.len() < 2 { return .None }
+    let quoted = parts[1].split("\"")
+    if quoted.len() < 3 { .None } else { quoted.get_cloned(1) }
+}
+/// The packages `text`, a `package.blood`, depends on.
+priv fn deps_of(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let parts = text.split("Dep {")
+    for i in 1..parts.len() { if value_of(parts[i], "name:") is .Some(n) { names.push(n) } }
+    names
+}
+/// The function an app starts with.
+priv fn entry_of(text: str) -> Option<str> {
+    if value_of(text, "entry:") is .Some(e) { return .Some(e) }
+    if value_of(text, "name:") is .Some(n) { .Some("$n.main") } else { .None }
+}
+/// The folders `workspace.blood` in `root` lists. `pkg/*` is every folder in `pkg`.
+priv fn members_of(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let after = plain_lines(text_at(std.path.join(root, "workspace.blood"))).split("members:")
+    if after.len() < 2 { return dirs }
+    let quoted = after[1].split("]")[0].split("\"")
+    let i: u64 = 1
+    while i < quoted.len() {
+        let m = quoted[i].clone()
+        i += 2
+        if !m.ends_with("*") { dirs.push(std.path.normalize(std.path.join(root, m))); continue }
+        let above = std.path.join(root, m.replace("*", ""))
+        folders_below(above, m.ends_with("**"), mut dirs)
+    }
+    dirs
+}
+priv fn folders_below(dir: str, all: bool, mut into: Vec<str>) needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in entries ?? [] {
+        if e.kind != .Dir || e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        into.push(path.clone())
+        if all { folders_below(path, true, mut into) }
+    }
+}
+
+priv const SKIPPED: Vec<str> = ["gen", "node_modules", "target", "dist"]
+/// What the files are like now: another answer means that one of them changed, came or went. `more` are files
+/// that count wherever they are, such as those `asset!` names.
+priv fn look(folders: Vec<str>, more: Vec<str>) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let seen = std.bytes.Bytes.new()
+    for i in 0..folders.len() { look_in(folders[i], i == 0, false, mut seen) }
+    for path in more { note_file(path, mut seen) }
+    seen
+}
+priv fn look_in(dir: str, own: bool, whole: bool, mut seen: std.bytes.Bytes) needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in entries ?? [] {
+        // Editors keep half-written files beside the real ones, often hidden or with a `~`.
+        if e.name.starts_with(".") || e.name.ends_with("~") { continue }
+        let path = std.path.join(dir, e.name)
+        if e.kind == .Dir { if !SKIPPED.contains(e.name) { look_in(path, own, own && e.name == "icons", mut seen) }; continue }
+        if e.name.ends_with(".blood") || own && (whole || is_source(e.name)) { note_file(path, mut seen) }
+    }
+}
+/// The files that `clot build` itself reads. `icons.json` isn't one: clot writes it.
+priv fn is_source(name: str) -> bool { name.ends_with(".clot") || name.ends_with(".ftl") || name.ends_with(".css") || name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".ts") }
+priv fn note_file(path: str, mut seen: std.bytes.Bytes) needs { std.sys.Fs } {
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    seen.push_str(path)
+    if s is .Some(st) { seen.push_i64(st.modified.ns); seen.push_byte(0); seen.push_u64(st.len); seen.push_byte(0) } else { seen.push_byte(0) }
+}

@@ -1,0 +1,26 @@
+namespace ssedemo
+
+module_router!()
+
+#[page]
+fn home() -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>
+                <title>"Server-sent events"</title>
+                dev.script()
+            </head>
+            <body>
+                <h1>"Server-sent events"</h1>
+
+                <button id="start">"Run a job"</button>
+
+                <ul id="log"></ul>
+
+                // Connects to both endpoints and logs the events it receives.
+                <script src=(asset!("./feed.js"))></script>
+            </body>
+        </html>
+    }
+}

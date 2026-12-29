@@ -1,0 +1,17 @@
+namespace sqltodo.todos
+
+@derive(http.Query)
+struct NewTodo {
+    title: str,
+}
+
+#[route(POST)]
+fn create(Form(new_todo): Form<NewTodo>) needs { sql.Db } fails { Error, sql.Error } {
+    let title = new_todo.title.trim()
+
+    // What goes into `sql"…"` with a `$` is sent as a value. It's never part of the SQL.
+    if !title.is_empty() { sql"INSERT INTO todos(title, done) VALUES($title, false)".exec()? }
+
+    // Post/Redirect/Get, so a reload does not submit the form again.
+    fail see_other(href!(sqltodo.home))
+}

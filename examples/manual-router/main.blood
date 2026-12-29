@@ -1,0 +1,5 @@
+namespace manual
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, manual.clotapp.Live } { clotweb.start(4990)? }
+}

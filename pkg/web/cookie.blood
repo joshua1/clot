@@ -1,0 +1,421 @@
+namespace clotweb
+
+// Cookies. `cookies()` gives a jar that reads what the browser sent and collects what to send back.
+// `signed`, `private` and the others return a jar that also does that with every cookie. The changes
+// go out with the answer, also when that is a redirect or an error.
+
+/// Which requests from other websites a browser sends a cookie with.
+@derive(Copy, Eq, Show)
+pub enum SameSite { Strict, Lax, None }
+
+/// A cookie. What is left `.None` isn't sent, and a jar's `default_...` functions may fill it in.
+@derive(Eq)
+pub struct Cookie {
+    pub name: str
+    pub value: str
+    pub path: Option<str> = .None
+    pub domain: Option<str> = .None
+    /// How long the browser keeps it. Without this or `expires` that is until the browser is closed.
+    pub max_age: Option<std.time.Duration> = .None
+    pub expires: Option<std.time.Timestamp> = .None
+    pub secure: Option<bool> = .None
+    pub http_only: Option<bool> = .None
+    pub same_site: Option<SameSite> = .None
+    pub partitioned: Option<bool> = .None
+}
+/// Doesn't show the value, which may be a secret.
+impl Show for Cookie { fn show(c: Self, mut out: str) { out.push("Cookie(${c.name})") } }
+
+/// A cookie to add to as in `Cookie.new("theme", "dark").with_path("/").with_secure(true)`.
+pub fn Cookie.new(name: str, value: str) -> Cookie { Cookie { name: name.clone(), value: value.clone() } }
+pub fn Cookie.with_path(move c: Cookie, path: str) -> Cookie { c.path = .Some(path.clone()); c }
+pub fn Cookie.with_domain(move c: Cookie, domain: str) -> Cookie { c.domain = .Some(domain.clone()); c }
+pub fn Cookie.with_max_age(move c: Cookie, age: std.time.Duration) -> Cookie { c.max_age = .Some(age); c }
+pub fn Cookie.with_expires(move c: Cookie, at: std.time.Timestamp) -> Cookie { c.expires = .Some(at); c }
+pub fn Cookie.with_secure(move c: Cookie, on: bool) -> Cookie { c.secure = .Some(on); c }
+pub fn Cookie.with_http_only(move c: Cookie, on: bool) -> Cookie { c.http_only = .Some(on); c }
+pub fn Cookie.with_same_site(move c: Cookie, site: SameSite) -> Cookie { c.same_site = .Some(site); c }
+pub fn Cookie.with_partitioned(move c: Cookie, on: bool) -> Cookie { c.partitioned = .Some(on); c }
+/// The value without the quotes some programs put around it.
+pub fn Cookie.value_trimmed(c: Cookie) -> str {
+    let n = c.value.len()
+    if n >= 2 && c.value.byte(0) == '"' && c.value.byte(n - 1) == '"' { c.value[1..n - 1].clone() } else { c.value.clone() }
+}
+
+/// What a jar takes as a cookie: a `Cookie`, or its name and value.
+pub trait IntoCookie { fn into_cookie(move v: Self) -> Cookie; }
+impl IntoCookie for Cookie { fn into_cookie(move v: Self) -> Cookie { v } }
+impl IntoCookie for (str, str) { fn into_cookie(move v: Self) -> Cookie { Cookie.new(v.0, v.1) } }
+
+/// What signs and encrypts cookies: 32 random bytes for each. Whoever has it can make any cookie. The
+/// formats are those of Rust's `cookie` crate, so with the same key Topcoat reads the same cookies.
+pub struct Key { priv bytes: [u8; 64] }
+impl Show for Key { fn show(_k: Self, mut out: str) { out.push("Key") } }
+
+/// A new key. Cookies made with it are worth nothing once the app restarts, so a real app keeps one.
+pub fn Key.generate() -> Key needs { std.sys.Random } fails { std.os.Errno } { Key { bytes: whole_key(std.sys.Random.bytes(64)?) } }
+/// The key in `bytes`, of which there are at least 64.
+pub fn Key.from_bytes(bytes: [u8]) -> Key fails { WeakKey } {
+    if bytes.len() < 64 { fail WeakKey { given: bytes.len(), wanted: 64 } }
+    Key { bytes: whole_key(bytes) }
+}
+/// A key made of a shorter secret, of at least 32 random bytes. A password won't do.
+pub fn Key.derive_from(secret: [u8]) -> Key fails { WeakKey } {
+    if secret.len() < 32 { fail WeakKey { given: secret.len(), wanted: 32 } }
+    let made = std.crypto.hkdf_sha256_expand(secret, "COOKIE;SIGNED:HMAC-SHA256;PRIVATE:AEAD-AES-256-GCM", 64) catch { _ => fail WeakKey { given: secret.len(), wanted: 32 } }
+    Key { bytes: whole_key(made) }
+}
+/// The key's 64 bytes, to keep somewhere safe.
+pub fn Key.master(k: Key) -> Vec<u8> { k.bytes[0..64].to_vec() }
+priv fn whole_key(from: [u8]) -> [u8; 64] {
+    let bytes: [u8; 64] = [0; 64]
+    for i in 0..64 { bytes[i] = from[i] }
+    bytes
+}
+/// A key of too few bytes.
+@derive(Copy, Show)
+pub struct WeakKey { pub given: u64, pub wanted: u64 }
+
+/// The app's key, for [[signed_cookies]] and [[private_cookies]].
+pub shareable service CookieKey { fn key() -> Key; }
+pub layer CookieKey.Is(key: Key): CookieKey { fn key() -> Key { key.clone() } }
+
+/// The cookies of the request being answered. Reach them through [[cookies]].
+pub service Cookies {
+    /// The cookie called `name`, with the changes so far.
+    fn held(name: str) -> Option<Cookie>;
+    fn put(move cookie: Cookie);
+    /// Has the browser forget a cookie it sent.
+    fn forget(move cookie: Cookie);
+    /// Random bytes to encrypt a cookie with. When there are none the whole answer is a 500.
+    fn random(n: u64) -> Option<Vec<u8>>;
+    /// The changes, as `Set-Cookie` values. `None` when the answer can't be trusted to be right.
+    fn changes() -> Option<Vec<str>>;
+}
+
+priv struct Change { priv cookie: Cookie, priv removed: bool }
+priv struct CookieState { priv sent: Option<Vec<Cookie>> = .None, priv changes: Vec<Change> = [], priv broken: bool = false }
+
+/// The cookies that came with `req`. They are only read once something asks for one.
+pub layer Cookies.Of(req: view http.Request): Cookies needs { std.sys.Random } {
+    let state: std.sync.Mutex<CookieState> = std.sync.Mutex.new(CookieState {})
+
+    fn held(name: str) -> Option<Cookie> {
+        state.with { mut h =>
+            for c in h.changes { if c.cookie.name == name { return if c.removed { .None } else { .Some(c.cookie.clone()) } } }
+            sent_cookie(mut h, req, name)
+        }
+    }
+    fn put(move cookie: Cookie) { state.with { mut h => change(mut h, Change { cookie, removed: false }) } }
+    fn forget(move cookie: Cookie) {
+        state.with { mut h =>
+            if sent_cookie(mut h, req, cookie.name) is .Some(_) { change(mut h, Change { cookie, removed: true }) }
+            else { h.changes = h.changes.filter { c => c.cookie.name != cookie.name } }
+        }
+    }
+    fn random(n: u64) -> Option<Vec<u8>> {
+        let made = (try std.sys.Random.bytes(n)).ok()
+        if made.is_none() { state.with { mut h => h.broken = true } }
+        made
+    }
+    fn changes() -> Option<Vec<str>> {
+        state.with { mut h =>
+            let lines: Vec<str> = []
+            for c in h.changes { if set_cookie(c) is .Some(line) { lines.push(line) } }
+            if h.broken { .None } else { .Some(lines) }
+        }
+    }
+}
+
+priv fn change(mut h: CookieState, move c: Change) {
+    h.changes = h.changes.filter { old => old.cookie.name != c.cookie.name }
+    h.changes.push(c)
+}
+/// The last cookie called `name` that the browser sent.
+priv fn sent_cookie(mut h: CookieState, req: http.Request, name: str) -> Option<Cookie> {
+    if h.sent.is_none() { h.sent = .Some(read_cookies(req)) }
+    let sent = h.sent ?? return .None
+    for i in 0..sent.len() { if sent[sent.len() - 1 - i].name == name { return .Some(sent[sent.len() - 1 - i].clone()) } }
+    .None
+}
+
+/// Every cookie in a request, which HTTP/2 may spread over several headers.
+priv fn read_cookies(req: http.Request) -> Vec<Cookie> {
+    let all: Vec<Cookie> = []
+    let span = req.head.headers
+    let lines = std.text.from_utf8_slice(req.rx.view_range(span.off.to_u64(), span.off.to_u64() + span.len.to_u64())) ?? "cookie: ${req.header("cookie") ?? ""}"
+    for line in lines.split("\n") {
+        if line.len() < 7 || !line[0..7].eq_ignore_ascii_case("cookie:") { continue }
+        for pair in line[7..line.len()].clone().split(";") { if read_cookie(pair) is .Some(c) { all.push(c) } }
+    }
+    all
+}
+
+/// Names that browsers only accept under conditions, so that an app can trust them.
+priv const PREFIXES: [str; 4] = ["__host-", "__secure-", "__http-", "__host-http-"]
+priv fn guarded(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for p in PREFIXES { if low.starts_with(p) { return true } }
+    false
+}
+/// `theme=dark`. Only plain spaces around a name are taken off, and one that is `__Host-...` only once it's
+/// decoded is dropped: the browser didn't see that name, so it never held the cookie to it.
+priv fn read_cookie(pair: str) -> Option<Cookie> {
+    let eq = pair.find("=") catch { std.NotFound { .. } => return .None }
+    let name = std.text.trim_matches(pair[0..eq].clone(), " \t")
+    if name.is_empty() { return .None }
+    let plain = percent_decoded(name) ?? return .None
+    if guarded(plain) && !guarded(name) { return .None }
+    .Some(Cookie.new(plain, percent_decoded(pair[eq + 1..pair.len()].trim()) ?? return .None))
+}
+/// `None` when the result isn't text. A `%` that starts no code stays as it is.
+priv fn percent_decoded(text: str) -> Option<str> {
+    if !text.contains("%") { return .Some(text.clone()) }
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' && i + 2 < raw.len() && hex_digit(raw[i + 1]) < 16 && hex_digit(raw[i + 2]) < 16 {
+            out.push_byte(hex_digit(raw[i + 1]) * 16 + hex_digit(raw[i + 2]))
+            i += 3
+        } else { out.push_byte(raw[i]); i += 1 }
+    }
+    (try out.to_str()).ok()
+}
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 }
+}
+priv fn percent_encoded(mut out: str, text: str) {
+    let raw: [u8] = text
+    let made = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw {
+        let plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '!' || c == '$' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '_' || c == '~'
+        if plain { made.push_byte(c) } else { made.push_byte('%'); made.push_hex(c.to_u64(), 2, .Upper) }
+    }
+    out.push(made.into_str_lossy())
+}
+
+/// A `Set-Cookie` value. `None` when the path or domain holds something that would end it early.
+priv fn set_cookie(c: Change) -> Option<str> {
+    let k = c.cookie
+    let out = ""
+    percent_encoded(mut out, k.name)
+    out.push("=")
+    if !c.removed { percent_encoded(mut out, k.value) }
+    let parted = k.partitioned == .Some(true)
+    if k.http_only == .Some(true) { out.push("; HttpOnly") }
+    if k.same_site is .Some(s) { out.push(match s { .Strict => "; SameSite=Strict", .Lax => "; SameSite=Lax", .None => "; SameSite=None" }) }
+    if parted { out.push("; Partitioned") }
+    // Browsers refuse these two without it.
+    if k.secure == .Some(true) || parted || (k.secure.is_none() && k.same_site == .Some(SameSite.None)) { out.push("; Secure") }
+    if k.path is .Some(p) { if !one_line_only(p) { return .None }; out.push("; Path=$p") }
+    if k.domain is .Some(d) {
+        if !one_line_only(d) { return .None }
+        out.push("; Domain=${if d.starts_with(".") { d[1..d.len()].clone() } else { d.clone() }}")
+    }
+    if c.removed { out.push("; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"); return .Some(out) }
+    if k.max_age is .Some(a) { out.push("; Max-Age=${a.ns / 1_000_000_000}") }
+    if k.expires is .Some(at) { out.push("; Expires="); std.time.push_civil(mut out, std.time.utc(at), "%a, %d %b %Y %H:%M:%S GMT") }
+    .Some(out)
+}
+priv fn one_line_only(text: str) -> bool {
+    let raw: [u8] = text
+    for c in raw { if c < ' ' || c == ';' || c == 127 { return false } }
+    true
+}
+
+/// `__Host-` or `__Secure-` before a cookie's name, which browsers only accept from the site itself.
+@derive(Copy, Eq)
+priv enum Prefix { Host, Secure }
+priv fn Prefix.text(p: Prefix) -> str { match p { .Host => "__Host-", .Secure => "__Secure-" } }
+
+/// What a jar does with every cookie that goes through it.
+priv enum Step {
+    Signed(Key)
+    Private(Key)
+    Prefixed { prefix: Prefix, force: bool }
+    /// Gives cookies what `like` has, over what they have themselves with `force`.
+    Like { like: Cookie, force: bool }
+}
+
+/// The request's cookies. Every jar of a request has the same ones: only what it does with them differs.
+pub struct CookieJar { priv steps: Vec<Step> }
+
+/// The cookies of the request being answered, as they are.
+pub fn cookies() -> CookieJar { CookieJar { steps: [] } }
+/// The cookies of the request, signed with the app's key: the browser can read them, but not change them.
+pub fn signed_cookies() -> CookieJar needs { CookieKey } { cookies().signed(CookieKey.key()) }
+/// The cookies of the request, encrypted with the app's key: the browser can't read or change them.
+pub fn private_cookies() -> CookieJar needs { CookieKey } { cookies().private(CookieKey.key()) }
+
+/// The cookie called `name`, or `None` when there is none, or it isn't signed or encrypted with the key.
+pub fn CookieJar.get(jar: CookieJar, name: str) -> Option<Cookie> needs { Cookies } {
+    let asked = name.clone()
+    for i in 0..jar.steps.len() { if jar.steps[jar.steps.len() - 1 - i] is .Prefixed { prefix, force: _ } { asked = prefixed(prefix, asked) } }
+    let c = Cookies.held(asked) ?? return .None
+    for s in jar.steps {
+        match s {
+            .Signed(key) => { c.value = verified(key, c.value) ?? return .None }
+            .Private(key) => { c.value = opened(key, c.name, c.value) ?? return .None }
+            .Prefixed { prefix, force: _ } => { if c.name.starts_with(prefix.text()) { c.name = c.name[prefix.text().len()..c.name.len()].clone() } }
+            .Like { .. } => {}
+        }
+    }
+    .Some(c)
+}
+/// Sends a cookie with the answer: a `Cookie`, or just its name and value, as in `add(("theme", "dark"))`.
+pub fn CookieJar.add<C: IntoCookie>(jar: CookieJar, move cookie: C) needs { Cookies } {
+    let c = C.into_cookie(move cookie)
+    for i in 0..jar.steps.len() {
+        match jar.steps[jar.steps.len() - 1 - i] {
+            .Signed(key) => { c.value = signed(key, c.value) }
+            .Private(key) => { c.value = sealed(key, c.name, c.value) ?? return }
+            .Prefixed { prefix, force } => conform(mut c, prefix, force)
+            .Like { like, force } => fill(mut c, like, force)
+        }
+    }
+    Cookies.put(move c)
+}
+/// Has the browser forget a cookie. It only does with the path and domain the cookie was sent with.
+pub fn CookieJar.remove<C: IntoCookie>(jar: CookieJar, move cookie: C) needs { Cookies } {
+    let c = C.into_cookie(move cookie)
+    for i in 0..jar.steps.len() {
+        match jar.steps[jar.steps.len() - 1 - i] {
+            .Prefixed { prefix, force: _ } => conform(mut c, prefix, true)
+            .Like { like, force } => fill(mut c, like, force)
+            _ => {}
+        }
+    }
+    Cookies.forget(move c)
+}
+
+priv fn CookieJar.then(move jar: CookieJar, move s: Step) -> CookieJar { jar.steps.push(s); jar }
+/// Signs cookies, so that the browser can read but not change them.
+pub fn CookieJar.signed(move jar: CookieJar, key: Key) -> CookieJar { jar.then(.Signed(key.clone())) }
+/// Encrypts cookies, so that the browser can't read or change them.
+pub fn CookieJar.private(move jar: CookieJar, key: Key) -> CookieJar { jar.then(.Private(key.clone())) }
+
+/// Names cookies `__Host-...`, which only this very host can set, over HTTPS and for every path.
+pub fn CookieJar.override_prefix_host(move jar: CookieJar) -> CookieJar { jar.then(.Prefixed { prefix: .Host, force: true }) }
+/// The same, but keeps what a cookie says itself, also when browsers then refuse it.
+pub fn CookieJar.default_prefix_host(move jar: CookieJar) -> CookieJar { jar.then(.Prefixed { prefix: .Host, force: false }) }
+/// Names cookies `__Secure-...`, which can only be set over HTTPS.
+pub fn CookieJar.override_prefix_secure(move jar: CookieJar) -> CookieJar { jar.then(.Prefixed { prefix: .Secure, force: true }) }
+pub fn CookieJar.default_prefix_secure(move jar: CookieJar) -> CookieJar { jar.then(.Prefixed { prefix: .Secure, force: false }) }
+
+// `default_...` is for cookies that don't say it themselves, and `override_...` for all of them.
+priv fn CookieJar.like(move jar: CookieJar, move like: Cookie, force: bool) -> CookieJar { jar.then(.Like { like, force }) }
+priv fn any() -> Cookie { Cookie.new("", "") }
+pub fn CookieJar.default_secure(move jar: CookieJar, on: bool) -> CookieJar { jar.like(any().with_secure(on), false) }
+pub fn CookieJar.override_secure(move jar: CookieJar, on: bool) -> CookieJar { jar.like(any().with_secure(on), true) }
+pub fn CookieJar.default_http_only(move jar: CookieJar, on: bool) -> CookieJar { jar.like(any().with_http_only(on), false) }
+pub fn CookieJar.override_http_only(move jar: CookieJar, on: bool) -> CookieJar { jar.like(any().with_http_only(on), true) }
+pub fn CookieJar.default_same_site(move jar: CookieJar, site: SameSite) -> CookieJar { jar.like(any().with_same_site(site), false) }
+pub fn CookieJar.override_same_site(move jar: CookieJar, site: SameSite) -> CookieJar { jar.like(any().with_same_site(site), true) }
+pub fn CookieJar.default_path(move jar: CookieJar, path: str) -> CookieJar { jar.like(any().with_path(path), false) }
+pub fn CookieJar.override_path(move jar: CookieJar, path: str) -> CookieJar { jar.like(any().with_path(path), true) }
+pub fn CookieJar.default_domain(move jar: CookieJar, domain: str) -> CookieJar { jar.like(any().with_domain(domain), false) }
+pub fn CookieJar.override_domain(move jar: CookieJar, domain: str) -> CookieJar { jar.like(any().with_domain(domain), true) }
+pub fn CookieJar.default_max_age(move jar: CookieJar, age: std.time.Duration) -> CookieJar { jar.like(any().with_max_age(age), false) }
+pub fn CookieJar.override_max_age(move jar: CookieJar, age: std.time.Duration) -> CookieJar { jar.like(any().with_max_age(age), true) }
+pub fn CookieJar.default_partitioned(move jar: CookieJar, on: bool) -> CookieJar { jar.like(any().with_partitioned(on), false) }
+pub fn CookieJar.override_partitioned(move jar: CookieJar, on: bool) -> CookieJar { jar.like(any().with_partitioned(on), true) }
+
+priv fn fill(mut c: Cookie, like: Cookie, force: bool) {
+    if like.secure.is_some() && (force || c.secure.is_none()) { c.secure = like.secure }
+    if like.http_only.is_some() && (force || c.http_only.is_none()) { c.http_only = like.http_only }
+    if like.same_site.is_some() && (force || c.same_site.is_none()) { c.same_site = like.same_site }
+    if like.path.is_some() && (force || c.path.is_none()) { c.path = like.path.clone() }
+    if like.domain.is_some() && (force || c.domain.is_none()) { c.domain = like.domain.clone() }
+    if like.max_age.is_some() && (force || c.max_age.is_none()) { c.max_age = like.max_age }
+    if like.partitioned.is_some() && (force || c.partitioned.is_none()) { c.partitioned = like.partitioned }
+}
+priv fn prefixed(p: Prefix, name: str) -> str { if name.starts_with(p.text()) { name.clone() } else { "${p.text()}$name" } }
+/// Names a cookie with `p`, and gives it what browsers want of such a one.
+priv fn conform(mut c: Cookie, p: Prefix, force: bool) {
+    c.name = prefixed(p, c.name)
+    if force || c.secure.is_none() { c.secure = .Some(true) }
+    if p == .Secure { return }
+    if force || c.path.is_none() { c.path = .Some("/") }
+    if force { c.domain = .None }
+}
+
+/// The signature's length, as base64.
+priv const DIGEST: u64 = 44
+priv fn signed(key: Key, value: str) -> str { "${std.enc.base64_str(std.crypto.hmac_sha256(key.bytes[0..32], value), .Standard)}$value" }
+priv fn verified(key: Key, text: str) -> Option<str> {
+    if text.len() < DIGEST || !text.is_char_boundary(DIGEST) { return .None }
+    let digest = std.enc.base64_decode_vec(text[0..DIGEST], .Standard) catch { std.Malformed { .. } => return .None }
+    let value = text[DIGEST..text.len()].clone()
+    if digest.len() == 32 && std.crypto.hmac_sha256_verify(key.bytes[0..32], value, digest) { .Some(value) } else { .None }
+}
+/// `value` encrypted for the cookie called `name`: it doesn't open as another one.
+priv fn sealed(key: Key, name: str, value: str) -> Option<str> needs { Cookies } {
+    let nonce = Cookies.random(12) ?? return .None
+    let out = std.bytes.Bytes.with_capacity(value.len() + 28)
+    out.push_bytes(nonce)
+    // It can only fail for a value of many gigabytes.
+    std.crypto.aes_gcm_seal(key.bytes[32..64], nonce, name, value, mut out) catch { std.crypto.AeadError.InputTooLong | std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength => return .None }
+    .Some(std.enc.base64_str(out, .Standard))
+}
+priv fn opened(key: Key, name: str, text: str) -> Option<str> {
+    let raw = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => return .None }
+    if raw.len() <= 12 { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    std.crypto.aes_gcm_open(key.bytes[32..64], raw[0..12], name, raw[12..raw.len()], mut out) catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InputTooLong | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength => return .None }
+    (try out.to_str()).ok()
+}
+
+/// An answer with the changes to the request's cookies. The compiler writes this around every page, shard,
+/// route and procedure of an app that uses cookies. `call` is for a procedure.
+pub fn with_cookies(move a: Answer, mut o: Out, call: bool) -> Answer needs { Cookies } {
+    if a is .Refused { return a }
+    let .Some(lines) = Cookies.changes() else { return .Reply(respond(internal_server_error())) }
+    if lines.is_empty() { return a }
+    let r = match move a {
+        .Reply(r) => r
+        .Done => if call { called(mut o) } else { paged(mut o) }
+        _ => respond(internal_server_error())
+    }
+    for line in lines { r = r.with_added_header("Set-Cookie", line) }
+    .Reply(r)
+}
+
+/// A value kept in a cookie as JSON. Nothing is sent before [[CookieStore.commit]].
+pub struct CookieStore<T> { priv jar: CookieJar, priv name: str, priv value: T }
+/// A [[CookieStore]] whose cookie hasn't been read yet.
+pub struct UnparsedCookieStore<T> { priv jar: CookieJar, priv name: str }
+
+/// The value in the cookie called `name`, as `jar` reads and writes it.
+pub fn cookie_store<T: std.Json>(move jar: CookieJar, name: str) -> UnparsedCookieStore<T> { UnparsedCookieStore { jar, name: name.clone() } }
+
+/// `None` without the cookie. Fails when it holds something else than a `T`.
+pub fn UnparsedCookieStore.parse<T: std.Json>(move s: UnparsedCookieStore<T>) -> Option<CookieStore<T>> needs { Cookies } fails { std.json.Bad } {
+    let c = s.jar.get(s.name) ?? return .None
+    let value = std.json.decode<T>(c.value)?
+    .Some(CookieStore { jar: s.jar.clone(), name: s.name.clone(), value })
+}
+/// `other` stands in for a cookie that isn't there or holds something else.
+pub fn UnparsedCookieStore.parse_or<T: std.Json>(move s: UnparsedCookieStore<T>, move other: T) -> CookieStore<T> needs { Cookies } {
+    let value = if s.jar.get(s.name) is .Some(c) { std.json.decode<T>(c.value) ?? other } else { other }
+    CookieStore { jar: s.jar.clone(), name: s.name.clone(), value }
+}
+pub fn UnparsedCookieStore.parse_or_default<T: std.Json + std.Default>(move s: UnparsedCookieStore<T>) -> CookieStore<T> needs { Cookies } { s.parse_or(std.Default.default<T>()) }
+/// Doesn't look at what the cookie holds now.
+pub fn UnparsedCookieStore.set<T: std.Json>(move s: UnparsedCookieStore<T>, move value: T) -> CookieStore<T> { CookieStore { jar: s.jar.clone(), name: s.name.clone(), value } }
+pub fn UnparsedCookieStore.remove<T: std.Json>(move s: UnparsedCookieStore<T>) needs { Cookies } { s.jar.remove(Cookie.new(s.name, "")) }
+
+pub fn CookieStore.read<T>(s: CookieStore<T>) -> view T from { s } { s.value }
+pub fn CookieStore.set<T>(move s: CookieStore<T>, move value: T) -> CookieStore<T> { s.value = value; s }
+/// Changes the value: `update { mut cart => cart.items.push("widget") }`.
+pub fn CookieStore.update<T>(move s: CookieStore<T>, f: (mut T) -> () fails E) -> CookieStore<T> fails E { f(mut s.value)?; s }
+/// Sends the cookie with the answer, and gives the value back.
+pub fn CookieStore.commit<T: std.Json>(move s: CookieStore<T>) -> T needs { Cookies } {
+    s.jar.add(Cookie.new(s.name, std.json.encode(s.value)))
+    s.value
+}
+/// Has the browser forget the cookie, and gives the value back.
+pub fn CookieStore.remove<T>(move s: CookieStore<T>) -> T needs { Cookies } {
+    s.jar.remove(Cookie.new(s.name, ""))
+    s.value
+}

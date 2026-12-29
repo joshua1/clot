@@ -1,0 +1,33 @@
+namespace contextdemo
+
+priv fn shown(move req: http.TestReq) -> (u16, str) needs { Orders } {
+    provide { std.sys.Stdio.Capture, PageViews.Counted, Greeting.Casual, Members.Known, contextdemo.clotapp.Live } {
+        let res = clotweb.ask(req)
+        (res.status, res.body_text() ?? "?")
+    }
+}
+priv fn page_of(section: str, title: str, inner: str) -> str {
+    let mark = if section == "Orders" { ("", " aria-current=\"page\"") } else { (" aria-current=\"page\"", "") }
+    "<!DOCTYPE html><html><head><title>$title</title></head><body><nav><a${mark.0}>Products</a><a${mark.1}>Orders</a></nav>$inner</body></html>"
+}
+
+test "a page says where it belongs, and the layout around it shows that" {
+    provide { Orders.Few } {
+        assert shown(http.TestReq.get("/shop")) == (200, page_of("Products", "Products", "<form method=\"post\"><input name=\"amount\"></form>"))
+        let (status, body) = shown(http.TestReq.get("/shop/orders/7"))
+        assert status == 200
+        assert body == page_of("Orders", "Order 7", "<p>Order 7</p><h1>Order 7</h1><p>Thanks for Order 7</p><small>Orders</small>")
+        // The crumb, the page and the component asked for the same order.
+        assert Orders.asked() == 1
+        assert shown(http.TestReq.get("/shop/orders/7")).0 == 200 && Orders.asked() == 2
+        assert shown(http.TestReq.get("/shop/orders/700")).0 == 404
+    }
+}
+test "a form that isn't right comes back as it was filled in" {
+    provide { Orders.Few } {
+        let (status, body) = shown(http.TestReq.post("/shop").header("Content-Type", "application/x-www-form-urlencoded").body_text("amount=%22two%22"))
+        assert status == 422
+        assert body == page_of("Products", "Products", "<p role=\"alert\">How many?</p><form method=\"post\"><input name=\"amount\" value=\"&quot;two&quot;\"></form>")
+        assert shown(http.TestReq.post("/shop").header("Content-Type", "application/x-www-form-urlencoded").body_text("amount=3")).0 == 303
+    }
+}

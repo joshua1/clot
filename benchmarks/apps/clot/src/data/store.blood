@@ -1,0 +1,146 @@
+namespace harbor
+
+/// The dataset in memory, with the indexes built at startup.
+///
+/// Every lookup goes straight to its place, standing in for a database that already did the
+/// filtering, sorting and adding up.
+pub struct Store {
+    priv categories: Vec<Category>
+    priv category_by_slug: Map<str, u64>
+    priv products: Vec<Product>
+    /// Where the products are, in each order: first all of them, then those of each category.
+    priv sorted: Vec<Vec<u64>>
+    priv featured: Vec<u64>
+    priv orders: Vec<Order>
+    priv order_summary: OrderSummary
+}
+
+/// The data can't be used, and why.
+@derive(Show)
+pub struct BadData { pub why: str }
+
+/// Loads the JSON dataset from `dir`.
+pub fn Store.load(dir: str) -> Store needs { std.sys.Fs } fails { BadData } {
+    let categories: Vec<Category> = read_json("$dir/categories.json")?
+    let products: Vec<Product> = read_json("$dir/products.json")?
+    let orders: Vec<Order> = read_json("$dir/orders.json")?
+    Store.of(move categories, move products, move orders)?
+}
+/// Checks the data and builds the indexes.
+pub fn Store.of(move categories: Vec<Category>, move products: Vec<Product>, move orders: Vec<Order>) -> Store fails { BadData } {
+    let category_by_slug: Map<str, u64> = Map.new()
+    for i in 0..categories.len() { category_by_slug.insert(categories[i].slug.clone(), i) }
+
+    products.sort_by { (a: Product, b: Product) -> Ordering => a.summary.id.cmp(b.summary.id) }
+    let of_category: Vec<Vec<u64>> = []
+    for _ in categories { of_category.push([]) }
+    for i in 0..products.len() {
+        let id = products[i].summary.id
+        if id.to_u64() != i + 1 { fail BadData { why: "product ids must be 1..=${i + 1}" } }
+        let category = category_by_slug.lookup(products[i].summary.category) ?? fail BadData { why: "product $id has unknown category" }
+        categories[category].product_count += 1
+        of_category[category].push(i)
+        for other in products[i].related {
+            if other == 0 || other.to_u64() > products.len() { fail BadData { why: "product $id has unknown related ids" } }
+        }
+    }
+
+    let all: Vec<u64> = []
+    let featured: Vec<u64> = []
+    for i in 0..products.len() {
+        all.push(i)
+        if products[i].summary.featured { featured.push(i) }
+    }
+    let sorted: Vec<Vec<u64>> = []
+    push_sorted(mut sorted, products, all)
+    for places in of_category { push_sorted(mut sorted, products, places) }
+
+    orders.sort_by { (a: Order, b: Order) -> Ordering => if a.placed_at == b.placed_at { b.id.cmp(a.id) } else { b.placed_at.cmp(a.placed_at) } }
+    let order_summary = OrderSummary.of(orders)
+    Store { categories, category_by_slug, products, sorted, featured, orders, order_summary }
+}
+priv fn push_sorted(mut sorted: Vec<Vec<u64>>, products: [Product], places: Vec<u64>) {
+    for sort in SORTS {
+        let list = places.clone()
+        list.sort_by { (a: u64, b: u64) -> Ordering => sort.compare(products[a].summary, products[b].summary) }
+        sorted.push(list)
+    }
+}
+priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { BadData } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail BadData { why: "$path: can't be read" } }
+    std.json.decode<T>(text) catch { e => fail BadData { why: "$path: $e" } }
+}
+
+/// Where the products of a category are, or of all, in the given order.
+priv fn Store.places(s: Store, category: Option<u64>, sort: Sort) -> view Vec<u64> from { s } {
+    let list = if category is .Some(i) { i + 1 } else { 0 }
+    s.sorted[list * SORTS.len() + sort.index()]
+}
+priv fn Store.category_index(s: Store, slug: Option<str>) -> Option<u64> fails { ListingError } {
+    let .Some(slug) = slug else { return .None }
+    .Some(s.category_by_slug.lookup(slug) ?? fail .CategoryNotFound)
+}
+
+/// What the pages ask the shop. The answers are copies, as those of a database are.
+pub service Shop {
+    fn categories() -> Vec<Category>;
+    /// The category with this address name.
+    fn category(slug: str) -> Option<Category>;
+    fn category_name(slug: str) -> str;
+    fn product_count() -> u64;
+    fn product(id: u32) -> Option<Product>;
+    fn product_name(id: u32) -> Option<str>;
+    /// The related products of a product, in data order.
+    fn related(product: Product) -> Vec<ProductSummary>;
+    /// The featured products, by ascending id.
+    fn featured() -> Vec<ProductSummary>;
+    /// Resolves what a visitor asked for. It's checked in this order: category, sort, page.
+    fn listing(asked: ListingParams) -> Listing fails { ListingError };
+    /// The products on this page of a listing.
+    fn products(listing: Listing) -> Vec<ProductSummary>;
+    /// All orders, newest first.
+    fn orders() -> Vec<Order>;
+    fn order_summary() -> OrderSummary;
+}
+
+pub layer Shop.Of(store: Store): Shop {
+    fn categories() -> Vec<Category> { store.categories.clone() }
+    fn category(slug: str) -> Option<Category> { store.category_by_slug.lookup(slug).map { move i => store.categories[i].clone() } }
+    fn category_name(slug: str) -> str { if store.category_by_slug.lookup(slug) is .Some(i) { store.categories[i].name.clone() } else { "" } }
+    fn product_count() -> u64 { store.products.len() }
+    fn product(id: u32) -> Option<Product> { if id == 0 { .None } else { store.products.get_cloned(id.to_u64() - 1) } }
+    fn product_name(id: u32) -> Option<str> {
+        if id == 0 || id.to_u64() > store.products.len() { return .None }
+        .Some(store.products[id.to_u64() - 1].summary.name.clone())
+    }
+    fn related(product: Product) -> Vec<ProductSummary> {
+        let list = Vec.with_capacity<ProductSummary>(product.related.len())
+        for id in product.related { list.push(store.products[id.to_u64() - 1].summary.clone()) }
+        list
+    }
+    fn featured() -> Vec<ProductSummary> {
+        let list = Vec.with_capacity<ProductSummary>(store.featured.len())
+        for i in store.featured { list.push(store.products[i].summary.clone()) }
+        list
+    }
+    fn listing(asked: ListingParams) -> Listing fails { ListingError } {
+        let category = store.category_index(asked.category)?
+        let sort = if asked.sort is .Some(value) { Sort.from_param(value) ?? fail .InvalidSort } else { Sort.Newest }
+        let total = store.places(category, sort).len()
+        let page_count = std.num.max((total + PAGE_SIZE - 1) / PAGE_SIZE, 1)
+        let page = if asked.page is .Some(value) { parse_page(value)? } else { 1 }
+        if page > page_count { fail .PageNotFound }
+        Listing { category: category.map { move i => store.categories[i].clone() }, sort, page, page_count, total }
+    }
+    fn products(listing: Listing) -> Vec<ProductSummary> {
+        let category: Option<u64> = if listing.category is .Some(c) { store.category_by_slug.lookup(c.slug) } else { .None }
+        let places = store.places(category, listing.sort)
+        let start = std.num.min((listing.page - 1) * PAGE_SIZE, places.len())
+        let end = std.num.min(start + PAGE_SIZE, places.len())
+        let list = Vec.with_capacity<ProductSummary>(end - start)
+        for i in places[start..end] { list.push(store.products[i].summary.clone()) }
+        list
+    }
+    fn orders() -> Vec<Order> { store.orders.clone() }
+    fn order_summary() -> OrderSummary { store.order_summary }
+}

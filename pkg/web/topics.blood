@@ -1,0 +1,146 @@
+namespace clotweb
+
+// How a page that stays open hears that something changed: whoever changes it publishes on a topic, and those
+// who wait for that topic go on. Nothing is sent along, so someone who was busy misses nothing by it: they read
+// what is there now.
+
+/// Follows a topic from the moment it was made.
+pub struct Subscription { priv topic: str, priv seen: u64 }
+
+/// Wakes a run that waits for news.
+pub struct Bell { priv sink: std.sync.Sink<RunId>, priv run: RunId }
+pub fn Bell.ring(move b: Bell) {
+    let Bell { sink, run } = move b
+    let _ = sink.send(run)
+    sink.release()
+}
+pub fn Bell.let_go(move b: Bell) {
+    let Bell { sink, run: _ } = move b
+    sink.release()
+}
+
+/// Lets one part of an app tell others that something changed. Provide [[Topics.Memory]] where the app starts.
+pub shareable service Topics {
+    /// Wakes everyone who waits for `topic`.
+    fn publish(topic: str);
+    /// Follows `topic` from now on: whatever is published after this is noticed, also when nobody waits yet.
+    fn subscribe(topic: str) -> Subscription;
+    /// How often something was published, up to the last time it was on `topic`.
+    fn version(topic: str) -> u64;
+    /// Rings `bell` the next time something is published on `topic`, unless [[Topics.unlisten]] comes first.
+    /// `false` when something was already, after version `seen`: then the bell won't ring.
+    fn listen(topic: str, seen: u64, who: u64, move bell: Bell) -> bool;
+    fn unlisten(topic: str, who: u64);
+}
+
+priv struct Listener { priv who: u64, priv bell: Bell }
+/// A topic, and who waits for it.
+priv linear struct Room { priv name: str, priv version: u64, priv all: Vec<Listener> }
+/// Topics nobody listens to are let go of when there are many. Those then count as changed just now, as it's
+/// better to look once too often.
+priv const TOPICS_KEPT: u64 = 4096
+priv linear struct Rooms {
+    priv clock: u64 = 1, priv floor: u64 = 0
+    /// Where each topic is in `rooms`, and with how many it's time to look for those nobody listens to.
+    priv places: Map<str, u64>, priv rooms: Vec<Room>, priv many: u64 = TOPICS_KEPT
+}
+priv fn new_rooms() -> Rooms { Rooms { places: Map.new<str, u64>(), rooms: Vec.new_linear<Room>() } }
+priv fn Rooms.version(all: Rooms, topic: str) -> u64 { if all.places.lookup(topic) is .Some(i) { all.rooms[i].version } else { all.floor } }
+/// Where `topic` is, also when it's new.
+priv fn Rooms.place(mut all: Rooms, topic: str) -> u64 {
+    if all.places.lookup(topic) is .Some(i) { return i }
+    if all.rooms.len() >= all.many { all.tidy() }
+    all.places.insert(topic.clone(), all.rooms.len())
+    all.rooms.push_linear(Room { name: topic.clone(), version: all.floor, all: Vec.new_linear<Listener>() })
+    all.rooms.len() - 1
+}
+priv fn Rooms.tidy(mut all: Rooms) {
+    all.floor = all.clock
+    let old = Vec.new_linear<Room>()
+    std.mem.swap(mut all.rooms, mut old)
+    all.places = Map.new<str, u64>()
+    for room in move old {
+        if room.all.is_empty() { drop_room(move room); continue }
+        all.places.insert(room.name.clone(), all.rooms.len())
+        all.rooms.push_linear(move room)
+    }
+    all.many = std.num.max(TOPICS_KEPT, all.rooms.len() * 2)
+}
+priv fn drop_room(move room: Room) {
+    let Room { name: _, version: _, all } = move room
+    let_go_all(move all)
+}
+priv fn let_go_all(move all: Vec<Listener>) {
+    for one in move all {
+        let Listener { who: _, bell } = move one
+        bell.let_go()
+    }
+}
+priv fn close_rooms(move state: std.sync.Mutex<Rooms>) {
+    let Rooms { clock: _, floor: _, places: _, rooms, many: _ } = std.sync.Mutex.into_inner(move state)
+    for room in move rooms { drop_room(move room) }
+}
+
+/// For an app that is one program: what is published reaches everyone this program serves, and nobody else.
+pub layer Topics.Memory: Topics {
+    let state: std.sync.Mutex<Rooms> = std.sync.Mutex.new(new_rooms())
+    defer close_rooms(move state)
+
+    fn publish(topic: str) {
+        let all = Vec.new_linear<Listener>()
+        state.with { mut s =>
+            s.clock += 1
+            let i = s.place(topic)
+            s.rooms[i].version = s.clock
+            std.mem.swap(mut s.rooms[i].all, mut all)
+        }
+        for one in move all {
+            let Listener { who: _, bell } = move one
+            bell.ring()
+        }
+    }
+    fn subscribe(topic: str) -> Subscription { Subscription { topic: topic.clone(), seen: state.with { mut s => s.version(topic) } } }
+    fn version(topic: str) -> u64 { state.with { mut s => s.version(topic) } }
+    fn listen(topic: str, seen: u64, who: u64, move bell: Bell) -> bool {
+        let one = Vec.new_linear<Listener>()
+        one.push_linear(Listener { who, bell })
+        let waits = state.with { mut s =>
+            if s.version(topic) != seen { false } else {
+                let i = s.place(topic)
+                // Making room for it can change what counts as seen.
+                if s.rooms[i].version != seen { false } else {
+                    match try one.pop_linear() { .Ok(l) => s.rooms[i].all.push_linear(move l), .Err(_) => {} }
+                    true
+                }
+            }
+        }
+        let_go_all(move one)
+        waits
+    }
+    fn unlisten(topic: str, who: u64) {
+        let gone = Vec.new_linear<Listener>()
+        state.with { mut s =>
+            let .Some(i) = s.places.lookup(topic) else { return }
+            for j in 0..s.rooms[i].all.len() {
+                if s.rooms[i].all[j].who != who { continue }
+                match try s.rooms[i].all.swap_remove(j) { .Ok(one) => gone.push_linear(move one), .Err(_) => {} }
+                break
+            }
+        }
+        let_go_all(move gone)
+    }
+}
+
+/// Waits until something is published on what `s` follows, or was since the last time. `false` when nobody is
+/// there any more. In an app's own tests nothing else goes on, so there it's `false` at once.
+pub fn wait_for(mut s: Subscription) -> bool needs { Streams, Topics } {
+    let id = Streams.here() ?? return false
+    let who = std.sync.next_unique_id()
+    if Topics.listen(s.topic, s.seen, who, Streams.bell(id)) {
+        while Topics.version(s.topic) == s.seen {
+            if !Streams.listen(id, .None) { Topics.unlisten(s.topic, who); return false }
+        }
+    }
+    s.seen = Topics.version(s.topic)
+    true
+}

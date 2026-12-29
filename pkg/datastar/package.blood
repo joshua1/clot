@@ -1,0 +1,9 @@
+/// Helpers for apps that use [Datastar](https://data-star.dev): the signals a request brings, and the events that change
+/// a page.
+Package {
+    name: "datastar"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,9 @@
+/// Topcoat's `runtime` example, page for page.
+Package {
+    name: "runtimedemo"
+    entry: "runtimedemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

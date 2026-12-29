@@ -1,0 +1,5 @@
+namespace ssedemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, clotweb.Stacks.Small, ssedemo.clotapp.Live } { clotweb.start(4840)? }
+}

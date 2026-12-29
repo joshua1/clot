@@ -1,0 +1,9 @@
+/// Harbor Market, the storefront Topcoat measures web frameworks with, in clot.
+Package {
+    name: "harbor"
+    entry: "harbor.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

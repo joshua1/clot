@@ -1,0 +1,220 @@
+namespace openapi
+
+// JSON Schema: what the JSON of a type looks like. `@derive(openapi.JsonSchema)` writes it for a struct or an enum,
+// following the same `@std.Json(...)` attributes as its JSON does.
+
+/// A JSON Schema, or a part of one: `Schema.of_type("string").with("format", "date")`. An empty one allows anything.
+pub struct Schema { priv members: Vec<(str, std.json.Value)> = [] }
+pub fn Schema.any() -> Schema { Schema {} }
+/// `kind` is `string`, `integer`, `number`, `boolean`, `array`, `object` or `null`.
+pub fn Schema.of_type(kind: str) -> Schema { Schema.any().with("type", kind) }
+/// Sets a keyword. It replaces the one of the same name.
+pub fn Schema.with<T: std.Json>(move s: Schema, key: str, value: T) -> Schema { s.set(key, std.json.decode<std.json.Value>(std.json.encode(value)) ?? .Null); s }
+/// Sets a keyword to any JSON.
+pub fn Schema.set(mut s: Schema, key: str, value: std.json.Value) {
+    for i in 0..s.members.len() { if s.members[i].0 == key { s.members[i] = (key.clone(), value.clone()); return } }
+    s.members.push((key.clone(), value.clone()))
+}
+pub fn Schema.get(s: Schema, key: str) -> Option<std.json.Value> {
+    for (k, v) in s.members { if k == key { return .Some(v.clone()) } }
+    .None
+}
+/// Removes a keyword and gives what it was.
+pub fn Schema.take(mut s: Schema, key: str) -> Option<std.json.Value> {
+    let found = s.get(key)
+    s.members = s.members.filter { m => m.0 != key }
+    found
+}
+/// The schema as JSON. One that allows anything is `true`.
+pub fn Schema.value(s: Schema) -> std.json.Value { if s.members.is_empty() { .Bool { value: true } } else { object(s.members) } }
+priv fn object(members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in members { o.push(k, v) }
+    o.finish()
+}
+priv fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let all = std.buf.new<std.json.Value>()
+    for v in items { all.push(v.clone()) }
+    .List { items: all }
+}
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn texts(all: Vec<str>) -> std.json.Value { list(all.map { s => text(s) }) }
+/// The members of an object.
+priv fn members_of(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let all: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { all.push((keys[i].clone(), values[i].clone())) } }
+    all
+}
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { all.push(items[i].clone()) } }
+    all
+}
+
+/// A type with a [[Schema]]. Derive it, or write it for a type with JSON of its own.
+@deriver(derive_json_schema, attr_owner: std.Json, uses: [
+    Schema, SchemaGenerator.begin_object, SchemaGenerator.field, SchemaGenerator.flat, SchemaGenerator.tag_field, SchemaGenerator.end_object,
+    SchemaGenerator.begin_enum, SchemaGenerator.variant, SchemaGenerator.end_enum, SchemaGenerator.same, id_with,
+])
+pub trait JsonSchema {
+    /// The full name of a type that the document lists by itself, such as `app.User`, or nothing for one that is written
+    /// out wherever it's used.
+    fn schema_id() -> str
+    fn json_schema(mut g: SchemaGenerator) -> Schema
+}
+
+/// A type that is listed by itself.
+priv struct Definition { priv id: str, priv schema: Schema }
+/// Collects the types that schemas refer to.
+pub struct SchemaGenerator {
+    priv defs: Vec<Definition> = []
+    /// The structs being described, the innermost last.
+    priv open: Vec<Shape> = []
+    priv choices: Vec<Choices> = []
+}
+priv struct Shape { priv about: str, priv closed: bool, priv props: Vec<(str, std.json.Value)> = [], priv required: Vec<str> = [] }
+/// An enum. Variants without fields or a comment can go together.
+priv struct Choices { priv about: str, priv tag: str, priv plain: Vec<str> = [], priv others: Vec<std.json.Value> = [] }
+
+/// In front of a type's full name in a reference, until the document knows what to call it.
+priv const PLACE: str = "#/components/schemas/"
+
+/// The schema of `T` where it's used: a reference when it's listed by itself.
+pub fn SchemaGenerator.subschema_for<T: JsonSchema>(mut g: SchemaGenerator) -> Schema {
+    let id = T.schema_id()
+    if id.is_empty() { return T.json_schema(mut g) }
+    let known = g.defs.any { d => d.id == id }
+    if !known {
+        // It's in the list before it's described, as it can hold itself.
+        let at = g.defs.len()
+        g.defs.push(Definition { id: id.clone(), schema: Schema.any() })
+        let schema = T.json_schema(mut g)
+        g.defs[at] = Definition { id: id.clone(), schema }
+    }
+    Schema.any().with("$$ref", "$PLACE$id")
+}
+
+impl JsonSchema for u8 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("integer").with("format", "uint8").with("minimum", 0i64).with("maximum", 255i64) } }
+impl JsonSchema for u16 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("integer").with("format", "uint16").with("minimum", 0i64).with("maximum", 65535i64) } }
+impl JsonSchema for u32 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("integer").with("format", "uint32").with("minimum", 0i64) } }
+impl JsonSchema for u64 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("integer").with("format", "uint64").with("minimum", 0i64) } }
+impl JsonSchema for i8 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("integer").with("format", "int8").with("minimum", -128i64).with("maximum", 127i64) } }
+impl JsonSchema for i16 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("integer").with("format", "int16").with("minimum", -32768i64).with("maximum", 32767i64) } }
+impl JsonSchema for i32 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("integer").with("format", "int32") } }
+impl JsonSchema for i64 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("integer").with("format", "int64") } }
+impl JsonSchema for str { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("string") } }
+impl JsonSchema for bool { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("boolean") } }
+impl JsonSchema for f64 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("number").with("format", "double") } }
+impl JsonSchema for f32 { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("number").with("format", "float") } }
+impl JsonSchema for () { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("null") } }
+impl JsonSchema for std.json.Value { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.any() } }
+impl JsonSchema for std.json.Number { fn schema_id() -> str { "" } fn json_schema(mut _g: SchemaGenerator) -> Schema { Schema.of_type("number") } }
+impl<T: JsonSchema> JsonSchema for Vec<T> {
+    fn schema_id() -> str { "" }
+    fn json_schema(mut g: SchemaGenerator) -> Schema {
+        let s = Schema.of_type("array")
+        s.set("items", g.subschema_for<T>().value())
+        s
+    }
+}
+impl<T: JsonSchema> JsonSchema for std.Map<str, T> {
+    fn schema_id() -> str { "" }
+    fn json_schema(mut g: SchemaGenerator) -> Schema {
+        let s = Schema.of_type("object")
+        s.set("additionalProperties", g.subschema_for<T>().value())
+        s
+    }
+}
+impl<T: JsonSchema> JsonSchema for Option<T> {
+    fn schema_id() -> str { "" }
+    fn json_schema(mut g: SchemaGenerator) -> Schema {
+        let s = g.subschema_for<T>()
+        if s.members.is_empty() { return s }
+        match s.get("type") {
+            .Some(.Str { value }) => { s.set("type", texts([value.clone(), "null"])); s }
+            .Some(_) => s
+            .None => { let either = Schema.any(); either.set("anyOf", list([s.value(), Schema.of_type("null").value()])); either }
+        }
+    }
+}
+
+// What a derived implementation calls.
+pub fn SchemaGenerator.begin_object(mut g: SchemaGenerator, about: str, closed: bool) { g.open.push(Shape { about: about.clone(), closed }) }
+/// A field. `default` is the JSON of its value when it's left out, or the text itself after a `\"`.
+pub fn SchemaGenerator.field<T: JsonSchema>(mut g: SchemaGenerator, name: str, about: str, required: bool, default: str) {
+    let s = g.subschema_for<T>()
+    if !about.is_empty() { s.set("description", text(about)) }
+    if default.starts_with("\"") { s.set("default", text(default[1..].clone())) } else if !default.is_empty() { s.set("default", std.json.decode<std.json.Value>(default) ?? .Null) }
+    let shape = g.open.pop() ?? Shape { about: "", closed: false }
+    shape.props.push((name.clone(), s.value()))
+    if required { shape.required.push(name.clone()) }
+    g.open.push(shape)
+}
+/// The fields of `T` as fields of the struct it's in.
+pub fn SchemaGenerator.flat<T: JsonSchema>(mut g: SchemaGenerator) {
+    let inner = T.json_schema(mut g)
+    let shape = g.open.pop() ?? Shape { about: "", closed: false }
+    for p in members_of(inner.get("properties") ?? .Null) { shape.props.push(p.clone()) }
+    for r in items_of(inner.get("required") ?? .Null) { if r is .Str { value } { shape.required.push(value.clone()) } }
+    g.open.push(shape)
+}
+/// The field that says which variant an object is.
+pub fn SchemaGenerator.tag_field(mut g: SchemaGenerator, tag: str, name: str) {
+    let shape = g.open.pop() ?? Shape { about: "", closed: false }
+    shape.props.push((tag.clone(), Schema.of_type("string").with("const", name).value()))
+    shape.required.push(tag.clone())
+    g.open.push(shape)
+}
+pub fn SchemaGenerator.end_object(mut g: SchemaGenerator) -> Schema {
+    let Shape { about, closed, props, required } = g.open.pop() ?? Shape { about: "", closed: false }
+    let s = Schema.any()
+    if !about.is_empty() { s.set("description", text(about)) }
+    s.set("type", text("object"))
+    if !props.is_empty() { s.set("properties", object(props)) }
+    if !required.is_empty() { s.set("required", texts(required)) }
+    if closed { s.set("additionalProperties", .Bool { value: false }) }
+    s
+}
+pub fn SchemaGenerator.begin_enum(mut g: SchemaGenerator, about: str, tag: str) { g.choices.push(Choices { about: about.clone(), tag: tag.clone() }) }
+/// A variant. With `whole` its fields were described just before.
+pub fn SchemaGenerator.variant(mut g: SchemaGenerator, name: str, about: str, whole: bool) {
+    let fields: Option<Schema> = if whole { Option<Schema>.Some(g.end_object()) } else { Option<Schema>.None }
+    let c = g.choices.pop() ?? Choices { about: "", tag: "" }
+    match move fields {
+        .None => {
+            if about.is_empty() { c.plain.push(name.clone()) } else { c.others.push(Schema.any().with("description", about).with("type", "string").with("const", name).value()) }
+        }
+        .Some(s) => {
+            let one = s.clone()
+            if c.tag.is_empty() {
+                one = Schema.of_type("object")
+                one.set("properties", object([(name.clone(), s.value())]))
+                one.set("required", texts([name.clone()]))
+                one.set("additionalProperties", .Bool { value: false })
+            }
+            if !about.is_empty() { one.set("description", text(about)) }
+            c.others.push(one.value())
+        }
+    }
+    g.choices.push(c)
+}
+pub fn SchemaGenerator.end_enum(mut g: SchemaGenerator) -> Schema {
+    let Choices { about, plain, others, .. } = g.choices.pop() ?? Choices { about: "", tag: "" }
+    let s = Schema.any()
+    if !about.is_empty() { s.set("description", text(about)) }
+    let names = Schema.of_type("string")
+    names.set("enum", texts(plain))
+    if others.is_empty() { for (k, v) in names.members { s.set(k, v) }; return s }
+    let all = others.clone()
+    if !plain.is_empty() { all = [names.value()]; for o in others { all.push(o.clone()) } }
+    s.set("oneOf", list(all))
+    s
+}
+/// A struct whose JSON is that of its only field.
+pub fn SchemaGenerator.same<T: JsonSchema>(mut g: SchemaGenerator) -> Schema { g.subschema_for<T>() }
+/// The full name of a type with a type argument: `app.Page<app.User>`.
+pub fn id_with<T: JsonSchema>(before: str) -> str {
+    let id = T.schema_id()
+    if id.is_empty() { let g = SchemaGenerator {}; id = std.json.encode(T.json_schema(mut g).value()) }
+    "$before<$id>"
+}

@@ -1,0 +1,102 @@
+namespace clotweb
+
+// `multipart/form-data`, the form a browser sends files with (RFC 7578).
+
+/// A form with files.
+pub struct Multipart { pub fields: Vec<Field> }
+
+/// One field or file of a form. `file_name` is what the visitor's browser says, so never use it as a
+/// path.
+pub struct Field { pub name: Option<str>, pub file_name: Option<str>, pub content_type: Option<str>, pub bytes: Vec<u8> }
+pub fn Field.text(f: Field) -> str { let b = std.bytes.Bytes.new(); b.push_bytes(f.bytes); b.into_str_lossy() }
+
+impl FromRequest for Multipart {
+    fn from_request(req: http.Request) -> Self fails { Error } {
+        let kind = req.header("content-type") ?? ""
+        let boundary = parameter(kind, "boundary") ?? ""
+        if media_type(req) != "multipart/form-data" || boundary.is_empty() { fail bad_request("invalid `boundary` for `multipart/form-data` request") }
+        Multipart { fields: fields_in(req.body_bytes(), boundary) ?? fail bad_request("incomplete multipart stream") }
+    }
+}
+impl OptionalFromRequest for Multipart {
+    fn from_request(req: http.Request) -> Option<Self> fails { Error } { if media_type(req) != "multipart/form-data" { .None } else { .Some(taken<Multipart>(req)?) } }
+}
+
+/// The value of `name` in a header such as `form-data; name="photo"; filename="a;b.png"`.
+priv fn parameter(header: str, name: str) -> Option<str> {
+    let raw: [u8] = header
+    let i = std.bytes.find_byte(raw, 0, raw.len(), ';')
+    while i < raw.len() {
+        i += 1
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+        let from = i
+        while i < raw.len() && raw[i] != '=' && raw[i] != ';' { i += 1 }
+        let found = header[from..i].trim().eq_ignore_ascii_case(name)
+        let value = std.bytes.Bytes.new()
+        if i < raw.len() && raw[i] == '=' {
+            i += 1
+            if i < raw.len() && raw[i] == '"' {
+                i += 1
+                while i < raw.len() && raw[i] != '"' {
+                    if raw[i] == '\\' && i + 1 < raw.len() && (raw[i + 1] == '"' || raw[i + 1] == '\\') { i += 1 }
+                    value.push_byte(raw[i])
+                    i += 1
+                }
+                while i < raw.len() && raw[i] != ';' { i += 1 }
+            } else {
+                while i < raw.len() && raw[i] != ';' { value.push_byte(raw[i]); i += 1 }
+            }
+        }
+        if found { return .Some(value.into_str_lossy().trim()) }
+    }
+    .None
+}
+
+/// Where `what` first is in `b` from `from` on.
+priv fn find_in(b: [u8], from: u64, what: [u8]) -> Option<u64> {
+    let i = from
+    while i + what.len() <= b.len() {
+        i = std.bytes.find_byte(b, i, b.len(), what[0])
+        if i + what.len() > b.len() { break }
+        if std.slice.eq(b[i..i + what.len()], what) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Every field between the boundaries, or nothing when the body stops early.
+priv fn fields_in(body: [u8], boundary: str) -> Option<Vec<Field>> {
+    let fields: Vec<Field> = []
+    // What comes before the first boundary is to be ignored.
+    let first = "--$boundary"
+    let between = "\r\n--$boundary"
+    let at = (find_in(body, 0, first) ?? return .None) + first.len()
+    loop {
+        if at + 2 > body.len() { return .None }
+        if body[at] == '-' && body[at + 1] == '-' { return .Some(fields) }
+        // Some programs pad a boundary with spaces.
+        while at < body.len() && (body[at] == ' ' || body[at] == '\t') { at += 1 }
+        if at + 2 > body.len() || body[at] != '\r' || body[at + 1] != '\n' { return .None }
+        // The line break before the headers is also the empty line after them when there are none.
+        let head_end = find_in(body, at, "\r\n\r\n") ?? return .None
+        let field = Field { name: .None, file_name: .None, content_type: .None, bytes: [] }
+        if head_end > at {
+            let heads = std.bytes.Bytes.new()
+            heads.push_bytes(body[at + 2..head_end])
+            for line in heads.into_str_lossy().split("\r\n") {
+                let colon = line.find(":") catch { std.NotFound { .. } => return .None }
+                let value = line[colon + 1..line.len()].trim()
+                if line[0..colon].trim().eq_ignore_ascii_case("content-disposition") {
+                    field.name = parameter(value, "name")
+                    field.file_name = parameter(value, "filename")
+                } else if line[0..colon].trim().eq_ignore_ascii_case("content-type") { field.content_type = .Some(value.clone()) }
+            }
+        }
+        let from = head_end + 4
+        // An empty field's boundary starts with the line break that ended its headers.
+        let end = find_in(body, from - 2, between) ?? return .None
+        if end > from { field.bytes = body[from..end].to_vec() }
+        fields.push(field)
+        at = end + between.len()
+    }
+}

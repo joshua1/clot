@@ -1,0 +1,200 @@
+namespace clotc
+
+// `#[layer]`: functions that go around pages, routes, shards and procedures. What a layer goes around
+// is known here, so `next.run(req)` becomes a call of a function written for that layer, which picks
+// what is inside by its number. That way a layer can provide services, and Blood checks that whatever
+// needs one is inside a layer that gives it.
+
+/// A function with `#[layer]`.
+priv struct Around {
+    priv sig: Sig
+    priv path: str
+    /// The services it gives to what is inside it: `CurrentUser` for `next: Next<CurrentUser>`.
+    priv gives: Vec<str>
+    priv file: u64
+    priv at: u64
+}
+
+/// Something a layer can go around: the number `clotweb.Next` knows it by, and code that answers it.
+priv struct Target { priv id: u64, priv path: str, priv needs: Vec<str>, priv run: str }
+
+/// The numbers of targets that aren't pages start here, as those of the server's routes do.
+priv const SHARD_TARGETS: u64 = 3_000_000
+priv const CALL_TARGETS: u64 = 4_000_000
+priv const ROUTE_TARGETS: u64 = 5_000_000
+
+/// Reads the function after an `#[layer]`.
+priv fn read_layer(b: [u8], from: u64, space: str, path: str, file: u64, at: u64) -> Around fails { Bad } {
+    let h = head(b, from)?
+    let gives: Vec<str> = []
+    let others: Vec<Param> = []
+    for p in h.params {
+        if p.kind != .Next { others.push(p.clone()); continue }
+        if p.ty.len() > 6 { for one in p.ty[5..p.ty.len() - 1].clone().split(",") { gives.push(full_need(space, one.trim())) } }
+    }
+    if h.params.len() != others.len() + 1 { fail Bad { at: from, message: "a layer takes what it goes around, as in `fn ${h.name}(req: Request, next: Next) -> Response fails { Error } { next.run(req)? }`" } }
+    if h.returns.is_empty() { fail Bad { at: from, message: "a layer gives the answer back, so write `-> Response` after its parameters" } }
+    check_params(others, path, false)?
+    Around {
+        sig: Sig { name: h.name.clone(), full: "$space.${h.name}", role: .Component, params: h.params.clone(), needs: h.needs.clone(), fails: h.fails.clone(), stateful: false, calls: [], returns: h.returns.clone() },
+        path: path.clone(), gives, file, at,
+    }
+}
+
+/// The layers around what is at `path`, the outermost first.
+priv fn layers_at(app: App, path: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..app.layers.len() { if covers(app.layers[i].path, path) { found.push(i) } }
+    found.sort_by { (a: u64, b: u64) -> Ordering => app.layers[a].path.len().cmp(app.layers[b].path.len()) }
+    found
+}
+
+/// A service as any file can name it. Types are capitalised and namespaces aren't, so a name that starts
+/// with a capital is one from the function's own namespace.
+priv fn full_need(space: str, one: str) -> str {
+    if !known_name(one).is_empty() { return known_name(one) }
+    let c = if one.is_empty() { 'a' } else { one.byte(0) }
+    if c >= 'A' && c <= 'Z' { "$space.$one" } else { one.clone() }
+}
+
+/// What is needed to run layer `d` and everything in it.
+priv fn layer_total(app: App, all: Vec<Target>, d: u64) -> Vec<str> {
+    let needs: Vec<str> = []
+    add_needs(mut needs, app.layers[d].sig)
+    let inside = needs_inside(app, all, d)
+    for n in inside { if !app.layers[d].gives.contains(n) && !needs.contains(n) { needs.push(n.clone()) } }
+    needs
+}
+/// What is needed by everything in layer `d`, some of which the layer may give.
+priv fn needs_inside(app: App, all: Vec<Target>, d: u64) -> Vec<str> {
+    let needs: Vec<str> = []
+    let done: Vec<u64> = []
+    for t in all {
+        let around = layers_at(app, t.path)
+        let i = 0u64
+        while i < around.len() && around[i] != d { i += 1 }
+        if i == around.len() { continue }
+        if i + 1 == around.len() { also(mut needs, t.needs); continue }
+        if done.contains(around[i + 1]) { continue }
+        done.push(around[i + 1])
+        also(mut needs, layer_total(app, all, around[i + 1]))
+    }
+    needs
+}
+
+/// Everything layers can go around. `calls` is all the browser can call.
+priv fn targets(app: App, calls: Vec<Sig>) -> Vec<Target> {
+    let all: Vec<Target> = []
+    if app.layers.is_empty() { return all }
+    let id: u64 = 0
+    for d in 0..app.sigs.len() {
+        let s = app.sigs[d]
+        match s.role {
+            .Page(path) => {
+                let page = page_call(app, d, path)
+                all.push(Target { id, path: path.clone(), needs: page.needs.clone(), run: "{ clot_o.restart(); ${page.body}; clotweb.paged(mut clot_o) }" })
+                id += 1
+            }
+            .Shard(url) => {
+                let needs: Vec<str> = []
+                add_needs(mut needs, s)
+                all.push(Target { id: SHARD_TARGETS + d, path: url.clone(), needs: beyond_context(app, needs), run: "{ clot_o.restart(); ${without_context(app, needs, browser_call(s, d, "clot_to.args"))}; clotweb.paged(mut clot_o) }" })
+            }
+            _ => {}
+        }
+    }
+    for d in 0..calls.len() {
+        let url = match calls[d].role { .Procedure(u) => u.clone(), .Rpc(u) => u.clone(), _ => { continue } }
+        let needs: Vec<str> = []
+        add_needs(mut needs, calls[d])
+        all.push(Target { id: CALL_TARGETS + d, path: url, needs, run: "{ clot_o.restart(); ${browser_call(calls[d], d, "clot_to.args")}; clotweb.called(mut clot_o) }" })
+    }
+    for d in 0..app.routes.len() {
+        let r = app.routes[d]
+        let needs: Vec<str> = []
+        add_needs(mut needs, r.sig)
+        all.push(Target { id: ROUTE_TARGETS + d, path: r.path.clone(), needs, run: told(r.sig, true, "${space_of(r.sig)}.clot_route$d(req)?") })
+    }
+    all
+}
+
+/// The call that has a layer answer target `id`, for the outermost layer around `path`.
+priv fn enter_layer(app: App, d: u64, id: u64, args: str) -> str {
+    told(app.layers[d].sig, true, "${space_of(app.layers[d].sig)}.clot_layer$d(req, clotweb.Next { id: $id$args }, mut clot_o)?")
+}
+
+/// The function that `next.run(req)` calls in layer `d`.
+priv fn next_function(app: App, all: Vec<Target>, d: u64) -> str {
+    let needs = needs_inside(app, all, d)
+    let arms = ""
+    for t in all {
+        let around = layers_at(app, t.path)
+        let i = 0u64
+        while i < around.len() && around[i] != d { i += 1 }
+        if i == around.len() { continue }
+        let inner = if i + 1 == around.len() { t.run.clone() } else { told(app.layers[around[i + 1]].sig, true, "${space_of(app.layers[around[i + 1]].sig)}.clot_layer${around[i + 1]}(req, clot_to, mut clot_o)?") }
+        arms.push("            ${t.id} => $inner\n")
+    }
+    "\n/// What the layer `${app.layers[d].sig.full}` goes around.\npub fn clot_next$d(clot_to: clotweb.Next, req: http.Request, mut clot_o: clotweb.Out) -> http.Response${wants(needs)} fails { clotweb.Error } {\n    let _ = req\n    try {\n        match clot_to.id {\n$arms            _ => { clotweb.anything()?; clotweb.respond(clotweb.not_found()) }\n        }\n    } catch {\n        clotweb.Unfit { .. } => fail clotweb.unfit()\n        $KNOWN_ARM fail $SAME_ERROR\n        _ => fail clotweb.internal_server_error()\n    }\n}\n"
+}
+priv const KNOWN_ARM: str = "clotweb.Error { status, message, headers } =>"
+priv const SAME_ERROR: str = "clotweb.Error { status, message, headers }"
+
+priv fn wants(needs: Vec<str>) -> str { if needs.is_empty() { "" } else { " needs { ${std.text.join(needs, ", ")} }" } }
+
+/// The function beside layer `d` that reads what it takes from the request.
+priv fn layer_entry(app: App, d: u64) -> str {
+    let l = app.layers[d]
+    let (lines, args) = from_request(app, l.sig, l.path)
+    let q = if l.sig.fails.is_empty() { "" } else { "?" }
+    "\npub fn clot_layer$d(clot_req: http.Request, clot_to: clotweb.Next, mut clot_o: clotweb.Out) -> http.Response${wants(app.known.layer_needs[d])} fails { ${fails_too(l.sig, "")} } {\n    let _ = clot_req\n$lines    clotweb.respond(${l.sig.name}(${args[2..args.len()]})$q)\n}\n"
+}
+
+/// What is wrong with an app's layers together. `deferred` are the components used in a `suspense`.
+priv fn layer_problems(app: App, deferred: Vec<u64>) -> Vec<(u64, Bad)> {
+    let found: Vec<(u64, Bad)> = []
+    for i in 0..app.layers.len() {
+        for j in 0..i { if app.layers[i].path == app.layers[j].path { found.push((app.layers[i].file, Bad { at: app.layers[i].at, message: "`${app.layers[j].sig.name}` is already the layer at `${app.layers[i].path}`. Call it from this one, or give them different addresses" })) } }
+    }
+    for s in app.sigs {
+        let .Page(path) = s.role else { continue }
+        let gives: Vec<str> = []
+        for l in layers_at(app, path) { also(mut gives, app.layers[l].gives) }
+        if gives.is_empty() { continue }
+        let used = s.calls.clone()
+        if s.live { used.push(s.name.clone()) }
+        for other in app.sigs { if other.role is .Layout(at) { if covers(at, path) { also(mut used, other.calls) } } }
+        used = deep(app, move used)
+        for d in 0..app.sigs.len() {
+            let c = app.sigs[d]
+            if !used.contains(c.name) { continue }
+            let own: Vec<str> = []
+            let why = if c.live { "its `live!` goes on after the page is sent, when the layer is done. Put the `live!` in a component of its own, and pass that what it needs as arguments" } else if c.role is .Shard(url) {
+                for l in layers_at(app, url) { also(mut own, app.layers[l].gives) }
+                "the browser asks for it again by itself, outside that layer. Let it take `req: Request` and look for itself, or give it an address inside the layer"
+            } else if deferred.contains(d) { "it's rendered after the page is sent, when the layer is done. Pass it what it needs as arguments" } else { continue }
+            let needs: Vec<str> = []
+            add_needs(mut needs, c)
+            for n in needs {
+                if !gives.contains(n) || own.contains(n) { continue }
+                // The locale goes along with the arguments, except those of a page.
+                if n == HERE && !(c.role is .Page(_)) && !(c.role is .Shard(_) && !c.live) { continue }
+                let clash = "`${c.name}` needs `$n`, which a layer around the page `$path` gives, but $why"
+                let told = for (_f, p) in found { if p.message == clash { break true } } else { false }
+                if !told { found.push((c.file, Bad { at: c.at, message: clash })) }
+            }
+        }
+    }
+    found
+}
+
+/// `calls` and everything they use, however deep.
+priv fn deep(app: App, move calls: Vec<str>) -> Vec<str> {
+    let all = calls
+    let i: u64 = 0
+    while i < all.len() {
+        for s in app.sigs { if s.name == all[i] { for c in s.calls { if !all.contains(c) { all.push(c.clone()) } } } }
+        i += 1
+    }
+    all
+}

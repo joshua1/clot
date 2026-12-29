@@ -1,0 +1,57 @@
+namespace admin
+
+/// Someone of the staff, who can sign in.
+@derive(sql.Row, Eq, std.Json)
+pub struct User { pub id: u64, pub name: str, pub email: str, pub role: Role }
+
+/// The user these belong to, or `None` when they don't belong together.
+pub fn User.authenticate(email: str, password: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    let email = std.text.lower(email.trim())
+    let hash = sql"SELECT password_hash FROM users WHERE email = $email".scalar_opt<str>()? ?? return .None
+    if !password_matches(password, hash) { return .None }
+    sql"SELECT id, name, email, role FROM users WHERE email = $email".query_opt<User>()?
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Role { Admin, Staff, Viewer }
+
+pub fn Role.can_edit(r: Role) -> bool { r != .Viewer }
+pub fn Role.slug(r: Role) -> str { match r { .Admin => "admin", .Staff => "staff", .Viewer => "viewer" } }
+impl sql.ToVal for Role { fn to_val(r: Self) -> sql.Val fails { sql.Error } { .Text(r.slug()) } }
+impl sql.Param for Role { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
+impl sql.FromVal for Role {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } { match sql.FromVal.from_val<str>(v)? { "admin" => .Admin, "staff" => .Staff, "viewer" => .Viewer, _ => fail .Decode } }
+}
+
+// What Argon2 is asked to do. These are the numbers OWASP recommends, and Topcoat's demo uses.
+const MEMORY_KIB: u32 = 19_456
+const PASSES: u32 = 2
+const LANES: u32 = 1
+const HASH_BYTES: u64 = 32
+
+/// A salted Argon2 hash of a password, in the PHC format. Making one takes the processor some time, on purpose.
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
+    let salt = std.sys.Random.bytes(16)?
+    let hash = std.crypto.argon2id(std.bytes.of_str(password), salt, MEMORY_KIB, PASSES, LANES, HASH_BYTES)?
+    "$$argon2id$$v=19$$m=$MEMORY_KIB,t=$PASSES,p=$LANES$$${std.enc.base64_str(salt, .StandardNoPad)}$$${std.enc.base64_str(hash, .StandardNoPad)}"
+}
+
+fn password_matches(password: str, hash: str) -> bool {
+    let parts = hash.split("$$")
+    // An empty part comes first, because the text starts with a `$`.
+    if parts.len() != 6 || parts[1] != "argon2id" || parts[2] != "v=19" { return false }
+    let numbers = parts[3].split(",")
+    if numbers.len() != 3 { return false }
+    try {
+        let salt = std.enc.base64_decode_vec(std.bytes.of_str(parts[4]), .StandardNoPad)?
+        let wanted = std.enc.base64_decode_vec(std.bytes.of_str(parts[5]), .StandardNoPad)?
+        let made = std.crypto.argon2id(std.bytes.of_str(password), salt, number(numbers[0], "m=")?, number(numbers[1], "t=")?, number(numbers[2], "p=")?, wanted.len())?
+        std.crypto.ct_eq(made, wanted)
+    } catch { _ => false }
+}
+fn number(text: str, name: str) -> u32 fails { std.Malformed } {
+    if !text.starts_with(name) { fail std.Malformed { at: 0 } }
+    let n = std.num.parse_u64(text[name.len()..text.len()]) catch { _ => fail std.Malformed { at: name.len() } }
+    if n > std.u32.MAX.to_u64() { fail std.Malformed { at: name.len() } }
+    n.to_u32()
+}

@@ -1,0 +1,168 @@
+namespace runtimedemo
+
+// Declare an order that expressions can construct, read, store in a signal,
+// and submit to a server procedure.
+#[record]
+pub struct Order { pub item: str, pub quantity: u32, pub address: Address }
+
+// Use a nested record to group the address fields within an order.
+#[record]
+pub struct Address { pub street: str, pub city: str }
+
+#[record]
+pub struct Receipt { pub number: u64, pub summary: str }
+
+#[page("/record")]
+fn record_page() -> View {
+    let order = signal(Order { item: "coffee", quantity: 1, address: Address { street: "", city: "" } })
+    let receipt: Signal<Option<Result<Receipt, str>>> = signal(.None)
+
+    // This server read subscribes the page to receipt changes. A new receipt
+    // from the browser triggers another render of the Blood match below.
+    let placed = receipt.get()
+
+    view! {
+        // Update a field by replacing the signal's order with a new record.
+        <label>
+            "item "
+            <input
+                :value=$(order.read().item.to_owned())
+                @input=$(|e: Event| {
+                    let current = order.get();
+                    order.set(
+                        Order {
+                            item: e.target.value,
+                            quantity: current.quantity,
+                            address: current.address,
+                        },
+                    );
+                })
+            >
+        </label>
+
+        <p>
+            "quantity: "
+            $(order.get().quantity)
+            " "
+            <button
+                @click=$(|_e| {
+                    let current = order.get();
+                    if current.quantity > 1u32 {
+                        order.set(
+                            Order {
+                                quantity: current.quantity - 1u32,
+                                item: current.item,
+                                address: current.address,
+                            },
+                        );
+                    }
+                })
+            >
+                "-"
+            </button>
+            <button
+                @click=$(|_e| {
+                    let current = order.get();
+                    order.set(
+                        Order {
+                            quantity: current.quantity + 1u32,
+                            item: current.item,
+                            address: current.address,
+                        },
+                    );
+                })
+            >
+                "+"
+            </button>
+        </p>
+
+        <label>
+            "street "
+            <input
+                :value=$(order.read().address.street.to_owned())
+                @input=$(|e: Event| {
+                    let current = order.get();
+                    order.set(
+                        Order {
+                            address: Address {
+                                street: e.target.value,
+                                city: current.address.city,
+                            },
+                            item: current.item,
+                            quantity: current.quantity,
+                        },
+                    );
+                })
+            >
+        </label>
+
+        <label>
+            "city "
+            <input
+                :value=$(order.read().address.city.to_owned())
+                @input=$(|e: Event| {
+                    let current = order.get();
+                    order.set(
+                        Order {
+                            address: Address {
+                                street: current.address.street,
+                                city: e.target.value,
+                            },
+                            item: current.item,
+                            quantity: current.quantity,
+                        },
+                    );
+                })
+            >
+        </label>
+
+        // Submit the complete order and save the procedure's result.
+        <p>
+            <button
+                @click=$(async |_e| {
+                    let result = place_order(order.get()).await;
+                    receipt.set(Some(result));
+                })
+            >
+                "place order"
+            </button>
+        </p>
+
+        match placed {
+            .Some(.Ok(receipt)) => {
+                <p>
+                    "Order #"
+                    (receipt.number)
+                    ": "
+                    (receipt.summary)
+                </p>
+            }
+            .Some(.Err(message)) => <p>
+                "Could not place the order: "
+                (message)
+            </p>,
+            .None => {}
+        }
+    }
+}
+
+// Numbers the orders. Blood has no global variables, so `main` provides this to every request.
+pub service Orders { fn next() -> u64; }
+pub layer Orders.Memory: Orders {
+    let next_order: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    fn next() -> u64 { next_order.fetch_add(1, std.sync.Ordering.Relaxed) }
+}
+
+// Validate the browser's order before accepting it. Return validation errors
+// in the `Result` so the page can display them.
+#[procedure]
+pub fn place_order(order: Order) -> Result<Receipt, str> needs { Orders } {
+    if order.quantity < 1 || order.quantity > 10 { return .Err("orders are limited to 10 items") }
+    let Order { address: Address { street, city }, .. } = order
+    if street.trim().is_empty() || city.trim().is_empty() { return .Err("please enter a street and city") }
+
+    .Ok(Receipt {
+        number: Orders.next(),
+        summary: "${order.quantity} x ${order.item} to $street, $city",
+    })
+}

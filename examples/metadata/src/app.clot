@@ -1,0 +1,44 @@
+namespace metadatademo
+
+module_router!()
+
+// What every page has. Each of them can replace what it needs to.
+#[layout(
+    with(Metadata.new()
+        .title("Acme")
+        .description("Acme sells everything you need for tea.")
+        .canonical(Url.Current)
+        .theme_color("#0f766e")
+        .open_graph(OpenGraph.new().site_name("Acme"))
+        .twitter(Twitter.new().site("@acme")))
+)]
+fn root_layout(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>
+                metadata.tags()
+                dev.script()
+            </head>
+            <body>
+                <nav>
+                    <a href=(href!(home))>"Home"</a>
+                    " "
+                    <a href=(href!(products.products))>"Products"</a>
+                    " "
+                    <a href=(href!(about.page))>"About"</a>
+                </nav>
+                (slot)
+            </body>
+        </html>
+    }
+}
+
+// Has everything from the layout.
+#[page]
+fn home() -> View {
+    view! {
+        <h1>"Acme"</h1>
+        <p>"View the page source to see the metadata of each page."</p>
+    }
+}

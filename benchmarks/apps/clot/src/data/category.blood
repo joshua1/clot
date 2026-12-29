@@ -1,0 +1,11 @@
+namespace harbor
+
+/// A product category from `categories.json`.
+@derive(std.Json)
+pub struct Category {
+    pub slug: str
+    pub name: str
+    pub description: str
+    /// Number of products in the category, counted at startup.
+    pub product_count: u64 = 0
+}

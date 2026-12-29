@@ -1,0 +1,49 @@
+namespace edgedemo
+
+// --- Layouts ----------------------------------------------------------------
+
+#[layout("/")]
+fn root_layout(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head><title>"clot on Cloudflare Workers"</title></head>
+            <body>(slot)</body>
+        </html>
+    }
+}
+
+// --- Pages ------------------------------------------------------------------
+
+#[page("/")]
+fn home() -> View {
+    view! {
+        <h1>"Hello from a Worker"</h1>
+        <form method="post" action=(href!(submit))>
+            <input name="name" placeholder="Your name" required="true">
+            <button>"Greet"</button>
+        </form>
+    }
+}
+
+@derive(http.Query)
+pub struct Greeting { pub name: str }
+
+#[page("/greet")]
+fn greet(Form(input): Form<Greeting>) -> View {
+    view! {
+        <h1>
+            "Hello, "
+            (input.name)
+            "!"
+        </h1>
+        <a href=(href!(home))>"Back"</a>
+    }
+}
+
+// --- Routes -----------------------------------------------------------------
+
+// Reads the form from the request body, then sends the browser on to the page
+// that shows it.
+#[route(POST "/greet")]
+fn submit(Form(input): Form<Greeting>) -> str fails { Error } { fail see_other(href!(greet).query(input)) }

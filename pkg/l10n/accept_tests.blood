@@ -1,0 +1,18 @@
+namespace l10n
+
+// These tests follow those of Topcoat's request.rs.
+
+fn order(header: str) -> str { let out: Vec<str> = []; for l in wanted(header) { out.push("$l") }; std.text.join(out, " ") }
+
+test "the languages a browser asks for, the most wanted one first" {
+    assert order("de;q=0.5, fr-CH, en;q=0.8, fr") == "fr-CH fr en de"
+    assert order("iw") == "he"
+    assert order("") == ""
+}
+test "spaces and case don't matter" { assert order(" EN-us ; Q=0.9 ,de") == "de en-US" }
+test "what isn't wanted or can't be read is left out" { assert order("*, de;q=0, e1, , fr;q=2, it;q=abc, es;q=0.5;level=1, nl") == "nl es" }
+test "a weight has three digits after the point at most" {
+    assert weight_of("1") == .Some(1000) && weight_of("1.000") == .Some(1000) && weight_of("0.5") == .Some(500)
+    assert weight_of("0.125") == .Some(125) && weight_of("0") == .Some(0)
+    assert weight_of("1.5") is .None && weight_of("0.1234") is .None && weight_of(".5") is .None
+}

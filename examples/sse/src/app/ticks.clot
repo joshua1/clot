@@ -1,0 +1,18 @@
+namespace ssedemo.ticks
+
+#[route(GET)]
+fn ticks(req: Request, sse: Sse) -> Response fails { Error } {
+    // A reconnecting browser sends the last ID it saw, so the stream resumes
+    // where it left off.
+    let last: Option<u64> = (try std.num.parse_u64(last_event_id(req) ?? "")).ok()
+    let tick = if last is .Some(n) { n + 1 } else { 0 }
+
+    // Keep-alive events hold the connection open while the stream is idle.
+    sse.keep_alive(KeepAlive.new()).stream() { mut events =>
+        while true {
+            events.pause(std.time.seconds(1))?
+            events.send(SseEvent.new().event("tick").id("$tick").retry(std.time.seconds(1)).data("$tick"))?
+            tick += 1
+        }
+    }?
+}

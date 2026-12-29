@@ -1,0 +1,142 @@
+namespace NAME.todos
+
+TODOS_PAGE
+fn page() -> ViewNEEDS {
+    view! {
+        <mainMAIN data-signals:title="''">
+            //? ui
+            <h1 class="text-3xl font-semibold tracking-tight">"Todos"</h1>
+            //? else
+            <h1HEADING>"Todos"</h1>
+            //? end
+            // Datastar sends the signals to `create`, then clears the input.
+            //? ui
+            <form
+                class="mt-4 flex gap-2"
+                data-on:submit__prevent=(("@post('", href!(create), "'); $$title = ''"))
+            >
+                input(
+                    attrs: attributes! {
+                        type="text"
+                        data-bind:title=""
+                        placeholder="What needs doing?"
+                        required=""
+                    }
+                )
+                button(attrs: attributes! { type="submit" }, "Add")
+            </form>
+            //? else
+            <form
+                //? tailwind
+                class="mt-4"
+                //? end
+                data-on:submit__prevent=(("@post('", href!(create), "'); $$title = ''"))
+            >
+                <input
+                    //? tailwind
+                    class="rounded border px-2 py-1"
+                    //? end
+                    type="text"
+                    data-bind:title=""
+                    placeholder="What needs doing?"
+                    required=""
+                >
+                " "
+                <buttonBUTTON type="submit">"Add"</button>
+            </form>
+            //? end
+            todo_list()
+        </main>
+    }
+}
+
+/// The todo list. Each route sends it back so Datastar can morph the list on the page.
+#[component]
+fn todo_list() -> ViewNEEDS {
+    let todos = LIST.list()FAIL
+
+    view! {
+        <div id="todos">
+            if todos.is_empty() {
+                <pMT4>"Nothing to do."</p>
+            } else {
+                <ulSPACED>
+                    for todo in todos {
+                        <liROW>
+                            //? ui
+                            button(
+                                variant: NAME.ui.ButtonVariant.Outline,
+                                size: NAME.ui.ButtonSize.Sm,
+                                attrs: attributes! {
+                                    data-on:click=(("@patch('", href!(TODO_AT.toggle, todo_id: todo.id), "')"))
+                                },
+                                if todo.done {
+                                    "Undo"
+                                } else {
+                                    "Done"
+                                }
+                            )
+                            //? else
+                            <button
+                                //? tailwind
+                                class="rounded border px-3 py-1"
+                                //? end
+                                data-on:click=(("@patch('", href!(TODO_AT.toggle, todo_id: todo.id), "')"))
+                            >
+                                if todo.done {
+                                    "Undo"
+                                } else {
+                                    "Done"
+                                }
+                            </button>
+                            //? end
+                            if todo.done {
+                                <s>(todo.title)</s>
+                            } else {
+                                <span>(todo.title)</span>
+                            }
+                            //? ui
+                            button(
+                                variant: NAME.ui.ButtonVariant.Ghost,
+                                size: NAME.ui.ButtonSize.Sm,
+                                attrs: attributes! {
+                                    data-on:click=(("@delete('", href!(TODO_AT.delete, todo_id: todo.id), "')"))
+                                },
+                                "Delete"
+                            )
+                            //? else
+                            <button
+                                //? tailwind
+                                class="rounded border px-3 py-1"
+                                //? end
+                                data-on:click=(("@delete('", href!(TODO_AT.delete, todo_id: todo.id), "')"))
+                            >
+                                "Delete"
+                            </button>
+                            //? end
+                        </li>
+                    }
+                </ul>
+            }
+        </div>
+    }
+}
+
+/// Renders the todo list as a Datastar patch for the element with its id.
+pub fn patch_todo_list() -> datastar.PatchElementsNEEDS {
+    let list = view! { todo_list() }
+    datastar.PatchElements.new(list.html)
+}
+
+/// The signals the page declares.
+@derive(std.Json)
+struct NewTodo {
+    title: str
+}
+
+CREATE_ROUTE
+fn create(datastar.Signals(new_todo): datastar.Signals<NewTodo>) -> datastar.PatchElementsNEEDS {
+    let title = new_todo.title.trim()
+    if !title.is_empty() { LIST.add(title)FAIL }
+    patch_todo_list()FAIL
+}

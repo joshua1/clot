@@ -1,0 +1,9 @@
+/// Topcoat's `sse` example: server-sent events from an API route.
+Package {
+    name: "ssedemo"
+    entry: "ssedemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,44 @@
+namespace admin
+
+module_router!()
+
+const GEIST: Font = fontsource_font!(
+    GEIST,
+    weight: [400, 500, 600, 700],
+    style: Normal,
+    host: Asset,
+)
+
+/// Sets the language for every request, including shard updates.
+#[layer]
+fn set_locale(req: Request, next: Next<l10n.Here>) -> Response needs { Cookies } fails { Error } {
+    provide { l10n.In(preferred_locale(req)) } { next.run(req)? }
+}
+
+#[layout(
+    with(Metadata.new()
+        .title("Backroom")
+        .robots(Robots.new().index(false).follow(false)))
+)]
+fn root(slot: Slot) -> View needs { l10n.Here, Cookies } {
+    let theme = current_theme()
+
+    view! {
+        <!DOCTYPE html>
+        <html
+            lang=(l10n.locale().id())
+            dir=(l10n.locale().direction())
+            class=(theme.class())
+            style=(theme.color_scheme())
+        >
+            <head>
+                metadata.tags()
+                <link rel="stylesheet" href=(tailwind.stylesheet!())>
+                font.link(font: GEIST)
+                runtime.script()
+                dev.script()
+            </head>
+            <body>(slot)</body>
+        </html>
+    }
+}

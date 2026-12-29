@@ -1,0 +1,7 @@
+/// `clotc`: compiles `.clot` files (Blood with `view! { }`) to plain Blood. It only turns text
+/// into text; reading and writing files is the command line's job.
+Package {
+    name: "clotc"
+    caps: []
+    deps: [Dep { name: "fluent" }]
+}

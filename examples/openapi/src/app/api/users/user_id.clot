@@ -1,0 +1,26 @@
+namespace openapidemo.user_id
+
+module_param!(user_id)
+
+// The path parameter is documented as a string unless an operation gives it
+// a type.
+#[route(
+    GET,
+    with(openapi.Operation.new()
+        .summary("Look up a user")
+        .parameter(
+            openapi.Parameter.path("user_id")
+                .schema<u64>()
+                .description("The ID of the user."),
+        )
+        .response_with<Json<openapidemo.users.User>>(StatusCode.OK, "The user.")
+        .response(StatusCode.NOT_FOUND, "No user has this ID."))
+)]
+fn show(user_id: u64) -> Json<openapidemo.users.User> fails { Error } {
+    let name = match user_id {
+        1 => "Ada"
+        2 => "Grace"
+        _ => fail not_found()
+    }
+    Json(openapidemo.users.User { id: user_id, name })
+}

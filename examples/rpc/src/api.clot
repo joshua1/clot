@@ -1,0 +1,12 @@
+namespace tododemo
+
+/// The procedures. `#[rpc]` serves them: to other programs at `/rpc`, and to this app's own pages with
+/// `rpc.call`. A slow one holds up neither the pages nor the other calls.
+#[rpc]
+pub layer Api: rpc.App needs { Todos } {
+    fn routes(mut r: rpc.Router, _req: http.Request) fails { rpc.Error } {
+        r.on(LIST) { _none => Todos.all() }?
+        r.on(ADD) { input => Todos.add(input.title.clone()) }?
+        r.on(FINISH) { input => Todos.finish(input.id) ?? fail rpc.not_found("no todo ${input.id}") }?
+    }
+}

@@ -1,0 +1,717 @@
+namespace clotc
+
+// `clot fmt`: lays out what is in `view!` and the other macros, by the rules of `topcoat fmt`. The Blood
+// around and in them stays as it was written, and only moves along with the lines it's on.
+//
+// Text without quotes is clot's own, and there white space counts. A list of nodes with such text in it
+// keeps its lines, where any other gets a line for each node.
+
+/// The macros `clot fmt` lays out.
+pub const FORMATTED: [str; 14] = [
+    "view", "emit", "attributes", "class", "asset", "href", "font", "font_face", "fontsource_font", "fontsource_font_face"
+    "include", "iconify_icon", "module_param", "segment"
+]
+
+/// Lays out the macros in `names` that `source` has.
+pub fn format(source: Source, names: Vec<str>) -> Result<str, Problem> {
+    let b: [u8] = source.text
+    let done: Result<str, Bad> = try formatted(b, names)
+    match done {
+        .Ok(text) => .Ok(text)
+        .Err(bad) => .Err(problem(source.path, b, bad))
+    }
+}
+priv fn formatted(b: [u8], names: Vec<str>) -> str fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    let (i, copied): (u64, u64) = (0, 0)
+    while i < b.len() {
+        if to_lay_out(b, i, names) is .Some((word, bang, open)) {
+            out.push_bytes(b[copied..bang + 1])
+            if b[open] == '{' { out.push_byte(' ') }
+            let s = Sheet { names: names.clone() }
+            lay_macro(mut s, b, word, open)?
+            i = s.p
+            copied = i
+            out.push_str(print(s, column(b, bang) + 2, indentation(b, bang)))
+            continue
+        }
+        i = if is_template(b, i) { skip_template(b, skip_blank(b, i + 5))? } else { skip_token(b, i)? }
+    }
+    out.push_bytes(b[copied..b.len()])
+    let text = std.text.from_utf8_lossy(out.view_of())
+    // Whatever happens, a formatter loses nothing.
+    if lost(b, text) is .Some(at) { fail Bad { at, message: "`clot fmt` can't lay this out without losing something, so the file stays as it is. Often it's a comment in an unusual place" } }
+    text
+}
+
+/// The macro at `i`, if it's one of `names`: its name, its `!` and its bracket.
+priv fn to_lay_out(b: [u8], i: u64, names: Vec<str>) -> Option<(str, u64, u64)> {
+    if !is_word_start(b[i]) { return .None }
+    let .Some((word, _from, bang)) = macro_at(b, i) else { return .None }
+    if !names.contains(word) { return .None }
+    let open = bang + 1
+    while is_space(at(b, open)) { open += 1 }
+    let c = at(b, open)
+    let fits = c == '{' || (word != "view" && word != "emit" && (c == '(' || c == '['))
+    if fits { .Some((word, bang, open)) } else { .None }
+}
+/// Where `before` has something, other than white space and separators, that `after` lacks.
+priv fn lost(before: [u8], after: [u8]) -> Option<u64> {
+    let (i, k): (u64, u64) = (0, 0)
+    while true {
+        while i < before.len() && may_change(before[i]) { i += 1 }
+        while k < after.len() && may_change(after[k]) { k += 1 }
+        if i == before.len() && k == after.len() { return .None }
+        if at(before, i) != at(after, k) { return .Some(i) }
+        i += 1
+        k += 1
+    }
+    .None
+}
+priv fn may_change(c: u8) -> bool { is_space(c) || c == ',' || c == ';' }
+
+/// How many bytes of its line come before `i`.
+priv fn column(b: [u8], i: u64) -> i64 {
+    let from = i
+    while from > 0 && b[from - 1] != '\n' { from -= 1 }
+    (i - from).to_i64()
+}
+/// How far the line that `i` is on is indented.
+priv fn indentation(b: [u8], i: u64) -> i64 {
+    let from = i - column(b, i).to_u64()
+    let k = from
+    while at(b, k) == ' ' || at(b, k) == '\t' { k += 1 }
+    (k - from).to_i64()
+}
+/// Is there nothing but white space in `from..to`?
+priv fn is_empty_space(b: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if !is_space(b[i]) { return false } }
+    true
+}
+
+// Comments. They stay behind or above what they were behind or above.
+
+priv fn lay_comment(mut s: Sheet, b: [u8], k: u64) {
+    let (_f, t) = trimmed(b, k, line_end(b, k))
+    put(mut s, text_of(b, k, t))
+    force(mut s)
+    s.p = line_end(b, k)
+}
+/// A comment that follows on the same line.
+priv fn comment_behind(mut s: Sheet, b: [u8]) {
+    let k = s.p
+    while is_space(at(b, k)) && b[k] != '\n' { k += 1 }
+    if !has(b, k, "//") { return }
+    put(mut s, " ")
+    lay_comment(mut s, b, k)
+}
+/// The comments before what comes next, and one empty line where there were any. `after` says that
+/// something stands before them, and `more` that something follows.
+priv fn comments(mut s: Sheet, b: [u8], after: bool, more: bool) {
+    let seen = false
+    let lines: u64 = 0
+    while true {
+        let (k, ends) = next_after(b, s.p)
+        s.p = k
+        if (after || seen) && ends > 1 { lines += 1 }
+        let here = has(b, k, "//")
+        if here || more { for _ in 0..lines { soft(mut s); put(mut s, " ") } }
+        if !here { return }
+        if after || seen { put(mut s, " ") }
+        lay_comment(mut s, b, k)
+        lines = 1
+        seen = true
+    }
+}
+/// The comments between the last thing in brackets and the closing one.
+priv fn last_comments(mut s: Sheet, b: [u8]) {
+    comment_behind(mut s, b)
+    while true {
+        let (k, ends) = next_after(b, s.p)
+        s.p = k
+        if !has(b, k, "//") { return }
+        force(mut s)
+        soft(mut s)
+        if ends > 1 { soft(mut s) }
+        lay_comment(mut s, b, k)
+    }
+}
+/// What follows the white space at `from`, and how many lines end in between.
+priv fn next_after(b: [u8], from: u64) -> (u64, u64) {
+    let (k, ends): (u64, u64) = (from, 0)
+    while is_space(at(b, k)) { if b[k] == '\n' { ends += 1 }; k += 1 }
+    (k, ends)
+}
+/// From one thing in a list to the next.
+priv fn to_next(mut s: Sheet, b: [u8]) {
+    comment_behind(mut s, b)
+    soft(mut s)
+    put(mut s, " ")
+    comments(mut s, b, true, true)
+}
+/// The same, where the next always gets a line of its own.
+priv fn to_next_line(mut s: Sheet, b: [u8]) {
+    comment_behind(mut s, b)
+    force(mut s)
+    soft(mut s)
+    comments(mut s, b, true, true)
+}
+/// Goes past `c` and the white space before it, if it's there.
+priv fn past(mut s: Sheet, b: [u8], c: u8) {
+    let (k, _ends) = next_after(b, s.p)
+    if at(b, k) == c { s.p = k + 1 }
+}
+/// Into the bracket at `open`, and out of it again.
+priv fn enter(mut s: Sheet, b: [u8], open: u64) {
+    put(mut s, quote_byte(b[open]))
+    open_group(mut s)
+    s.steps += 1
+    soft(mut s)
+    if b[open] == '{' { put(mut s, " ") }
+    s.p = open + 1
+    comments(mut s, b, false, true)
+}
+priv fn leave(mut s: Sheet, b: [u8], open: u64) {
+    last_comments(mut s, b)
+    s.steps -= 1
+    soft(mut s)
+    if b[open] == '{' { put(mut s, " ") }
+    close_group(mut s)
+    put(mut s, quote_byte(closer(b[open])))
+}
+
+// Macros.
+
+/// The brackets of a macro and what is in them. `s.p` ends up after them.
+priv fn lay_macro(mut s: Sheet, b: [u8], word: str, open: u64) fails { Bad } {
+    let end = if word == "view" || word == "emit" { skip_template(b, open)? - 1 } else { skip_group(b, open)? - 1 }
+    if is_empty_space(b, open + 1, end) {
+        put(mut s, "${quote_byte(b[open])}${quote_byte(b[end])}")
+        s.p = end + 1
+        return
+    }
+    let steps = anchor(mut s)
+    enter(mut s, b, open)
+    match word {
+        "view" | "emit" => { let _ = lay_nodes(mut s, b, end, has_text(b, open + 1, end)?)? }
+        "attributes" => lay_attributes(mut s, b, end, false)?
+        "font" => lay_font(mut s, b, end)?
+        "font_face" => lay_descriptors(mut s, b, end)?
+        _ => lay_list(mut s, b, end, word == "class")?
+    }
+    leave(mut s, b, open)
+    release(mut s, steps)
+    s.p = end + 1
+}
+/// Values and `name: value`, with commas. A lone one gets a comma behind it when `always`.
+priv fn lay_list(mut s: Sheet, b: [u8], end: u64, always: bool) fails { Bad } {
+    let count: u64 = 0
+    while s.p < end {
+        let stop = argument_end(b, s.p, end)?
+        let t = code_end(b, s.p, stop)?
+        lay_argument(mut s, b, t)?
+        count += 1
+        past(mut s, b, ',')
+        if skip_blank(b, s.p) >= end { if always || count > 1 { when_broken(mut s, ",") }; return }
+        put(mut s, ",")
+        to_next(mut s, b)
+    }
+}
+/// `name: value`, or just a value.
+priv fn lay_argument(mut s: Sheet, b: [u8], to: u64) fails { Bad } {
+    let k = s.p
+    let e = word_end(b, k)
+    let colon = skip_blank(b, e)
+    if e > k && at(b, colon) == ':' && at(b, colon + 1) != ':' {
+        put(mut s, "${text_of(b, k, e)}: ")
+        lay_code(mut s, b, skip_blank(b, colon + 1), to)?
+    } else { lay_code(mut s, b, k, to)? }
+    s.p = to
+}
+/// `font! { "Inter", @font-face { ... } }`, or with a list of faces.
+priv fn lay_font(mut s: Sheet, b: [u8], end: u64) fails { Bad } {
+    let family = argument_end(b, s.p, end)?
+    let from = s.p
+    let t = code_end(b, from, family)?
+    lay_code(mut s, b, from, t)?
+    s.p = t
+    past(mut s, b, ',')
+    put(mut s, ",")
+    to_next_line(mut s, b)
+    while s.p < end {
+        if at(b, s.p) == '@' {
+            let open = s.p
+            while open < end && b[open] != '{' { open += 1 }
+            if open == end { fail Bad { at: s.p, message: "I expected `@font-face { ... }` here" } }
+            let close = skip_group(b, open)? - 1
+            let (_f, name) = trimmed(b, s.p, open)
+            put(mut s, "${text_of(b, s.p, name)} ")
+            enter(mut s, b, open)
+            lay_descriptors(mut s, b, close)?
+            leave(mut s, b, open)
+            s.p = close + 1
+        } else {
+            let stop = code_end(b, s.p, argument_end(b, s.p, end)?)?
+            let start = s.p
+            lay_code(mut s, b, start, stop)?
+            s.p = stop
+        }
+        past(mut s, b, ',')
+        if skip_blank(b, s.p) >= end { return }
+        to_next_line(mut s, b)
+    }
+}
+/// `src: url("..."); font-weight: 400;`.
+priv fn lay_descriptors(mut s: Sheet, b: [u8], end: u64) fails { Bad } {
+    while s.p < end {
+        let k = s.p
+        let stop = k
+        while stop < end && b[stop] != ';' { stop = if b[stop] == '(' || b[stop] == '[' || b[stop] == '{' { skip_group(b, stop)? } else { skip_token(b, stop)? } }
+        let colon = k
+        while colon < stop && b[colon] != ':' { colon += 1 }
+        let t = code_end(b, k, std.num.min(stop, end))?
+        if colon < t {
+            let (_f, name) = trimmed(b, k, colon)
+            put(mut s, "${text_of(b, k, name)}: ")
+            lay_code(mut s, b, skip_blank(b, colon + 1), t)?
+        } else { lay_code(mut s, b, k, t)? }
+        s.p = t
+        past(mut s, b, ';')
+        if skip_blank(b, s.p) >= end { when_broken(mut s, ";"); return }
+        put(mut s, ";")
+        to_next_line(mut s, b)
+    }
+}
+
+// Blood.
+
+/// The end of the code in `from..to`, without comments and white space behind it.
+priv fn code_end(b: [u8], from: u64, to: u64) -> u64 fails { Bad } {
+    let (k, end) = (from, from)
+    while k < to {
+        if is_space(b[k]) { k += 1; continue }
+        if has(b, k, "//") { k = line_end(b, k); continue }
+        k = if is_template(b, k) { skip_template(b, skip_blank(b, k + 5))? } else if b[k] == '(' || b[k] == '[' || b[k] == '{' { skip_group(b, k)? } else { skip_token(b, k)? }
+        end = k
+    }
+    std.num.min(end, to)
+}
+/// Blood as it's written. Its lines keep their places next to each other, and macros in it are laid out.
+priv fn lay_code(mut s: Sheet, b: [u8], from: u64, to: u64) fails { Bad } {
+    let (start, end) = trimmed(b, from, to)
+    let steps = anchor(mut s)
+    let base = indentation(b, start)
+    let (i, shown) = (start, start)
+    let commented = false
+    while i < end {
+        if b[i] == '\n' {
+            let (_f, t) = trimmed(b, shown, i)
+            if t > shown { exact(mut s, text_of(b, shown, t)) }
+            let (k, ends) = next_after(b, i)
+            code_line(mut s, column(b, k) - base, std.num.min(ends, 2))
+            i = k
+            shown = k
+            continue
+        }
+        if to_lay_out(b, i, s.names) is .Some((word, bang, open)) {
+            exact(mut s, "${text_of(b, shown, bang + 1)}${if b[open] == '{' { " " } else { "" }}")
+            lay_macro(mut s, b, word, open)?
+            i = s.p
+            shown = i
+            commented = false
+            continue
+        }
+        commented = has(b, i, "//")
+        i = if is_template(b, i) { skip_template(b, skip_blank(b, i + 5))? } else { skip_token(b, i)? }
+    }
+    if end > shown { exact(mut s, text_of(b, shown, end)) }
+    // Nothing can follow a comment on its line.
+    if commented { force(mut s) }
+    release(mut s, steps)
+    s.p = to
+}
+/// `(...)` or `$(...)` around Blood, with the bracket at `open`.
+priv fn lay_brackets(mut s: Sheet, b: [u8], open: u64) fails { Bad } {
+    let end = skip_group(b, open)? - 1
+    put(mut s, "(")
+    lay_code(mut s, b, open + 1, end)?
+    put(mut s, ")")
+    s.p = end + 1
+}
+
+// Nodes.
+
+/// Would the node at `k` be text without quotes?
+priv fn starts_text(b: [u8], k: u64) -> bool fails { Bad } {
+    if is_word_start(at(b, k)) && control_open(b, k)? is .Some(_) { return false }
+    is_bare(b, k)
+}
+/// Whether text without quotes is among the nodes from `from` to `limit` or to a closing tag.
+priv fn has_text(b: [u8], from: u64, limit: u64) -> bool fails { Bad } {
+    let k = skip_blank(b, from)
+    while k < limit && !has(b, k, "</") {
+        if starts_text(b, k)? { return true }
+        k = skip_blank(b, node_end(b, k, limit)?)
+    }
+    false
+}
+/// Where the node at `k` ends, if it isn't text without quotes.
+priv fn node_end(b: [u8], k: u64, limit: u64) -> u64 fails { Bad } {
+    let c = b[k]
+    if c == '"' || is_raw_string(b, k) { let (_t, end) = literal(b, k)?; return end }
+    if c == '<' { return element_end(b, k, limit)? }
+    if c == '$' || c == '#' { return skip_group(b, k + 1)? }
+    if c == '(' { return skip_group(b, k)? }
+    if c == '{' { return skip_template(b, k)? }
+    if c == '}' { fail Bad { at: k, message: "this `}` closes nothing" } }
+    if control_open(b, k)? is .Some(_) { return control_end(b, k, limit, true)? }
+    let e = path_end(b, k)
+    if at(b, e) == '(' { skip_template(b, e)? } else { skip_blank(b, e) + 1 }
+}
+/// Where the `if`, `for`, `match` or `let` at `k` ends, with nodes or attributes in it.
+priv fn control_end(b: [u8], k: u64, limit: u64, as_nodes: bool) -> u64 fails { Bad } {
+    if is_the_word(b, k, "let") {
+        let e = binding_end(b, k, limit)?
+        return if at(b, e) == ';' { e + 1 } else { std.num.min(e, limit) }
+    }
+    let from = k
+    while true {
+        let open = if at(b, from) == '{' { from } else { control_open(b, from)? ?? fail Bad { at: from, message: "I expected `{` here" } }
+        let end = if as_nodes { skip_template(b, open)? } else { skip_group(b, open)? }
+        let next = skip_blank(b, end)
+        if !is_the_word(b, k, "if") || open == from || !is_the_word(b, next, "else") { return end }
+        from = skip_blank(b, next + 4)
+    }
+    from
+}
+priv fn element_end(b: [u8], k: u64, limit: u64) -> u64 fails { Bad } {
+    if has(b, k, "<!--") { return comment_end(b, k)? }
+    if at(b, k + 1) == '!' { return std.num.min(upto(b, k, '>'), limit) + 1 }
+    let e = name_end(b, k + 1)?
+    let i = skip_blank(b, e)
+    while i < limit && b[i] != '>' && !has(b, i, "/>") {
+        i = skip_blank(b, if b[i] == ',' { i + 1 } else { attribute_end(b, i, limit)? })
+    }
+    if i >= limit { fail Bad { at: k, message: "this tag is never closed with `>`" } }
+    if b[i] == '/' { return i + 2 }
+    let name = text_of(b, k + 1, e)
+    if one_of(VOID, name) { return i + 1 }
+    i = if (name == "script" || name == "style") && is_raw_body(b, i + 1) { raw_end(b, i + 1, name, k)? } else {
+        let n = skip_blank(b, i + 1)
+        while n < limit && !has(b, n, "</") { n = skip_blank(b, if starts_text(b, n)? { std.num.max(text_end(b, n, limit)?, n + 1) } else { node_end(b, n, limit)? }) }
+        n
+    }
+    if i >= limit { fail Bad { at: k, message: "this `<$name>` is never closed" } }
+    upto(b, name_end(b, i + 2)?, '>') + 1
+}
+priv fn upto(b: [u8], from: u64, c: u8) -> u64 {
+    let k = from
+    while k < b.len() && b[k] != c { k += 1 }
+    k
+}
+/// The end of a tag's name, or of its `(expr)`.
+priv fn name_end(b: [u8], from: u64) -> u64 fails { Bad } {
+    if at(b, from) == '(' { return skip_group(b, from)? }
+    let e = from
+    while is_name_byte(at(b, e)) { e += 1 }
+    e
+}
+
+/// Nodes up to `limit`, or to a closing tag. With `inline` there's text without quotes among them. Returns
+/// whether that comes last.
+priv fn lay_nodes(mut s: Sheet, b: [u8], limit: u64, inline: bool) -> bool fails { Bad } {
+    let count: u64 = 0
+    while s.p < limit && !has(b, s.p, "</") {
+        let text = lay_node(mut s, b, limit)?
+        count += 1
+        let gap = s.p
+        let k = std.num.min(skip_blank(b, gap), limit)
+        if k == limit || has(b, k, "</") {
+            if count > 1 && !inline { force(mut s) }
+            return text
+        }
+        if !inline { to_next(mut s, b); continue }
+        if has_line(b, gap, k) { to_next_line(mut s, b); continue }
+        if text || starts_text(b, k)? { exact(mut s, text_of(b, gap, k)) } else if k > gap { put(mut s, " ") }
+        s.p = k
+    }
+    false
+}
+/// One node. Returns whether it's text without quotes.
+priv fn lay_node(mut s: Sheet, b: [u8], limit: u64) -> bool fails { Bad } {
+    let k = s.p
+    let c = b[k]
+    if starts_text(b, k)? {
+        let e = text_end(b, k, limit)?
+        if e <= k { fail Bad { at: k, message: "I don't know what this is" } }
+        exact(mut s, text_of(b, k, e))
+        s.p = e
+        return true
+    }
+    if c == '"' || is_raw_string(b, k) { let e = node_end(b, k, limit)?; exact(mut s, text_of(b, k, e)); s.p = e }
+    else if c == '<' { lay_element(mut s, b, limit)? }
+    else if c == '$' { put(mut s, "$$"); lay_brackets(mut s, b, k + 1)? }
+    else if c == '(' { lay_brackets(mut s, b, k)? }
+    else if c == '{' { lay_block(mut s, b, true)? }
+    else if c == '#' {
+        // `#[key(item.id)]`, above its loop.
+        let e = skip_group(b, k + 1)?
+        exact(mut s, text_of(b, k, e))
+        s.p = e
+        to_next_line(mut s, b)
+        let _ = lay_node(mut s, b, limit)?
+    }
+    else if control_open(b, k)? is .Some(_) { lay_control(mut s, b, limit, true)? }
+    else {
+        let e = path_end(b, k)
+        if at(b, e) == '(' { lay_component(mut s, b, k, e)? } else {
+            // `break;` or `continue;`
+            put(mut s, "${text_of(b, k, e)};")
+            s.p = skip_blank(b, e) + 1
+        }
+    }
+    false
+}
+priv fn lay_element(mut s: Sheet, b: [u8], limit: u64) fails { Bad } {
+    let k = s.p
+    if at(b, k + 1) == '!' {
+        let e = element_end(b, k, limit)?
+        exact(mut s, text_of(b, k, e))
+        if !has(b, k, "<!--") { force(mut s) }
+        s.p = e
+        return
+    }
+    let e = name_end(b, k + 1)?
+    let name = text_of(b, k + 1, e)
+    open_group(mut s)
+    open_group(mut s)
+    lay_name(mut s, b, "<", k + 1, e)?
+    s.p = e
+    let first = skip_blank(b, e)
+    if first < limit && b[first] != '>' && !has(b, first, "/>") {
+        s.steps += 1
+        soft(mut s)
+        put(mut s, " ")
+        comments(mut s, b, false, true)
+        lay_attributes(mut s, b, limit, true)?
+        s.steps -= 1
+        soft(mut s)
+    }
+    s.p = skip_blank(b, s.p)
+    if has(b, s.p, "/>") {
+        put(mut s, " />")
+        close_group(mut s)
+        close_group(mut s)
+        s.p += 2
+        return
+    }
+    if at(b, s.p) != '>' { fail Bad { at: k, message: "this tag is never closed with `>`" } }
+    put(mut s, ">")
+    close_group(mut s)
+    s.p += 1
+    if !one_of(VOID, name) {
+        if (name == "script" || name == "style") && is_raw_body(b, s.p) {
+            let end = raw_end(b, s.p, name, k)?
+            exact(mut s, text_of(b, s.p, end))
+            s.p = end
+        } else { lay_children(mut s, b, limit)? }
+        if !has(b, s.p, "</") { fail Bad { at: k, message: "this `<$name>` is never closed" } }
+        let close = name_end(b, s.p + 2)?
+        if text_of(b, s.p + 2, close) != name { fail Bad { at: s.p, message: "this should close `<$name>`" } }
+        let from = s.p + 2
+        lay_name(mut s, b, "</", from, close)?
+        put(mut s, ">")
+        s.p = expect(b, close, '>')?
+    }
+    close_group(mut s)
+}
+priv fn lay_name(mut s: Sheet, b: [u8], before: str, from: u64, to: u64) fails { Bad } {
+    put(mut s, before)
+    if b[from] == '(' { lay_brackets(mut s, b, from)? } else { put(mut s, text_of(b, from, to)) }
+}
+/// What is between two tags. White space next to them only counts beside text without quotes, on its line.
+priv fn lay_children(mut s: Sheet, b: [u8], limit: u64) fails { Bad } {
+    let from = s.p
+    let k = skip_blank(b, from)
+    let none = has(b, k, "</")
+    if none && is_empty_space(b, from, k) { s.p = k; return }
+    let inline = has_text(b, from, limit)?
+    s.steps += 1
+    if !none && k > from && !has_line(b, from, k) && starts_text(b, k)? {
+        exact(mut s, text_of(b, from, k))
+        s.p = k
+    } else {
+        soft(mut s)
+        comments(mut s, b, false, !none)
+    }
+    let text = lay_nodes(mut s, b, limit, inline)?
+    let gap = s.p
+    let next = skip_blank(b, gap)
+    let kept = text && next > gap && !has_line(b, gap, next)
+    if kept { exact(mut s, text_of(b, gap, next)); s.p = next } else { last_comments(mut s, b) }
+    s.steps -= 1
+    if !kept { soft(mut s) }
+}
+/// `card(title: "Hi", <p>...</p>)`.
+priv fn lay_component(mut s: Sheet, b: [u8], k: u64, open: u64) fails { Bad } {
+    let end = skip_template(b, open)? - 1
+    open_group(mut s)
+    put(mut s, "${text_of(b, k, open)}(")
+    if !is_empty_space(b, open + 1, end) {
+        s.steps += 1
+        soft(mut s)
+        s.p = open + 1
+        comments(mut s, b, false, true)
+        while s.p < end {
+            let e = word_end(b, s.p)
+            let colon = skip_blank(b, e)
+            if e == s.p || at(b, colon) != ':' || at(b, colon + 1) == ':' { break }
+            let stop = argument_end(b, s.p, end)?
+            let t = code_end(b, s.p, stop)?
+            lay_argument(mut s, b, t)?
+            past(mut s, b, ',')
+            if skip_blank(b, s.p) >= end { break }
+            put(mut s, ",")
+            to_next(mut s, b)
+        }
+        let from = s.p
+        if skip_blank(b, from) < end { let _ = lay_nodes(mut s, b, end, has_text(b, from, end)?)? }
+        last_comments(mut s, b)
+        s.steps -= 1
+        soft(mut s)
+    }
+    put(mut s, ")")
+    close_group(mut s)
+    s.p = end + 1
+}
+
+// Control flow, around nodes or attributes.
+
+priv fn lay_block(mut s: Sheet, b: [u8], as_nodes: bool) fails { Bad } {
+    let open = s.p
+    let end = if as_nodes { skip_template(b, open)? - 1 } else { skip_group(b, open)? - 1 }
+    if is_empty_space(b, open + 1, end) { put(mut s, "{}"); s.p = end + 1; return }
+    put(mut s, "{")
+    s.steps += 1
+    soft(mut s)
+    s.p = open + 1
+    comments(mut s, b, false, skip_blank(b, open + 1) < end)
+    if as_nodes { let _ = lay_nodes(mut s, b, end, has_text(b, open + 1, end)?)? } else { lay_attributes(mut s, b, end, false)? }
+    last_comments(mut s, b)
+    s.steps -= 1
+    force(mut s)
+    soft(mut s)
+    put(mut s, "}")
+    s.p = end + 1
+}
+priv fn lay_control(mut s: Sheet, b: [u8], limit: u64, as_nodes: bool) fails { Bad } {
+    let k = s.p
+    if is_the_word(b, k, "let") {
+        let e = binding_end(b, k, limit)?
+        lay_code(mut s, b, k, std.num.min(e, limit))?
+        if at(b, e) == ';' && e < limit { put(mut s, ";"); s.p = e + 1 } else { force(mut s); s.p = std.num.min(e, limit) }
+        return
+    }
+    if is_the_word(b, k, "match") { return lay_match(mut s, b, limit, as_nodes)? }
+    while true {
+        let from = s.p
+        let open = control_open(b, from)? ?? fail Bad { at: from, message: "this needs a `{`" }
+        lay_code(mut s, b, from, open)?
+        put(mut s, " ")
+        s.p = open
+        lay_block(mut s, b, as_nodes)?
+        let next = skip_blank(b, s.p)
+        if !is_the_word(b, k, "if") || !is_the_word(b, next, "else") { return }
+        put(mut s, " else ")
+        s.p = skip_blank(b, next + 4)
+        if at(b, s.p) == '{' { return lay_block(mut s, b, as_nodes)? }
+    }
+}
+priv fn lay_match(mut s: Sheet, b: [u8], _limit: u64, as_nodes: bool) fails { Bad } {
+    let from = s.p
+    let open = control_open(b, from)? ?? fail Bad { at: from, message: "this `match` needs a `{`" }
+    let end = if as_nodes { skip_template(b, open)? - 1 } else { skip_group(b, open)? - 1 }
+    lay_code(mut s, b, from, open)?
+    put(mut s, " ")
+    if is_empty_space(b, open + 1, end) { put(mut s, "{}"); s.p = end + 1; return }
+    enter(mut s, b, open)
+    while s.p < end {
+        let k = s.p
+        let arrow = k
+        while arrow < end && !has(b, arrow, "=>") {
+            arrow = if b[arrow] == '(' || b[arrow] == '[' || b[arrow] == '{' { skip_group(b, arrow)? } else { skip_token(b, arrow)? }
+        }
+        if arrow >= end { fail Bad { at: k, message: "this arm needs `=>`" } }
+        lay_code(mut s, b, k, arrow)?
+        put(mut s, " => ")
+        s.p = skip_blank(b, arrow + 2)
+        if at(b, s.p) == '{' { lay_block(mut s, b, as_nodes)? } else {
+            if as_nodes && starts_text(b, s.p)? {
+                let (_f, t) = trimmed(b, s.p, std.num.min(line_end(b, s.p), end))
+                if at(b, t - 1) == ',' { t -= 1 }
+                let _ = lay_node(mut s, b, t)?
+            } else if as_nodes { let _ = lay_node(mut s, b, end)? } else { lay_attribute(mut s, b, end)? }
+            put(mut s, ",")
+        }
+        past(mut s, b, ',')
+        if skip_blank(b, s.p) >= end { break }
+        to_next_line(mut s, b)
+    }
+    leave(mut s, b, open)
+    s.p = end + 1
+}
+
+// Attributes.
+
+/// Attributes up to `limit`, or in a tag to its `>`.
+priv fn lay_attributes(mut s: Sheet, b: [u8], limit: u64, in_tag: bool) fails { Bad } {
+    while s.p < limit {
+        if in_tag && (b[s.p] == '>' || has(b, s.p, "/>")) { return }
+        lay_attribute(mut s, b, limit)?
+        past(mut s, b, ',')
+        let k = skip_blank(b, s.p)
+        if k >= limit || (in_tag && (b[k] == '>' || has(b, k, "/>"))) { last_comments(mut s, b); return }
+        to_next(mut s, b)
+    }
+}
+priv fn lay_attribute(mut s: Sheet, b: [u8], limit: u64) fails { Bad } {
+    let k = s.p
+    let c = b[k]
+    if c == '{' { return lay_block(mut s, b, false)? }
+    if is_word_start(c) && control_open(b, k)? is .Some(_) { return lay_control(mut s, b, limit, false)? }
+    let e = attribute_name_end(b, k)?
+    if c == '(' { lay_brackets(mut s, b, k)? } else { put(mut s, text_of(b, k, e)) }
+    s.p = e
+    let next = skip_blank(b, e)
+    if at(b, next) != '=' || (c == '(' && at(b, next + 1) == '=') { return }
+    put(mut s, "=")
+    let v = skip_blank(b, next + 1)
+    if at(b, v) == '$' && at(b, v + 1) == '(' { put(mut s, "$$"); lay_brackets(mut s, b, v + 1)? }
+    else if at(b, v) == '(' { lay_brackets(mut s, b, v)? }
+    else { let end = given_end(b, v, limit)?; exact(mut s, text_of(b, v, end)); s.p = end }
+}
+priv fn attribute_name_end(b: [u8], k: u64) -> u64 fails { Bad } {
+    if b[k] == '(' { return skip_group(b, k)? }
+    let from = if b[k] == '@' || b[k] == ':' { k + 1 } else { k }
+    let e = name_end(b, from)?
+    if e == from { fail Bad { at: k, message: "I expected an attribute here" } }
+    e
+}
+/// Where the attribute at `k` ends.
+priv fn attribute_end(b: [u8], k: u64, limit: u64) -> u64 fails { Bad } {
+    if b[k] == '{' { return skip_group(b, k)? }
+    if is_word_start(b[k]) && control_open(b, k)? is .Some(_) { return control_end(b, k, limit, false)? }
+    let e = attribute_name_end(b, k)?
+    let next = skip_blank(b, e)
+    if at(b, next) == '=' && !(b[k] == '(' && at(b, next + 1) == '=') { given_end(b, skip_blank(b, next + 1), limit)? } else { e }
+}
+priv fn given_end(b: [u8], v: u64, limit: u64) -> u64 fails { Bad } {
+    let c = at(b, v)
+    if c == '$' && at(b, v + 1) == '(' { return skip_group(b, v + 1)? }
+    if c == '(' { return skip_group(b, v)? }
+    if c == '"' || c == '\'' || is_raw_string(b, v) { let (_t, end) = literal(b, v)?; return end }
+    let e = v
+    while e < limit && !is_space(b[e]) && b[e] != '>' && b[e] != ',' { e += 1 }
+    if e == v { fail Bad { at: v, message: "this attribute needs a value" } }
+    e
+}

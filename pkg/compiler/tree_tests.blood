@@ -1,0 +1,73 @@
+namespace clotc
+
+/// The addresses an app of these files serves, in order, or what is wrong with it. `|` ends a line.
+priv fn served_by(files: Vec<(str, str)>) -> str {
+    let all = files.map { f => Source { path: f.0.clone(), text: "namespace ${f.0.replace(".clot", "").replace("/", ".")}\n${f.1.replace("|", "\n")}\n" } }
+    match compile(all) {
+        .Ok(made) => {
+            let found: Vec<str> = []
+            for line in made[made.len() - 1].text.split("\n") {
+                for kind in ["clotweb.Route { pattern: \"", "clotweb.Endpoint { method: "] {
+                    if !line.contains(kind) { continue }
+                    let rest = line.split(kind)[1].clone()
+                    let which: u64 = if kind.contains("Route") { 0 } else { 1 }
+                    found.push(rest.split("\"")[which].clone())
+                }
+            }
+            std.text.join(found, " ")
+        }
+        .Err(problems) => "${problems[0].path}:${problems[0].line} ${problems[0].message}"
+    }
+}
+priv const PAGE: str = "#[page]|fn page() -> View { view! { x } }"
+priv const ROOT: str = "module_router!()|#[page]|fn page() -> View { view! { x } }"
+
+test "a file's place says where its pages are" {
+    assert served_by([("app.clot", ROOT), ("app/about.clot", PAGE), ("app/blog_posts.clot", PAGE), ("app/settings/profile.clot", PAGE), ("app/api/health.clot", "#[route(GET)]|fn health() -> str { \"ok\" }")])
+        == "/ /about /blog-posts /settings/profile /api/health"
+    // One with an address of its own can be anywhere.
+    assert served_by([("app.clot", ROOT), ("app/a.clot", "#[page(\"/elsewhere\")]|fn page() -> View { view! { x } }"), ("other.clot", "#[page(\"/other\")]|fn page() -> View { view! { x } }")]) == "/ /elsewhere /other"
+}
+test "an address can continue that of its file" {
+    assert served_by([("app.clot", "$ROOT|#[page(\"./x\")]|fn x() -> View { view! { x } }"), ("app/settings.clot", "#[page(\"./\")]|fn a() -> View { view! { x } }|#[route(POST \"./export\", with(BodyLimit.max(3)))]|fn b() {}|#[page(\"./export/\")]|fn c() -> View { view! { x } }")])
+        == "/ /x /settings/ /settings/export/ /settings/export"
+}
+test "a file can stand for a part that varies" {
+    assert served_by([
+        ("app.clot", ROOT), ("app/posts/id.clot", "module_param!(post_id)|#[page]|fn post(post_id: u64) -> View { view! { x } }"),
+        ("app/posts/id/edit.clot", "#[page]|fn edit(post_id: u64) -> View { view! { x } }"), ("app/docs/path.clot", "module_param!(*path)|#[page]|fn doc(path: Vec<str>) -> View { view! { x } }"),
+    ]) == "/ /posts/{post_id} /posts/{post_id}/edit /docs/*path"
+}
+test "a group has a layout, but no part in the address" {
+    let files: Vec<(str, str)> = [
+        ("app.clot", ROOT), ("app/_marketing.clot", "#[layout]|fn frame(slot: Slot) -> View { view! { <i>(slot)</i> } }"), ("app/_marketing/pricing.clot", PAGE), ("app/plain.clot", PAGE),
+        ("app/names.clot", "segment!(rename: \"Articles_1\")|$PAGE"), ("app/_internal.clot", "segment!(kind: Static)|$PAGE"), ("app/hidden.clot", "segment!(kind: Group)"), ("app/hidden/deep.clot", PAGE),
+    ]
+    assert served_by(files) == "/ /pricing /plain /Articles_1 /internal /deep"
+    let made = compile(files.map { f => Source { path: f.0.clone(), text: "namespace ${f.0.replace(".clot", "").replace("/", ".")}\n${f.1.replace("|", "\n")}\n" } }).ok() ?? []
+    let app = made[made.len() - 1].text.clone()
+    assert app.contains("1 => { app._marketing.frame(mut clot_o, { mut clot_o => app._marketing.pricing.page(mut clot_o); }); }")
+    assert app.contains("2 => { app.plain.page(mut clot_o); }")
+    // A link goes where the page is served, and a name means the one in the same file first.
+    let (page, _a) = both("module_router!()\n#[page(\"/(auth)/users/{id}\")]\nfn page(id: u64) -> View { view! { <a href=(href!(page, id: 3))>x</a> } }\n")
+    assert page.contains("clotweb.Href.clot_to(\"/users/\").clot_part<u64>(3)") && !page.contains("module_router")
+}
+test "files that don't fit together are explained" {
+    let cases: Vec<(Vec<(str, str)>, str)> = [
+        ([("a.clot", PAGE)], "a.clot:2 a page needs an address"),
+        ([("a.clot", "#[page(\"./x\")]|fn p() -> View { view! { x } }")], "continues that of its file"),
+        ([("a.clot", "#[route(GET)]|fn p() {}")], "give the route its address"),
+        ([("app.clot", ROOT), ("b.clot", "|module_router!()")], "b.clot:3 `app.clot` already has `module_router!()`"),
+        ([("a.clot", "module_param!(id)")], "only works in a file under `module_router!()`"),
+        ([("app.clot", ROOT), ("app/a.clot", "module_param!(id: u64)|$PAGE")], "goes with the page's parameter"),
+        ([("app.clot", ROOT), ("app/a.clot", "module_param!(id)|segment!(kind: Group)")], "a file has one"),
+        ([("app.clot", ROOT), ("app/a.clot", "segment!(kind: Other)")], "`segment!` takes"),
+        ([("app.clot", ROOT), ("app/a.clot", "module_param!(*all)"), ("app/a/b.clot", PAGE)], "nothing can come after `{*all}`"),
+        ([("app.clot", ROOT), ("app/_x/a.clot", PAGE), ("app/a.clot", PAGE)], "already answers GET"),
+    ]
+    for (files, want) in cases {
+        let got = served_by(files)
+        if !got.contains(want) { dbg((want.clone(), got.clone())) }
+        assert got.contains(want)
+    }
+}

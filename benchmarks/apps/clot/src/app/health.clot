@@ -1,0 +1,5 @@
+namespace harbor
+
+/// `GET /health`: the readiness probe.
+#[route(GET)]
+fn health() -> str { "ok" }

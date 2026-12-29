@@ -1,0 +1,61 @@
+namespace mail
+
+/// What takes a mail from here. The app picks one in `main.blood`: [[SmtpTransport]] sends, [[FileTransport]] writes
+/// files while you build the app, and [[MemoryTransport]] keeps the mails for a test. A service of your own can do it
+/// too, such as one that calls the HTTP API of a mail provider.
+pub service Transport {
+    /// Takes the mail, and gives its receipt once it has it.
+    fn send(m: Mail) -> Receipt fails { Error }
+}
+
+/// What a transport gives back for a mail it took.
+@derive(Eq, Show)
+pub struct Receipt { priv id: str }
+pub fn Receipt.new(message_id: str) -> Receipt { Receipt { id: message_id.clone() } }
+/// The id of the mail, or the one the provider gave it.
+pub fn Receipt.message_id(r: Receipt) -> str { r.id.clone() }
+
+/// Sends a mail with the app's transport: `mail.send(welcome(name)?)?`.
+pub fn send(m: Mail) -> Receipt needs { Transport } fails { Error } { Transport.send(m)? }
+
+/// Writes each mail to a file in `folder` instead of sending it: `20260726-143502-1a2b3c4d.eml`, which mail programs
+/// open. The folder is made when the first one is written. As in a mail that is sent, nobody in `bcc` is in it.
+pub layer FileTransport(folder: str): Transport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn send(m: Mail) -> Receipt fails { Error } {
+        let ready = m.clone().stamped()?
+        let name = file_name(std.sys.Clock.wall(), ready.message_id)
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write(std.path.join(folder, name), std.bytes.of_str(ready.formatted()))?
+        } catch { e => fail .NotSent { why: "`$folder/$name` can't be written ($e)", later: false } }
+        Receipt { id: ready.message_id.clone() }
+    }
+}
+priv fn file_name(at: std.time.Timestamp, message_id: str) -> str {
+    let id = ""
+    let b: [u8] = message_id
+    for i in 0..b.len() { if id.len() < 8 && letter_or_digit(b[i]) { id.push(message_id[i..i + 1]) } }
+    "${std.time.format_civil(std.time.at_offset(at, 0), "%Y%m%d-%H%M%S")}-$id.eml"
+}
+
+/// The mails a [[MemoryTransport]] took.
+pub service Sent {
+    /// All of them, the first one first.
+    fn all() -> Vec<Mail>
+    /// Forgets them.
+    fn clear()
+}
+/// Keeps the mails instead of sending them, for tests: after `mail.send(…)`, `mail.Sent.all()` has it.
+pub layer MemoryTransport: Transport, Sent needs { std.sys.Clock, std.sys.Random } {
+    let kept: std.sync.Mutex<Vec<Mail>> = std.sync.Mutex.new(Vec.new<Mail>())
+    defer forget(move kept)
+    fn send(m: Mail) -> Receipt fails { Error } {
+        let ready = m.clone().stamped()?
+        let id = ready.message_id.clone()
+        kept.with { mut all => all.push(move ready) }
+        Receipt { id }
+    }
+    fn all() -> Vec<Mail> { kept.with { all => all.clone() } }
+    fn clear() { kept.with { mut all => all.clear() } }
+}
+priv fn forget(move kept: std.sync.Mutex<Vec<Mail>>) { let _ = std.sync.Mutex.into_inner(move kept) }

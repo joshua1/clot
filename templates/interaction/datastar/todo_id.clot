@@ -1,0 +1,18 @@
+namespace NAME.todos.one
+
+//? module
+// The address of one todo: `/todos/{todo_id}`.
+module_param!(todo_id)
+
+//? end
+PATCH_TODO
+fn toggle(todo_id: i64) -> datastar.PatchElementsNEEDS {
+    LIST.toggle(todo_id)FAIL
+    NAME.todos.patch_todo_list()FAIL
+}
+
+DELETE_TODO
+fn delete(todo_id: i64) -> datastar.PatchElementsNEEDS {
+    LIST.remove(todo_id)FAIL
+    NAME.todos.patch_todo_list()FAIL
+}

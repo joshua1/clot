@@ -1,0 +1,79 @@
+namespace clotcli
+
+/// The files a path finds, with their locales, in an app that has all of these.
+priv fn files_like(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    for f in ["l10n/en.ftl", "l10n/de.ftl", "l10n/de-CH.ftl", "l10n/.ftl", "l10n/.fr.ftl", "l10n/notes.txt", "l10n/it.ftl/x", "deep/de/a.ftl", "deep/de/more/b.ftl", "deep/en/a.ftl", "deep/.git/en/a.ftl", "deep/en/app.en.x.ftl", "../shared/en/c.ftl"] {
+        let full = std.path.normalize(std.path.join("/w/app", f))
+        std.sys.Fs.make_dir_all(std.path.parent(full) ?? "")?
+        std.sys.write_text(full, "a = $f\n")?
+    }
+    let found = messages_for("/w/app", path)?
+    assert found.path == path
+    std.text.join(found.files.map { f => "${f.locale}:${f.path}" }, " ")
+}
+test "a path finds the files of each locale" {
+    for (path, found) in [
+        ("l10n/{locale}.ftl", "de:l10n/de.ftl de-CH:l10n/de-CH.ftl en:l10n/en.ftl"), ("./l10n/{locale}.ftl", "de:l10n/de.ftl de-CH:l10n/de-CH.ftl en:l10n/en.ftl"), ("l10n/.{locale}.ftl", "fr:l10n/.fr.ftl")
+        ("deep/{locale}/*.ftl", "de:deep/de/a.ftl en:deep/en/a.ftl en:deep/en/app.en.x.ftl"), ("deep/{locale}/**/*.ftl", "de:deep/de/a.ftl de:deep/de/more/b.ftl en:deep/en/a.ftl en:deep/en/app.en.x.ftl")
+        ("**/{locale}/**/**/b.ftl", "de:deep/de/more/b.ftl deep:deep/de/more/b.ftl more:deep/de/more/b.ftl"), ("deep/*/app.{locale}.x.ftl", "en:deep/en/app.en.x.ftl"), ("../shared/{locale}/c.ftl", "en:../shared/en/c.ftl")
+        ("/w/shared/{locale}/c.ftl", "en:/w/shared/en/c.ftl"), ("none/{locale}.ftl", ""), ("l10n/{locale}", "en.ftl:l10n/en.ftl")
+    ] {
+        provide { std.sys.MemFs } {
+            let got = files_like(path)?
+            if path == "l10n/{locale}" { assert got.contains(found) && !got.contains("it.ftl") } else { assert got == found }
+        }
+    }
+}
+test "stars stand for any letters" {
+    for (name, like, does) in [
+        ("a.ftl", "*.ftl", true), (".ftl", "*.ftl", false), (".a.ftl", ".*.ftl", true), ("a.ftl", "a.ftl", true), ("b.ftl", "a.ftl", false), ("aba", "a*ba", true), ("aba", "ab*ba", false), ("one.two.three", "*two*", true)
+        ("one.two.three", "o*w*o*e", true), ("one.two.three", "o*w*x*e", false), ("abab", "*ab*ab", true), ("ab", "*ab*ab", false), ("x", "**", true)
+    ] { assert fits(name, like) == does }
+}
+test "a file that isn't text is named" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app/l10n")?
+        std.sys.Fs.write("app/l10n/en.ftl", [255u8, 254].to_vec())?
+        let why = try { let _ = messages_for("app", "l10n/{locale}.ftl")?; "fine" } catch { Trouble { message } => message, _ => ? }
+        assert why == "l10n/en.ftl isn't valid UTF-8 text"
+    }
+}
+
+priv fn spot(path: str, line: u64, column: u64) -> clotc.Spot { clotc.Spot { path: path.clone(), line, column } }
+priv fn a_set(missing: Vec<str>, found: Vec<clotc.Finding>) -> clotc.SetCheck {
+    clotc.SetCheck {
+        at: spot("src/app.clot", 3, 1), path: "./l10n/{locale}.ftl", found: found.clone()
+        coverage: [clotc.Coverage { locale: "de-CH", keys: 5, missing: missing.clone() }, clotc.Coverage { locale: "en", keys: 5, missing: [] }]
+    }
+}
+test "the check reads like Topcoat's" {
+    let plain = Screen { colors: false, moves: false }
+    let bad = a_set(["search.placeholder", "titel"], [
+        clotc.Finding { serious: true, at: spot("src/app.clot", 20, 15), message: "no" }, clotc.Finding { serious: true, at: spot("/shared/en.ftl", 1, 2), message: "neither" }
+        clotc.Finding { serious: false, at: spot("src/l10n/en.ftl", 9, 1), message: "hm" }
+    ])
+    assert checked_text([bad.clone()], ".", plain) == """
+        messages!("./l10n/{locale}.ftl") at src/app.clot:3:1
+          de-CH  3/5  missing: search.placeholder, titel
+          en     5/5
+
+        error: no
+          --> src/app.clot:20:15
+        error: neither
+          --> /shared/en.ftl:1:2
+        warning: hm
+          --> src/l10n/en.ftl:9:1
+
+        2 errors, 1 warning
+
+        """
+    assert checked_text([a_set([], [])], "my/app", plain) == "messages!(\"./l10n/{locale}.ftl\") at my/app/src/app.clot:3:1\n  de-CH  5/5\n  en     5/5\n\n0 errors, 0 warnings\n"
+    assert checked_text([], ".", plain) == "the app has no `messages!`\n"
+    let colored = checked_text([bad.clone()], ".", Screen { colors: true, moves: false })
+    assert colored.contains("\x1b[31m3/5\x1b[0m") && colored.contains("\x1b[32m5/5\x1b[0m") && colored.contains("\x1b[1;31merror\x1b[0m: no")
+    // A build only says that there is something.
+    let hm = a_set([], [clotc.Finding { serious: false, at: spot("src/l10n/en.ftl", 9, 1), message: "hm" }])
+    assert translation_warnings([bad.clone(), hm, a_set([], [])], ".") == [
+        "clot: warning: src/app.clot:3:1 has missing translation keys; run `clot l10n check` for details", "clot: warning: src/app.clot:3:1 has translation problems; run `clot l10n check` for details"
+    ]
+}

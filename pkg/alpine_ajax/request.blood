@@ -1,0 +1,13 @@
+namespace alpine_ajax
+
+/// `true` on every request that Alpine AJAX makes.
+pub const X_ALPINE_REQUEST: str = "x-alpine-request"
+/// The ids of the elements that the answer is for, with spaces in between.
+pub const X_ALPINE_TARGET: str = "x-alpine-target"
+
+/// Is this a request that Alpine AJAX made?
+pub fn ajax_request(req: http.Request) -> bool { req.header(X_ALPINE_REQUEST) == .Some("true") }
+/// The ids of the elements that the answer is for.
+pub fn ajax_targets(req: http.Request) -> Vec<str> { std.text.split_whitespace(req.header(X_ALPINE_TARGET) ?? "") }
+/// Is the answer for the element `id`, among others?
+pub fn ajax_target(req: http.Request, id: str) -> bool { ajax_targets(req).contains(id.clone()) }

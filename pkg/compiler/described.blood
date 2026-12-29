@@ -1,0 +1,189 @@
+namespace clotc
+
+// What pages and layouts say about themselves: `#[page("/about", with(Metadata.new().title("About")))]`.
+// The text in `with(...)` becomes a function of its own, which can use what the page takes from the
+// request. It runs before the page is rendered, as the layout around it writes the `<head>` first.
+
+/// The `with(...)` of a page or layout.
+priv struct Described {
+    priv from: u64
+    priv to: u64
+    /// The parameters it uses, by index.
+    priv takes: Vec<u64>
+    priv fallible: bool
+    /// It makes a whole address of a short one, for which it needs `clotweb.BaseUrl`.
+    priv based: bool
+}
+
+/// The arguments of the `#[page]`, `#[layout]` or `#[layer]` at `i`: the address when it's there, with its quotes, and
+/// where what each `with(...)` holds is.
+priv fn page_head(b: [u8], i: u64, word: str) -> (str, Vec<(u64, u64)>) fails { Bad } {
+    let open = skip_blank(b, skip_blank(b, i + 2) + word.len())
+    let (path, with): (str, Vec<(u64, u64)>) = ("", [])
+    if at(b, open) != '(' { return (path, with) }
+    let end = skip_group(b, open)? - 1
+    let k = skip_blank(b, open + 1)
+    while k < end {
+        let next = k
+        if b[k] == '"' && path.is_empty() && with.is_empty() {
+            next = skip_string(b, k)?
+            path = text_of(b, k, next)
+        } else if is_the_word(b, k, "with") && at(b, k + 4) == '(' {
+            next = skip_group(b, k + 4)?
+            let (f, t) = trimmed(b, k + 5, next - 1)
+            if f >= t { fail Bad { at: k, message: "say what in here, such as `with(Metadata.new().title(\"About\"))`" } }
+            if !is_operation(text_of(b, f, t)) {
+                if word == "layer" { fail Bad { at: k, message: "a layer's `with(...)` takes an `openapi.Operation`" } }
+                with.push((f, t))
+            }
+        } else { fail Bad { at: k, message: "`#[$word]` takes an address in quotes, and `with(${if word == "layer" { "openapi.Operation" } else { "Metadata" }}.new()...)`" } }
+        k = skip_blank(b, next)
+        if k < end && b[k] != ',' { fail Bad { at: k, message: "I expected a comma here" } }
+        if k < end { k = skip_blank(b, k + 1) }
+    }
+    (path, with)
+}
+
+/// Looks at what a `with(...)` holds.
+priv fn described(b: [u8], from: u64, to: u64, params: Vec<Param>) -> Described fails { Bad } {
+    let d = Described { from, to, takes: [], fallible: false, based: false }
+    let i = from
+    let last: u8 = 0
+    while i < to {
+        let e = word_end(b, i)
+        if e == i || is_raw_string(b, i) {
+            if b[i] == '?' { if at(b, i + 1) == '?' { i += 2; continue }; d.fallible = true }
+            // Text can have values in it: `"$name"`.
+            if b[i] == '"' { let end = skip_string(b, i)?; for p in 0..params.len() { if shown_in(text_of(b, i, end), params[p].name) { also_at(mut d.takes, p) } }; i = end; last = '"'; continue }
+            let group = b[i] == '(' || b[i] == '[' || b[i] == '{'
+            if !is_space(b[i]) && b[i] != '\n' { last = b[i] }
+            i = if group { i + 1 } else { skip_token(b, i)? }
+            continue
+        }
+        let word = text_of(b, i, e)
+        if last == '.' { if at(b, e) == '(' && one_of(["canonical", "url", "image", "absolute"], word) { d.based = true } }
+        else {
+            if word == "fail" { d.fallible = true }
+            for p in 0..params.len() { if params[p].name == word { also_at(mut d.takes, p) } }
+        }
+        last = 'a'
+        i = e
+    }
+    d.takes.sort()
+    if !d.takes.is_empty() { d.fallible = true }
+    d
+}
+priv fn also_at(mut all: Vec<u64>, n: u64) { if !all.contains(n) { all.push(n) } }
+/// Does this text have the value of `name` in it?
+priv fn shown_in(text: str, name: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        if text_of(b, i, e) == name && text.contains("$") { return true }
+        i = e
+    }
+    false
+}
+
+priv fn meta_name(s: Sig) -> str { "clot_meta_${s.name}" }
+/// Everything the function for the `with(...)` of `s` needs.
+priv fn meta_needs(s: Sig) -> str {
+    if !(s.meta ?? return s.needs.clone()).based { return s.needs.clone() }
+    if s.needs.is_empty() { "clotweb.BaseUrl" } else if s.needs.contains("clotweb.BaseUrl") { s.needs.clone() } else { "${s.needs}, clotweb.BaseUrl" }
+}
+
+/// Writes that function where the attribute is, so mistakes in it are reported there.
+priv fn meta_function(mut g: Gen, b: [u8], app: App, s: Sig, path: str) fails { Bad } {
+    let .Some(d) = s.meta else { return }
+    g.in_meta = true
+    said_function(mut g, b, app, s, path, d, meta_name(s), "clotweb.Metadata", meta_needs(s))?
+    g.in_meta = false
+}
+/// Writes `name`, which gives what a `with(...)` of `s` holds.
+priv fn said_function(mut g: Gen, b: [u8], app: App, s: Sig, path: str, d: Described, name: str, ty: str, needs: str) fails { Bad } {
+    let some = Sig { params: d.takes.map { i => s.params[i].clone() }, ..s.clone() }
+    let request = ""
+    let opening = ""
+    // Of a value in the address that doesn't fit, nothing can be said. The page fails over it itself, inside its layouts.
+    let (lines, _args) = from_request(app, some, path, if g.in_meta { "clotweb.Metadata.new()" } else { "" })
+    for line in lines.lines() { if !line.trim().is_empty() { opening.push("${line.trim()}; ") } }
+    for i in 0..some.params.len() {
+        let p = some.params[i]
+        if is_request(p.ty) { request.push(", ${p.name}: http.Request") }
+        opening = opening.replace("let clot_a$i:", "let ${p.name}:")
+    }
+    if opening.is_empty() { opening = "let _ = clot_req; " }
+    sync(mut g, d.from)
+    say(mut g, "pub fn $name(clot_req: http.Request$request) -> $ty${if needs.is_empty() { "" } else { " needs { ${one_line(needs)} }" }}${if d.fallible { " fails { ${fails_too(s, "")} }" } else { "" }} { $opening")
+    g.names = []
+    g.p = d.from
+    let _ = code(mut g, b, app, d.to, false)?
+    say(mut g, " } ")
+}
+/// The call of that function.
+priv fn said_call(s: Sig, d: Described, name: str) -> str {
+    let again = for i in d.takes { if is_request(s.params[i].ty) { break true } } else { false }
+    let call = "${space_of(s)}.$name(req${if again { ", req" } else { "" }})"
+    if d.fallible { told(s, true, "$call?") } else { call }
+}
+
+/// The call that has page `d` described before it's rendered: what it says itself, and what the layouts
+/// around it say, from the inside out. Nothing when no part of the page shows any of it.
+priv fn describing(app: App, page: Sig, layouts: Vec<u64>, mut needs: Vec<str>) -> (str, bool) {
+    let calls = page.calls.clone()
+    for l in layouts { also(mut calls, app.sigs[l].calls) }
+    let (levels, fallible): (Vec<str>, bool) = ([], false)
+    if !deep(app, move calls).contains("metadata") { return ("", false) }
+    let all: Vec<Sig> = [page.clone()]
+    for i in 0..layouts.len() { all.push(app.sigs[layouts[layouts.len() - 1 - i]].clone()) }
+    for s in all {
+        let .Some(d) = s.meta else { continue }
+        levels.push(said_call(s, d, meta_name(s)))
+        fallible = fallible || d.fallible
+        add_needs(mut needs, Sig { needs: meta_needs(s), ..s.clone() })
+    }
+    if levels.is_empty() { return ("", false) }
+    ("clotweb.describe(mut clot_o, req, [${std.text.join(levels, ", ")}]); ", fallible)
+}
+
+/// Pages and layouts that say something nobody shows, and shards that ask for it: the browser asks for
+/// those again without the page.
+priv fn meta_problems(app: App) -> Vec<(u64, Bad)> {
+    let found: Vec<(u64, Bad)> = []
+    for s in app.sigs {
+        if s.role is .Shard(_) {
+            if deep(app, s.calls.clone()).contains("metadata") { found.push((s.file, Bad { at: s.at, message: "`${s.name}` shows the page's metadata, but the browser asks for a shard again without its page. Read it in the page, and pass what you need as an argument" })) }
+        }
+        let .Some(d) = s.meta else { continue }
+        let shown = match s.role {
+            .Page(path) => page_shows(app, s, path)
+            .Layout(at) => {
+                let any = false
+                let pages = false
+                for p in app.sigs { if p.role is .Page(path) { if covers(at, path) { pages = true; any = any || page_shows(app, p, path) } } }
+                any || !pages
+            }
+            _ => true
+        }
+        if !shown { found.push((s.file, Bad { at: d.from, message: "nothing shows this. Put `metadata.tags()` in the `<head>` of ${if s.role is .Page(_) { "the page, or of a layout around it" } else { "this layout" }}" })) }
+    }
+    found
+}
+priv fn page_shows(app: App, page: Sig, path: str) -> bool {
+    let calls = page.calls.clone()
+    for s in app.sigs { if s.role is .Layout(at) { if covers(at, path) { also(mut calls, s.calls) } } }
+    deep(app, move calls).contains("metadata")
+}
+
+/// The components that write it out, by the names Topcoat gives them.
+priv fn meta_builtins() -> Vec<Sig> {
+    let all: Vec<Sig> = [Sig { name: "metadata.tags", full: "clotweb.metadata_tags", role: .Component, params: [], needs: "", fails: "", stateful: false, calls: ["metadata"] }]
+    for n in ["charset", "viewport", "title", "description", "canonical", "robots", "theme_color", "open_graph", "twitter"] {
+        let params: Vec<Param> = []
+        if n != "charset" { params.push(Param { name: "metadata", ty: "PageMetadata", kind: .Value, default: .None, mutable: false, at: 0 }) }
+        all.push(Sig { name: "metadata.tag.$n", full: "clotweb.metadata_tag_$n", role: .Component, params, needs: "", fails: "", stateful: false, calls: [] })
+    }
+    all
+}

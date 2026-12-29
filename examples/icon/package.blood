@@ -1,0 +1,9 @@
+/// Topcoat's `icon` example: icons of your own and of the Iconify collection.
+Package {
+    name: "icondemo"
+    entry: "icondemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

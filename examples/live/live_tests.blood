@@ -1,0 +1,20 @@
+namespace livedemo
+
+priv fn seen(path: str) -> str needs { clotweb.Pages, std.sys.Stdio } { clotweb.ask(http.TestReq.get(path)).body_text() ?? "" }
+
+// In a test nothing is sent bit by bit, so a page has what its `live!` shows first.
+test "pages answer with their first `emit!`" {
+    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, std.sys.Clock.Live, clotweb.Topics.Memory, livedemo.Chat.InMemory, livedemo.clotapp.Live } {
+        assert seen("/suspense").contains("<h1>Suspense</h1><p>Loading...</p></body>")
+        assert seen("/progress").contains("<h1>Progress</h1><p>Working... 0%</p></body>")
+        assert seen("/error-handling").contains("<p>Loading...</p>")
+        assert clotweb.ask(http.TestReq.get("/")).header("Location") is .Some("/suspense")
+    }
+}
+test "the chat shows what was said, and asks for a connection" {
+    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, std.sys.Clock.Live, clotweb.Topics.Memory, livedemo.Chat.InMemory, livedemo.clotapp.Live } {
+        assert seen("/chat").contains("<!--::topcoat::connect--><ul></ul>")
+        assert livedemo.chat.send("hi <b>")
+        assert seen("/chat").contains("<ul><li>hi &lt;b&gt;</li></ul>")
+    }
+}

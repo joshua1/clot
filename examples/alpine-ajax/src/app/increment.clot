@@ -1,0 +1,14 @@
+namespace alpinedemo.increment
+
+#[route(POST)]
+fn increment(req: Request) -> Response needs { alpinedemo.Counter } {
+    let count = alpinedemo.Counter.increment()
+
+    // An Alpine AJAX request only receives the targeted element.
+    if alpine_ajax.ajax_request(req) {
+        return clotweb.respond(view! { <span id="count">(count)</span> })
+    }
+
+    // Without JavaScript, use Post/Redirect/Get and render the complete page.
+    clotweb.respond(see_other(href!(alpinedemo.home)))
+}

@@ -1,0 +1,309 @@
+namespace openapi_tests
+
+// Topcoat's tests of the document (topcoat-openapi/src/generate.rs and operation.rs), and schemas compared with those
+// that schemars makes for the same types.
+
+/// An order.
+@derive(std.Json, openapi.JsonSchema)
+priv enum Order { Newest, Oldest }
+@derive(std.Json, openapi.JsonSchema)
+priv enum Doc {
+    /// First.
+    A
+    B
+    C
+}
+/// A payment.
+///
+/// More of it.
+@derive(std.Json, openapi.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum Pay {
+    OpenNow
+    /// Done.
+    PaidAt { at: u64, by: Option<str> }
+}
+@derive(std.Json, openapi.JsonSchema)
+@std.Json(tag: "type")
+priv enum Tagged { One, Two { a: bool } }
+@derive(std.Json, openapi.JsonSchema)
+priv struct Inner { x: i32 }
+@derive(std.Json, openapi.JsonSchema)
+priv struct openapi_tests.other.Inner { y: bool }
+@derive(std.Json, openapi.JsonSchema)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct All {
+    user_id: u8
+    @std.Json(rename: "n")
+    name: Option<str>
+    many: Vec<Inner> = []
+    one: Option<Inner>
+    map: std.Map<str, Inner>
+    any: std.json.Value
+    order: Option<Order>
+    /// The inner.
+    inner: Inner
+    f: f32
+    nn: Option<Vec<u32>>
+    oo: Option<Option<u8>>
+}
+@derive(std.Json, openapi.JsonSchema)
+priv struct Flat {
+    a: u8
+    @std.Json(flatten: true)
+    rest: Inner
+}
+@derive(std.Json, openapi.JsonSchema)
+priv struct Page<T> { items: Vec<T>, next: Option<str> }
+@derive(std.Json, openapi.JsonSchema)
+priv struct Tree { children: Vec<Tree>, name: str = "" }
+@derive(std.Json, openapi.JsonSchema)
+priv struct Empty {}
+@derive(std.Json, openapi.JsonSchema)
+priv struct Def {
+    /// Pages.
+    page: u32 = 5
+    name: str = "x"
+    on: bool = true
+}
+@derive(std.Json, openapi.JsonSchema)
+@std.Json(transparent: true)
+priv struct Name { name: str }
+
+/// JSON with the keys in order.
+priv fn sorted(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { a, b => keys[a].cmp(keys[b]) }
+            let parts: Vec<str> = []
+            for i in order { parts.push("${std.json.encode(keys[i])}:${sorted(values[i])}") }
+            "{${std.text.join(parts, ",")}}"
+        }
+        .List { items } => { let parts: Vec<str> = []; for i in 0..items.len() { parts.push(sorted(items[i])) }; "[${std.text.join(parts, ",")}]" }
+        _ => std.json.encode(v)
+    }
+}
+priv fn canonical(json: str) -> str { sorted(std.json.decode<std.json.Value>(json) ?? .Null) }
+/// The part of a document at `path`, which is written with spaces.
+priv fn at(d: openapi.Document, path: str) -> str {
+    let v = std.json.decode<std.json.Value>(d.to_json()) ?? .Null
+    for name in std.text.split_whitespace(path) {
+        let next: Option<std.json.Value> = .None
+        if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] == name { next = .Some(values[i].clone()) } } }
+        if v is .List { items } { let i = std.num.parse_u64(name) ?? 0; if i < items.len() { next = .Some(items[i].clone()) } }
+        v = match move next { .Some(x) => x, .None => return "nothing" }
+    }
+    sorted(v)
+}
+priv fn api() -> openapi.OpenApi { openapi.OpenApi.new("Test", "1.0.0") }
+/// The document, which has to be possible.
+priv fn made(a: openapi.OpenApi, routes: Vec<openapi.Route>) -> openapi.Document {
+    a.generate(routes) catch { clotweb.Error { message, .. } => { dbg(message); assert false; made(api(), []) } }
+}
+priv fn op() -> openapi.Operation { openapi.Operation.new() }
+priv fn route(method: str, path: str, operations: Vec<openapi.Operation>) -> openapi.Route { openapi.Route { methods: [method.clone()], path: path.clone(), operations: operations.clone() } }
+/// `method path` of each operation.
+priv fn listed(d: openapi.Document) -> Vec<str> {
+    let all: Vec<str> = []
+    let v = std.json.decode<std.json.Value>(d.to_json()) ?? .Null
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == "paths" && values[i] is .Object { keys: paths, values: items } {
+            for j in 0..paths.len() { if items[j] is .Object { keys: methods, .. } { for k in 0..methods.len() { all.push("${methods[k]} ${paths[j]}") } } }
+        } }
+    }
+    all
+}
+
+test "schemas are those of schemars" {
+    let d = made(api(), [route("GET", "/", [op()
+        .response_with<clotweb.Json<Order>>(clotweb.StatusCode { code: 200 }, "")
+        .response_with<clotweb.Json<Doc>>(clotweb.StatusCode { code: 201 }, "")
+        .response_with<clotweb.Json<Pay>>(clotweb.StatusCode { code: 202 }, "")
+        .response_with<clotweb.Json<Tagged>>(clotweb.StatusCode { code: 203 }, "")
+        .response_with<clotweb.Json<All>>(clotweb.StatusCode { code: 204 }, "")
+        .response_with<clotweb.Json<Flat>>(clotweb.StatusCode { code: 205 }, "")
+        .response_with<clotweb.Json<Page<Inner>>>(clotweb.StatusCode { code: 206 }, "")
+        .response_with<clotweb.Json<Page<u8>>>(clotweb.StatusCode { code: 207 }, "")
+        .response_with<clotweb.Json<Empty>>(clotweb.StatusCode { code: 208 }, "")
+        .response_with<clotweb.Json<openapi_tests.other.Inner>>(clotweb.StatusCode { code: 209 }, "")
+        .response_with<clotweb.Json<Def>>(clotweb.StatusCode { code: 210 }, "")
+        .response_with<clotweb.Json<Option<Pay>>>(clotweb.StatusCode { code: 211 }, "")
+        .response_with<clotweb.Json<Vec<Option<Order>>>>(clotweb.StatusCode { code: 212 }, "")
+        .response_with<clotweb.Json<std.Map<str, u8>>>(clotweb.StatusCode { code: 213 }, "")
+        .response_with<clotweb.Json<Name>>(clotweb.StatusCode { code: 214 }, "")
+        .response_with<clotweb.Json<Tree>>(clotweb.StatusCode { code: 215 }, "")])])
+    for (name, json) in [
+        ("Order", r#"{"description":"An order.","enum":["Newest","Oldest"],"type":"string"}"#),
+        ("Doc", r#"{"oneOf":[{"enum":["B","C"],"type":"string"},{"const":"A","description":"First.","type":"string"}]}"#),
+        ("Pay", r#"{"description":"A payment.\n\nMore of it.","oneOf":[{"enum":["open_now"],"type":"string"},{"additionalProperties":false,"description":"Done.","properties":{"paid_at":{"properties":{"at":{"format":"uint64","minimum":0,"type":"integer"},"by":{"type":["string","null"]}},"required":["at"],"type":"object"}},"required":["paid_at"],"type":"object"}]}"#),
+        ("Tagged", r#"{"oneOf":[{"properties":{"type":{"const":"One","type":"string"}},"required":["type"],"type":"object"},{"properties":{"a":{"type":"boolean"},"type":{"const":"Two","type":"string"}},"required":["type","a"],"type":"object"}]}"#),
+        ("All", r##"{"additionalProperties":false,"properties":{"any":true,"f":{"format":"float","type":"number"},"inner":{"$ref":"#/components/schemas/Inner","description":"The inner."},"many":{"items":{"$ref":"#/components/schemas/Inner"},"type":"array"},"map":{"additionalProperties":{"$ref":"#/components/schemas/Inner"},"type":"object"},"n":{"type":["string","null"]},"nn":{"items":{"format":"uint32","minimum":0,"type":"integer"},"type":["array","null"]},"one":{"anyOf":[{"$ref":"#/components/schemas/Inner"},{"type":"null"}]},"oo":{"format":"uint8","maximum":255,"minimum":0,"type":["integer","null"]},"order":{"anyOf":[{"$ref":"#/components/schemas/Order"},{"type":"null"}]},"userId":{"format":"uint8","maximum":255,"minimum":0,"type":"integer"}},"required":["userId","map","any","inner","f"],"type":"object"}"##),
+        ("Flat", r#"{"properties":{"a":{"format":"uint8","maximum":255,"minimum":0,"type":"integer"},"x":{"format":"int32","type":"integer"}},"required":["a","x"],"type":"object"}"#),
+        ("Inner", r#"{"properties":{"x":{"format":"int32","type":"integer"}},"required":["x"],"type":"object"}"#),
+        ("Inner2", r#"{"properties":{"y":{"type":"boolean"}},"required":["y"],"type":"object"}"#),
+        ("Page", r##"{"properties":{"items":{"items":{"$ref":"#/components/schemas/Inner"},"type":"array"},"next":{"type":["string","null"]}},"required":["items"],"type":"object"}"##),
+        ("Page2", r##"{"properties":{"items":{"items":{"format":"uint8","maximum":255,"minimum":0,"type":"integer"},"type":"array"},"next":{"type":["string","null"]}},"required":["items"],"type":"object"}"##),
+        ("Tree", r##"{"properties":{"children":{"items":{"$ref":"#/components/schemas/Tree"},"type":"array"},"name":{"default":"","type":"string"}},"required":["children"],"type":"object"}"##),
+        ("Empty", r#"{"type":"object"}"#),
+        ("Def", r#"{"properties":{"name":{"default":"x","type":"string"},"on":{"default":true,"type":"boolean"},"page":{"default":5,"description":"Pages.","format":"uint32","minimum":0,"type":"integer"}},"type":"object"}"#),
+    ] { assert at(d, "components schemas $name") == canonical(json) }
+    for (status, json) in [
+        ("200", r##"{"$ref":"#/components/schemas/Order"}"##),
+        ("207", r##"{"$ref":"#/components/schemas/Page2"}"##),
+        ("211", r##"{"anyOf":[{"$ref":"#/components/schemas/Pay"},{"type":"null"}]}"##),
+        ("212", r##"{"items":{"anyOf":[{"$ref":"#/components/schemas/Order"},{"type":"null"}]},"type":"array"}"##),
+        ("213", r#"{"additionalProperties":{"format":"uint8","maximum":255,"minimum":0,"type":"integer"},"type":"object"}"#),
+    ] { assert at(d, "paths / get responses $status content application/json schema") == canonical(json) }
+}
+
+/// The JSON that these schemas describe is the JSON that Blood writes.
+test "names in schemas are those in the JSON" {
+    assert std.json.encode<Pay>(.PaidAt { at: 1, by: .None }) == r#"{"paid_at":{"at":1,"by":null}}"#
+    assert std.json.encode<Tagged>(.Two { a: true }) == r#"{"type":"Two","a":true}"#
+    assert std.json.encode(Flat { a: 1, rest: Inner { x: 2 } }) == r#"{"a":1,"x":2}"#
+    assert std.json.encode(Name { name: "x" }) == "\"x\""
+}
+
+@derive(std.Json, openapi.JsonSchema)
+priv struct CreateUser { name: str }
+@derive(std.Json, openapi.JsonSchema)
+priv struct User { id: u64, name: str }
+
+test "only routes with an operation are documented" {
+    let d = made(api(), [route("GET", "/users", [op()]), route("GET", "/internal", [])])
+    assert listed(d) == ["get /users"]
+}
+test "a layer documents the routes it wraps" {
+    let layer = op().tag("api")
+    let d = made(api(), [route("GET", "/api/users", [layer.clone()]), route("POST", "/api/users", [op().tag("write"), layer]), route("GET", "/about", [])])
+    assert listed(d) == ["get /api/users", "post /api/users"]
+    assert at(d, "paths /api/users get tags") == "[\"api\"]"
+    assert at(d, "paths /api/users post tags") == "[\"api\",\"write\"]"
+}
+test "an operation for the whole API documents every route" {
+    let d = made(api().with(op()), [route("GET", "/users", []), route("GET", "/about", [])])
+    assert listed(d) == ["get /about", "get /users"]
+}
+test "a hidden route is left out" {
+    let d = made(api(), [route("GET", "/api/users", [op()]), route("GET", "/api/debug", [op().hidden(true), op()])])
+    assert listed(d) == ["get /api/users"]
+    let d2 = made(api(), [route("GET", "/a", [op(), op().hidden(true)]), route("GET", "/b", [op().hidden(false), op().hidden(true)])])
+    assert listed(d2) == ["get /b"]
+}
+
+test "a route is documented under each of its methods" {
+    let d = made(api(), [openapi.Route { methods: ["GET", "POST"], path: "/form", operations: [op()] }])
+    assert listed(d) == ["get /form", "post /form"]
+}
+test "a route for any method fills the methods that no other route serves" {
+    let d = made(api(), [openapi.Route { methods: [], path: "/hook", operations: [op().summary("any")] }, route("POST", "/hook", [op().summary("post")])])
+    assert at(d, "paths /hook post summary") == "\"post\""
+    assert at(d, "paths /hook get summary") == "\"any\""
+    assert at(d, "paths /hook delete summary") == "\"any\""
+    assert listed(d).len() == 8
+}
+test "a method that a document can't describe is skipped" {
+    let d = made(api(), [route("CONNECT", "/tunnel", [op()]), route("GET", "/users", [op()])])
+    assert listed(d) == ["get /users"]
+}
+
+test "path parameters are documented without being described" {
+    let d = made(api(), [route("GET", "/users/{user_id}/posts/{post_id}", [op()])])
+    assert at(d, "paths /users/{user_id}/posts/{post_id} get parameters") == r#"[{"in":"path","name":"user_id","required":true,"schema":{"type":"string"}},{"in":"path","name":"post_id","required":true,"schema":{"type":"string"}}]"#
+}
+test "a described path parameter keeps its place and gains its details" {
+    let d = made(api(), [route("GET", "/users/{user_id}/posts/{post_id}", [op().parameter(openapi.Parameter.path("post_id").schema<u64>().description("The post."))])])
+    assert at(d, "paths /users/{user_id}/posts/{post_id} get parameters 0 name") == "\"user_id\""
+    assert at(d, "paths /users/{user_id}/posts/{post_id} get parameters 1") == r#"{"description":"The post.","in":"path","name":"post_id","required":true,"schema":{"format":"uint64","minimum":0,"type":"integer"}}"#
+}
+test "the rest of a path is documented like any parameter" {
+    let d = made(api(), [route("GET", "/files/{*rest}", [op()])])
+    assert at(d, "paths /files/{rest} get parameters 0 name") == "\"rest\""
+}
+/// What the server's log says.
+priv fn refusal(a: openapi.OpenApi, routes: Vec<openapi.Route>) -> str {
+    try { let _ = a.generate(routes)?; "nothing" } catch { clotweb.Error { status, .. } => "${status.code}" }
+}
+test "a document of routes that contradict it is refused" {
+    assert refusal(api(), [route("GET", "/users", [op().parameter(openapi.Parameter.path("post_id"))])]) == "500"
+    assert refusal(api(), [route("GET", "/posts", [op().query<Vec<str>>()])]) == "500"
+    assert refusal(api().security_scheme("token", openapi.SecurityScheme.bearer()), [route("GET", "/users", [op().security("tokne")])]) == "500"
+    assert refusal(api(), [route("GET", "/users", [op().operation_id("list")]), route("GET", "/people", [op().operation_id("list")])]) == "500"
+    assert refusal(api(), [route("GET", "/users", [op().operation_id("list")]), route("GET", "/people", [op()])]) == "nothing"
+}
+test "other parameters are optional unless they're required" {
+    let d = made(api(), [route("GET", "/users", [op().parameter(openapi.Parameter.header("x-tenant").required(true)).parameter(openapi.Parameter.query("page"))])])
+    assert at(d, "paths /users get parameters") == r#"[{"in":"header","name":"x-tenant","required":true,"schema":{"type":"string"}},{"in":"query","name":"page","schema":{"type":"string"}}]"#
+}
+
+@derive(std.Json, openapi.JsonSchema)
+priv struct PostsQuery {
+    /// The text to search for.
+    q: str
+    page: Option<u32>
+    order: Option<Order>
+}
+test "the fields of a query struct become query parameters" {
+    let d = made(api(), [route("GET", "/posts", [op().query<PostsQuery>()])])
+    assert at(d, "paths /posts get parameters") == r##"[{"description":"The text to search for.","in":"query","name":"q","required":true,"schema":{"type":"string"}},{"in":"query","name":"page","schema":{"format":"uint32","minimum":0,"type":"integer"}},{"in":"query","name":"order","schema":{"$ref":"#/components/schemas/Order"}}]"##
+}
+test "a described query parameter wins over a field" {
+    let d = made(api(), [route("GET", "/posts", [op().query<PostsQuery>().parameter(openapi.Parameter.query("page").description("Described."))])])
+    assert at(d, "paths /posts get parameters 0") == r#"{"description":"Described.","in":"query","name":"page","schema":{"type":"string"}}"#
+    assert at(d, "paths /posts get parameters 3") == "nothing"
+}
+
+test "request and response bodies refer to their schemas" {
+    let d = made(api(), [route("POST", "/users", [op().request<clotweb.Json<CreateUser>>().response_with<clotweb.Json<User>>(clotweb.StatusCode.CREATED, "The new user.").response(clotweb.StatusCode.CONFLICT, "The name is taken.")])])
+    assert at(d, "paths /users post requestBody") == r##"{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/CreateUser"}}},"required":true}"##
+    assert at(d, "paths /users post responses") == r##"{"201":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/User"}}},"description":"The new user."},"409":{"description":"The name is taken."}}"##
+    assert at(d, "components schemas CreateUser required") == "[\"name\"]"
+}
+test "a type that several bodies use is listed once" {
+    let d = made(api(), [route("GET", "/users/{id}", [op().response_with<clotweb.Json<User>>(clotweb.StatusCode.OK, "The user.")]), route("GET", "/users", [op().response_with<clotweb.Json<Vec<User>>>(clotweb.StatusCode.OK, "All users.")])])
+    assert at(d, "paths /users get responses 200 content application/json schema items") == at(d, "paths /users/{id} get responses 200 content application/json schema")
+    assert !at(d, "components schemas").contains("User2")
+}
+test "an optional body isn't required" {
+    let d = made(api(), [route("POST", "/users", [op().request<Option<clotweb.Form<CreateUser>>>()]), route("POST", "/text", [op().request<str>()])])
+    assert at(d, "paths /users post requestBody") == r##"{"content":{"application/x-www-form-urlencoded":{"schema":{"$ref":"#/components/schemas/CreateUser"}}}}"##
+    assert at(d, "paths /text post requestBody") == r#"{"content":{"text/plain":{"schema":{"type":"string"}}},"required":true}"#
+}
+
+test "an operation lists the ways to authenticate that it accepts" {
+    let layer = op().security("token").security("key")
+    let d = made(api()
+        .security_scheme("token", openapi.SecurityScheme.bearer().bearer_format("JWT").description("Ask us."))
+        .security_scheme("key", openapi.SecurityScheme.api_key_header("x-api-key"))
+        , [route("GET", "/api/users", [layer.clone()]), route("GET", "/api/health", [op().no_security(), layer.clone()]), route("GET", "/api/me", [op().security("key"), layer])])
+    assert at(d, "paths /api/users get security") == r#"[{"token":[]},{"key":[]}]"#
+    // An empty list says that it's public. Without a list the document says nothing.
+    assert at(d, "paths /api/health get security") == "[]"
+    assert at(d, "paths /api/me get security") == r#"[{"key":[]}]"#
+    assert at(d, "components securitySchemes") == r#"{"key":{"in":"header","name":"x-api-key","type":"apiKey"},"token":{"bearerFormat":"JWT","description":"Ask us.","scheme":"bearer","type":"http"}}"#
+}
+
+test "what's closest to a route wins" {
+    let layer = op().summary("Layer").description("From the layer").deprecated(true)
+        .response(clotweb.StatusCode.UNAUTHORIZED, "Not signed in.").response(clotweb.StatusCode.NOT_FOUND, "Layer")
+        .parameter(openapi.Parameter.header("x-tenant").description("Layer")).parameter(openapi.Parameter.query("page"))
+    let own = op().summary("Route").response(clotweb.StatusCode.NOT_FOUND, "Route").response_with<clotweb.Json<str>>(clotweb.StatusCode.OK, "Found.")
+        .parameter(openapi.Parameter.header("x-tenant").description("Route")).parameter(openapi.Parameter.cookie("page"))
+    let d = made(api(), [route("GET", "/", [own, layer])])
+    assert at(d, "paths / get") == r#"{"deprecated":true,"description":"From the layer","parameters":[{"in":"query","name":"page","schema":{"type":"string"}},{"description":"Route","in":"header","name":"x-tenant","schema":{"type":"string"}},{"in":"cookie","name":"page","schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"type":"string"}}},"description":"Found."},"401":{"description":"Not signed in."},"404":{"description":"Route"}},"summary":"Route"}"#
+}
+test "tags add up from the outermost level without repeating" {
+    let d = made(api(), [route("GET", "/", [op().tag("api").tag("admin"), op().tag("users"), op().tag("api")])])
+    assert at(d, "paths / get tags") == r#"["api","users","admin"]"#
+}
+
+test "the settings describe the API" {
+    let a = openapi.OpenApi.new("Acme API", "2.1.0").description("Everything for tea.").server("https://api.example.com").tag("users", "Manage users.")
+    let d = made(a, [])
+    assert d.to_json() == r#"{"openapi":"3.1.0","info":{"title":"Acme API","description":"Everything for tea.","version":"2.1.0"},"servers":[{"url":"https://api.example.com"}],"tags":[{"name":"users","description":"Manage users."}],"paths":{}}"#
+    assert d.to_json_pretty().starts_with("{\n  \"openapi\": \"3.1.0\",")
+    let r = clotweb.respond(d)
+    assert r.header("content-type") == .Some("application/json")
+}

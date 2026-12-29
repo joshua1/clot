@@ -1,0 +1,178 @@
+namespace admin
+
+const LOW_STOCK: u32 = 10
+/// The longest a name can be, in characters.
+const MAX_NAME: u64 = 80
+/// The longest a SKU can be, in characters.
+const MAX_SKU: u64 = 20
+
+@derive(sql.Row, Eq)
+pub struct Product { pub id: u64, pub name: str, pub sku: str, pub price: Money, pub stock: u32 }
+
+pub fn Product.find(id: u64) -> Option<Product> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, sku, price, stock FROM products WHERE id = $id".query_opt<Product>()?
+}
+
+pub fn Product.stock_level(p: Product) -> StockLevel {
+    if p.stock == 0 { .Out } else if p.stock <= LOW_STOCK { .Low } else { .InStock }
+}
+
+/// Checks the submitted fields and saves them. When one is invalid nothing changes, and the errors come back.
+pub fn Product.edit(p: Product, form: ProductForm) -> Option<ProductErrors> needs { sql.Db } fails { sql.Error } {
+    let name = try form.valid_name()
+    let sku = try form.valid_sku()
+    let price = try form.valid_price()
+    let stock = try form.valid_stock()
+
+    if sku is .Ok(code) {
+        let other = sql"SELECT id FROM products WHERE sku = $code".scalar_opt<u64>()?
+        if other is .Some(id) && id != p.id { sku = .Err(.SkuTaken) }
+    }
+
+    if name is .Ok(name) && sku is .Ok(sku) && price is .Ok(price) && stock is .Ok(stock) {
+        let _ = sql"UPDATE products SET name = $name, sku = $sku, price = $price, stock = $stock WHERE id = ${p.id}".exec()?
+        return .None
+    }
+    .Some(ProductErrors { name: name.err(), sku: sku.err(), price: price.err(), stock: stock.err() })
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum StockLevel { InStock, Low, Out }
+pub const STOCK_LEVELS: [StockLevel; 3] = [StockLevel.InStock, StockLevel.Low, StockLevel.Out]
+
+pub fn StockLevel.slug(l: StockLevel) -> str { match l { .InStock => "in-stock", .Low => "low", .Out => "out" } }
+pub fn StockLevel.parse(slug: str) -> Option<StockLevel> {
+    for level in STOCK_LEVELS { if level.slug() == slug { return .Some(level) } }
+    .None
+}
+fn StockLevel.filter(l: StockLevel) -> sql.Query {
+    match l {
+        .InStock => sql"stock > $LOW_STOCK",
+        .Low => sql"stock > 0 AND stock <= $LOW_STOCK",
+        .Out => sql"stock = 0",
+    }
+}
+impl http.ParamValue for StockLevel {
+    fn from_param(value: str) -> Self fails { http.ParamError } { StockLevel.parse(value) ?? fail unknown(value, "a stock level") }
+    fn write_param(value: Self, mut out: str) { out.push(value.slug()) }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum ProductSort { Name, HighestPrice, LowestPrice, LowestStock }
+pub const PRODUCT_SORTS: [ProductSort; 4] = [ProductSort.Name, ProductSort.HighestPrice, ProductSort.LowestPrice, ProductSort.LowestStock]
+
+pub fn ProductSort.slug(s: ProductSort) -> str {
+    match s { .Name => "name", .HighestPrice => "highest-price", .LowestPrice => "lowest-price", .LowestStock => "lowest-stock" }
+}
+pub fn ProductSort.parse(slug: str) -> Option<ProductSort> {
+    for sort in PRODUCT_SORTS { if sort.slug() == slug { return .Some(sort) } }
+    .None
+}
+impl http.ParamValue for ProductSort {
+    fn from_param(value: str) -> Self fails { http.ParamError } { ProductSort.parse(value) ?? fail unknown(value, "an order for products") }
+    fn write_param(value: Self, mut out: str) { out.push(value.slug()) }
+}
+
+/// What a value in the address isn't.
+fn unknown(value: str, expected: str) -> http.ParamError { http.ParamError.InvalidValue { text: value.clone(), expected: expected.clone() } }
+
+@derive(std.Json)
+pub struct ProductSearch {
+    pub stock: Option<StockLevel>,
+    /// Searches names and SKUs. Blank text finds all products.
+    pub text: str,
+}
+
+/// One page of the products that match. Pages count from 1.
+pub fn ProductSearch.page(s: ProductSearch, sort: ProductSort, page: u64, per_page: u64) -> Vec<Product> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    latency()
+    let order = match sort {
+        .Name => sql"name, id",
+        .HighestPrice => sql"price DESC, id",
+        .LowestPrice => sql"price, id",
+        .LowestStock => sql"stock, id",
+    }
+    let skipped = std.num.max(page, 1) - 1
+    sql"SELECT id, name, sku, price, stock FROM products${s.filter()} ORDER BY $order LIMIT $per_page OFFSET ${skipped * per_page}".query_as<Product>()?
+}
+pub fn ProductSearch.count(s: ProductSearch) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM products${s.filter()}".scalar<u64>()?
+}
+fn ProductSearch.filter(s: ProductSearch) -> sql.Query {
+    let parts: Vec<sql.Query> = []
+    if s.stock is .Some(level) { parts.push(level.filter()) }
+    let text = s.text.trim()
+    if !text.is_empty() {
+        let pattern = contains_pattern(text)
+        parts.push(sql"name LIKE $pattern ESCAPE '\\' OR sku LIKE $pattern ESCAPE '\\'")
+    }
+    if parts.is_empty() { sql"" } else { sql" ${sql.where_all(parts)}" }
+}
+
+/// What was typed, before it's checked. It stays text, so that invalid input can be shown again.
+@derive(Eq, std.Json, http.Query)
+pub struct ProductForm { pub name: str, pub sku: str, pub price: str, pub stock: str }
+
+pub fn ProductForm.of(p: Product) -> ProductForm {
+    ProductForm { name: p.name.clone(), sku: p.sku.clone(), price: p.price.decimal(), stock: "${p.stock}" }
+}
+fn ProductForm.valid_name(f: ProductForm) -> str fails { ProductError } {
+    let name = f.name.trim()
+    if name.is_empty() { fail .NameMissing }
+    let length: u64 = 0
+    for _ in name.chars() { length += 1 }
+    if length > MAX_NAME { fail .NameTooLong { max: MAX_NAME } }
+    name
+}
+fn ProductForm.valid_sku(f: ProductForm) -> str fails { ProductError } {
+    let sku = f.sku.trim()
+    if sku.is_empty() { fail .SkuMissing }
+    for i in 0..sku.len() { if !std.text.is_ascii_alnum(sku.byte(i)) && sku.byte(i) != '-' { fail .SkuInvalid } }
+    if sku.len() > MAX_SKU { fail .SkuTooLong { max: MAX_SKU } }
+    std.text.upper(sku)
+}
+fn ProductForm.valid_price(f: ProductForm) -> Money fails { ProductError } {
+    let text = f.price.trim()
+    if text.is_empty() { fail .PriceMissing }
+    let price = Money.parse(text) catch { InvalidMoney => fail .PriceInvalid }
+    if price.cents <= 0 { fail .PriceNotPositive }
+    price
+}
+fn ProductForm.valid_stock(f: ProductForm) -> u32 fails { ProductError } {
+    let text = f.stock.trim()
+    if text.is_empty() { fail .StockMissing }
+    let n = std.num.parse_u64(text) catch { _ => fail .StockInvalid }
+    if n > std.u32.MAX.to_u64() { fail .StockInvalid }
+    n.to_u32()
+}
+
+/// Why a field of a [[ProductForm]] is invalid.
+@derive(Copy, Eq, std.Json)
+pub enum ProductError {
+    NameMissing,
+    /// The name has more than `max` characters.
+    NameTooLong { max: u64 },
+    SkuMissing,
+    /// The SKU has something else in it than letters, digits and hyphens.
+    SkuInvalid,
+    /// The SKU has more than `max` characters.
+    SkuTooLong { max: u64 },
+    /// Another product already has this SKU.
+    SkuTaken,
+    PriceMissing,
+    PriceNotPositive,
+    /// The price isn't an amount in dollars.
+    PriceInvalid,
+    StockMissing,
+    /// The stock isn't a whole number of 0 or more.
+    StockInvalid,
+}
+
+/// What is wrong with a [[ProductForm]]. `None` means that field is fine.
+@derive(Copy, Eq, std.Json)
+pub struct ProductErrors {
+    pub name: Option<ProductError> = .None,
+    pub sku: Option<ProductError> = .None,
+    pub price: Option<ProductError> = .None,
+    pub stock: Option<ProductError> = .None,
+}

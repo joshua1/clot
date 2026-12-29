@@ -1,0 +1,108 @@
+namespace clotc
+
+// `href!(post, post_id: 42)`: the address of a page or route, by the name of its function. The address is
+// looked up here, so a link to something that moved follows it, and one to something that's gone or that
+// lacks a part of its address doesn't compile.
+
+/// A piece of an address: text as it is, `{name}` or `{*name}`.
+priv struct Piece { priv text: str, priv part: bool = false, priv rest: bool = false }
+
+/// `/posts/{id}/edit` as `/posts/`, `{id}` and `/edit`.
+priv fn pieces_of(whole: str) -> Vec<Piece> {
+    let path = served(whole)
+    let b: [u8] = path
+    let all: Vec<Piece> = []
+    let from: u64 = 0
+    while from < b.len() {
+        let open = std.bytes.find_byte(b, from, b.len(), '{')
+        if open > from { all.push(Piece { text: text_of(b, from, open) }) }
+        if open == b.len() { break }
+        let close = std.bytes.find_byte(b, open, b.len(), '}')
+        let rest = at(b, open + 1) == '*'
+        all.push(Piece { text: text_of(b, open + if rest { 2 } else { 1 }, close), part: true, rest })
+        from = close + 1
+    }
+    all
+}
+
+/// Where the page or route `name` answers, and what it takes. One in the same namespace, `space`, goes first.
+priv fn address_of(app: App, space: str, name: str, place: u64) -> (str, Vec<Param>) fails { Bad } {
+    let found: Vec<(str, str, Vec<Param>)> = []
+    let other = false
+    for s in app.sigs {
+        if s.name != name && s.full != name && !s.full.ends_with(".$name") { continue }
+        if s.role is .Page(path) { if !s.any { found.push((s.full.clone(), path.clone(), s.params.clone())) } } else { other = true }
+    }
+    for r in app.routes { if r.sig.name == name || r.sig.full == name || r.sig.full.ends_with(".$name") { found.push((r.sig.full.clone(), r.path.clone(), r.sig.params.clone())) } }
+    for (full, path, params) in found { if full == name || full == "$space.$name" || found.len() == 1 { return (path.clone(), params.clone()) } }
+    if found.len() > 1 { fail Bad { at: place, message: "more than one page or route is called `$name`: write `${found[0].0}` or `${found[1].0}`" } }
+    if other { fail Bad { at: place, message: "`$name` has no address of its own. `href!` takes the name of a page or route" } }
+    fail Bad { at: place, message: "there is no page or route called `$name`. Write the address of another website as plain text" }
+}
+
+/// Types that mean the same everywhere. A part of one of these is checked against the page it's for.
+priv const PLAIN: [str; 10] = ["str", "bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"]
+
+/// `href!(...)`, with `open` and `end` at its brackets.
+priv fn href_value(mut g: Gen, b: [u8], app: App, open: u64, end: u64) -> bool fails { Bad } {
+    let from = skip_blank(b, open + 1)
+    let k = from
+    let params: Vec<Param> = []
+    let (name, path) = if at(b, from) == '"' {
+        let (text, e) = literal(b, from)?
+        if !text.starts_with("/") { fail Bad { at: from, message: "an address in this app starts with `/`. Write the address of another website as plain text" } }
+        k = e
+        (text.clone(), text)
+    } else {
+        k = word_end(b, from)
+        while k > from && at(b, k) == '.' && word_end(b, k + 1) > k + 1 { k = word_end(b, k + 1) }
+        let name = text_of(b, from, k)
+        if name.is_empty() { fail Bad { at: from, message: "`href!` starts with a page or route: `href!(home)`, or `href!(post, post_id: 42)` when its address has parts" } }
+        let (path, takes) = address_of(app, namespace_of(b), name, from)?
+        params = takes
+        (name, path)
+    }
+    let pieces = pieces_of(path)
+    let given: Vec<Option<str>> = []
+    for _p in pieces { given.push(.None) }
+    let can_fail = false
+    k = skip_blank(b, k)
+    while k < end {
+        if b[k] != ',' { fail Bad { at: k, message: "there should be a comma here" } }
+        k = skip_blank(b, k + 1)
+        if k >= end { break }
+        let e = word_end(b, k)
+        let colon = skip_blank(b, e)
+        if e == k || at(b, colon) != ':' { fail Bad { at: k, message: "give each part by its name, as in `href!(post, post_id: 42)`" } }
+        let part = text_of(b, k, e)
+        let which: Option<u64> = .None
+        for i in 0..pieces.len() { if pieces[i].part && pieces[i].text == part { which = .Some(i) } }
+        let i = which ?? fail Bad { at: k, message: "the address `$path` has no part called `$part`. ${part_names(pieces)}" }
+        if given[i].is_some() { fail Bad { at: k, message: "`$part` is given twice" } }
+        let v = skip_blank(b, colon + 1)
+        let stop = argument_end(b, v, end)?
+        let (_v, t) = trimmed(b, v, stop)
+        g.p = v
+        let (text, f) = aside(mut g, { mut g => code(mut g, b, app, t, false)? })?
+        given[i] = .Some(text)
+        can_fail = can_fail || f
+        k = skip_blank(b, stop)
+    }
+    say(mut g, "clotweb.Href.clot_to(")
+    // The first call takes the text the address starts with, which is at least a `/`.
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        if !p.part { say(mut g, if i == 0 { "${quoted(p.text)})" } else { ".clot_then(${quoted(p.text)})" }); continue }
+        let .Some(value) = given[i] else { fail Bad { at: from, message: "`$name` is at `$path`, so it needs `${p.text}`: `href!($name, ${p.text}: ...)`" } }
+        let ty = for q in params { if q.name == p.text && one_of(PLAIN, q.ty) { break "<${q.ty}>" } } else { "" }
+        say(mut g, if p.rest { ".clot_rest($value)" } else { ".clot_part$ty($value)" })
+    }
+    sync(mut g, end)
+    g.p = end + 1
+    can_fail
+}
+priv fn part_names(pieces: Vec<Piece>) -> str {
+    let names: Vec<str> = []
+    for p in pieces { if p.part { names.push("`${p.text}`") } }
+    if names.is_empty() { "It has none" } else { "It has ${std.text.join(names, " and ")}" }
+}

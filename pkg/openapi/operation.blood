@@ -1,0 +1,182 @@
+namespace openapi
+
+// What a route says about itself: `#[route(GET, with(openapi.Operation.new().summary("List the users")))]`.
+
+/// A schema with the types it refers to.
+priv struct Described { priv schema: Schema, priv defs: Vec<Definition> }
+priv struct ContentType { priv media: str, priv required: bool, priv body: Described }
+
+/// A request or response body that a document can describe. Write it for your own extractors and answers:
+///
+///     impl openapi.Content for Csv {
+///         fn media_type() -> str { "text/csv" }
+///         fn required() -> bool { true }
+///         fn schema(mut g: openapi.SchemaGenerator) -> openapi.Schema { openapi.Schema.of_type("string") }
+///     }
+pub trait Content {
+    /// Such as `application/json`.
+    fn media_type() -> str
+    /// Whether a request has to have this body.
+    fn required() -> bool
+    /// The schema of the payload. [[SchemaGenerator.subschema_for]] gives that of a type.
+    fn schema(mut g: SchemaGenerator) -> Schema
+}
+impl<T: JsonSchema> Content for clotweb.Json<T> {
+    fn media_type() -> str { "application/json" }
+    fn required() -> bool { true }
+    fn schema(mut g: SchemaGenerator) -> Schema { g.subschema_for<T>() }
+}
+impl<T: JsonSchema> Content for clotweb.Form<T> {
+    fn media_type() -> str { "application/x-www-form-urlencoded" }
+    fn required() -> bool { true }
+    fn schema(mut g: SchemaGenerator) -> Schema { g.subschema_for<T>() }
+}
+impl Content for str {
+    fn media_type() -> str { "text/plain" }
+    fn required() -> bool { true }
+    fn schema(mut g: SchemaGenerator) -> Schema { g.subschema_for<str>() }
+}
+/// A body that a request can leave out.
+impl<T: Content> Content for Option<T> {
+    fn media_type() -> str { T.media_type() }
+    fn required() -> bool { false }
+    fn schema(mut g: SchemaGenerator) -> Schema { T.schema(mut g) }
+}
+priv fn content_of<T: Content>() -> ContentType {
+    let g = SchemaGenerator {}
+    let schema = T.schema(mut g)
+    ContentType { media: T.media_type(), required: T.required(), body: Described { schema, defs: g.defs } }
+}
+
+@derive(Copy, Eq)
+priv enum Place { Path, Query, Header, Cookie }
+priv fn place_word(p: Place) -> str { match p { .Path => "path", .Query => "query", .Header => "header", .Cookie => "cookie" } }
+
+/// One value of a request: `openapi.Parameter.path("user_id").schema<u64>().description("The ID of the user.")`. Without
+/// a schema it's text. The parameters of a route's path are in the document without this too.
+pub struct Parameter { priv place: Place, priv name: str, priv about: str = "", priv needed: bool = false, priv body: Option<Described> = .None }
+priv fn Parameter.at(place: Place, name: str) -> Parameter { Parameter { place, name: name.clone() } }
+/// The part `{name}` of the path. It's always required.
+pub fn Parameter.path(name: str) -> Parameter { Parameter.at(.Path, name) }
+/// A name in the query string.
+pub fn Parameter.query(name: str) -> Parameter { Parameter.at(.Query, name) }
+pub fn Parameter.header(name: str) -> Parameter { Parameter.at(.Header, name) }
+pub fn Parameter.cookie(name: str) -> Parameter { Parameter.at(.Cookie, name) }
+/// What it's for.
+pub fn Parameter.description(move p: Parameter, text: str) -> Parameter { p.about = text.clone(); p }
+/// Whether a request has to have it.
+pub fn Parameter.required(move p: Parameter, yes: bool) -> Parameter { p.needed = yes; p }
+/// The type of its value.
+pub fn Parameter.schema<T: JsonSchema>(move p: Parameter) -> Parameter {
+    let g = SchemaGenerator {}
+    let schema = g.subschema_for<T>()
+    p.body = .Some(Described { schema, defs: g.defs })
+    p
+}
+/// Whether both describe the same value of a request.
+pub fn Parameter.same_as(p: Parameter, other: Parameter) -> bool { p.place == other.place && p.name == other.name }
+
+priv struct QueryType { priv name: str, priv body: Described }
+priv struct ResponseType { priv status: u16, priv about: str, priv content: Option<ContentType> }
+
+/// What a document says about a route. Give it to a route, or to a layer or layout for all the routes inside it: a route
+/// has what they say too, except where it says something else itself.
+pub struct Operation {
+    priv title: Option<str> = .None
+    priv about: Option<str> = .None
+    priv id: Option<str> = .None
+    priv old: Option<bool> = .None
+    priv out: Option<bool> = .None
+    priv tags: Vec<str> = []
+    priv parameters: Vec<Parameter> = []
+    priv queries: Vec<QueryType> = []
+    priv body: Option<ContentType> = .None
+    priv responses: Vec<ResponseType> = []
+    priv schemes: Option<Vec<str>> = .None
+}
+/// A route with this alone is in the document too.
+pub fn Operation.new() -> Operation { Operation {} }
+/// A few words, such as "List the users".
+pub fn Operation.summary(move o: Operation, text: str) -> Operation { o.title = .Some(text.clone()); o }
+/// The long explanation. It can be Markdown.
+pub fn Operation.description(move o: Operation, text: str) -> Operation { o.about = .Some(text.clone()); o }
+/// The name that generated clients call it by. No two routes can have the same.
+pub fn Operation.operation_id(move o: Operation, id: str) -> Operation { o.id = .Some(id.clone()); o }
+/// Whether clients should stop using it.
+pub fn Operation.deprecated(move o: Operation, yes: bool) -> Operation { o.old = .Some(yes); o }
+/// Leaves the route out of the document. Inside a hidden layer, `hidden(false)` shows a route again.
+pub fn Operation.hidden(move o: Operation, yes: bool) -> Operation { o.out = .Some(yes); o }
+/// Puts it in a group. The tags of layers come first.
+pub fn Operation.tag(move o: Operation, tag: str) -> Operation { if !o.tags.contains(tag) { o.tags.push(tag.clone()) }; o }
+/// Describes a parameter. It replaces the one with the same name in the same place.
+pub fn Operation.parameter(move o: Operation, p: Parameter) -> Operation {
+    o.parameters = o.parameters.filter { q => !q.same_as(p) }
+    o.parameters.push(p.clone())
+    o
+}
+/// Describes each field of the struct `T` as a parameter in the query string.
+pub fn Operation.query<T: JsonSchema>(move o: Operation) -> Operation {
+    let g = SchemaGenerator {}
+    let schema = T.json_schema(mut g)
+    let id = T.schema_id()
+    o.queries.push(QueryType { name: if id.is_empty() { std.json.encode(schema.value()) } else { id }, body: Described { schema, defs: g.defs } })
+    o
+}
+/// The body that a request has, such as `openapi.Operation.new().request<Json<CreateUser>>()`.
+pub fn Operation.request<T: Content>(move o: Operation) -> Operation { o.body = .Some(content_of<T>()); o }
+/// An answer without a body, or with one that needs no description.
+pub fn Operation.response(move o: Operation, status: clotweb.StatusCode, text: str) -> Operation { o.answers(ResponseType { status: status.code, about: text.clone(), content: .None }); o }
+/// An answer with the body `T`.
+pub fn Operation.response_with<T: Content>(move o: Operation, status: clotweb.StatusCode, text: str) -> Operation {
+    o.answers(ResponseType { status: status.code, about: text.clone(), content: .Some(content_of<T>()) })
+    o
+}
+/// Asks for a way to authenticate that [[OpenApi.security_scheme]] describes. With several, a client chooses one.
+pub fn Operation.security(move o: Operation, scheme: str) -> Operation {
+    let all = o.schemes ?? []
+    all.push(scheme.clone())
+    o.schemes = .Some(all)
+    o
+}
+/// Needs no authentication, though a layer around it says so.
+pub fn Operation.no_security(move o: Operation) -> Operation { o.schemes = .Some([]); o }
+
+/// Answers are kept by status.
+priv fn Operation.answers(mut o: Operation, move r: ResponseType) {
+    let all: Vec<ResponseType> = []
+    let status = r.status
+    let placed = false
+    for other in o.responses {
+        if !placed && other.status >= status { all.push(r.clone()); placed = true }
+        if other.status != status { all.push(other.clone()) }
+    }
+    if !placed { all.push(r) }
+    o.responses = all
+}
+/// What a route says, with what the levels around it say, the innermost first.
+priv fn combined(levels: Vec<Operation>) -> Option<Operation> {
+    if levels.is_empty() { return .None }
+    let o = levels[0].clone()
+    for i in 1..levels.len() { o.inherit(levels[i]) }
+    .Some(o)
+}
+priv fn Operation.inherit(mut o: Operation, outer: Operation) {
+    if o.title is .None { o.title = outer.title.clone() }
+    if o.about is .None { o.about = outer.about.clone() }
+    if o.id is .None { o.id = outer.id.clone() }
+    if o.old is .None { o.old = outer.old }
+    if o.out is .None { o.out = outer.out }
+    if o.body is .None { o.body = outer.body.clone() }
+    if o.schemes is .None { o.schemes = outer.schemes.clone() }
+    let tags = outer.tags.clone()
+    for t in o.tags { if !tags.contains(t) { tags.push(t.clone()) } }
+    o.tags = tags
+    let own = o.parameters.clone()
+    let parameters = outer.parameters.filter { p => !own.any { q => q.same_as(p) } }
+    for p in own { parameters.push(p.clone()) }
+    o.parameters = parameters
+    let queries = outer.queries.clone()
+    for q in o.queries { queries.push(q.clone()) }
+    o.queries = queries
+    for r in outer.responses { if !o.responses.any({ s => s.status == r.status }) { o.answers(r.clone()) } }
+}

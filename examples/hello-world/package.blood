@@ -1,0 +1,9 @@
+/// Topcoat's `hello-world` example: the smallest app, with a page and a component.
+Package {
+    name: "hello"
+    entry: "hello.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

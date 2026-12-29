@@ -1,0 +1,142 @@
+namespace mail
+
+/// A mail that is ready to send. [[Mail.builder]] makes one.
+pub struct Mail {
+    priv from: Mailbox
+    priv to: Vec<Mailbox>
+    priv cc: Vec<Mailbox>
+    priv bcc: Vec<Mailbox>
+    priv reply_to: Vec<Mailbox>
+    priv subject: str
+    priv html: Option<str>
+    priv text: Option<str>
+    priv attachments: Vec<Attachment>
+    priv in_reply_to: str
+    priv references: str
+    priv headers: Vec<(str, str)>
+    priv date: Option<std.time.Timestamp>
+    priv message_id: str
+}
+pub fn Mail.builder() -> Builder { Builder {} }
+pub fn Mail.from(m: Mail) -> Mailbox { m.from.clone() }
+pub fn Mail.to(m: Mail) -> Vec<Mailbox> { m.to.clone() }
+pub fn Mail.cc(m: Mail) -> Vec<Mailbox> { m.cc.clone() }
+/// Who gets it without the others seeing.
+pub fn Mail.bcc(m: Mail) -> Vec<Mailbox> { m.bcc.clone() }
+pub fn Mail.reply_to(m: Mail) -> Vec<Mailbox> { m.reply_to.clone() }
+pub fn Mail.subject(m: Mail) -> str { m.subject.clone() }
+pub fn Mail.html(m: Mail) -> Option<str> { m.html.clone() }
+/// The plain text: your own, or what was made of the HTML.
+pub fn Mail.text(m: Mail) -> Option<str> { m.text.clone() }
+pub fn Mail.attachments(m: Mail) -> Vec<Attachment> { m.attachments.clone() }
+pub fn Mail.in_reply_to(m: Mail) -> Option<str> { if m.in_reply_to.is_empty() { .None } else { .Some(m.in_reply_to.clone()) } }
+pub fn Mail.references(m: Mail) -> Option<str> { if m.references.is_empty() { .None } else { .Some(m.references.clone()) } }
+pub fn Mail.headers(m: Mail) -> Vec<(str, str)> { m.headers.clone() }
+/// When it was written. A mail without a date of its own gets one when it's sent.
+pub fn Mail.date(m: Mail) -> Option<std.time.Timestamp> { m.date }
+/// Its id, such as `<1a2b@example.com>`. A mail without one of its own gets one when it's sent.
+pub fn Mail.message_id(m: Mail) -> Option<str> { if m.message_id.is_empty() { .None } else { .Some(m.message_id.clone()) } }
+/// Everyone it goes to, each once.
+pub fn Mail.recipients(m: Mail) -> Vec<str> {
+    let all: Vec<str> = []
+    let known: Vec<str> = []
+    for some in [m.to.clone(), m.cc.clone(), m.bcc.clone()] {
+        for box in some {
+            let low = std.text.ascii_lower_str(box.email)
+            if !known.contains(low) { known.push(low); all.push(wire_address(box)) }
+        }
+    }
+    all
+}
+/// An address as servers know it.
+priv fn wire_address(box: Mailbox) -> str {
+    let i = box.email.rfind("@") ?? 0
+    "${box.email[0..i]}@${wire_domain(box.domain()) ?? ""}"
+}
+/// Gives a mail the date and the id that it lacks. The transports of this package do it. One of your own does it first,
+/// before it uses [[Mail.formatted]].
+pub fn Mail.stamped(move m: Mail) -> Mail needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    if m.date is .None { m.date = .Some(std.sys.Clock.wall()) }
+    if m.message_id.is_empty() {
+        let id = "<"
+        let bytes = std.sys.Random.bytes(16) catch { _ => fail .NotSent { why: "the system gave no random bytes for its id", later: true } }
+        std.enc.push_hex(mut id, bytes, 16)
+        m.message_id = "$id@${wire_domain(m.from.domain()) ?? "localhost"}>"
+    }
+    m
+}
+
+priv enum TextBody { FromHtml, Without, Own(str) }
+
+/// Puts a mail together:
+///
+///     mail.Mail.builder()
+///         .from(mail.Mailbox.named("Topcoat", "welcome@example.com")?)
+///         .to([mail.Mailbox.new("ada@example.com")?])
+///         .subject("Welcome, Ada!")
+///         .html(view! { <h1>"Welcome!"</h1> })
+///         .build()?
+pub struct Builder {
+    priv from: Option<Mailbox> = .None
+    priv to: Vec<Mailbox> = []
+    priv cc: Vec<Mailbox> = []
+    priv bcc: Vec<Mailbox> = []
+    priv reply_to: Vec<Mailbox> = []
+    priv subject: str = ""
+    priv html: Option<str> = .None
+    priv streams: bool = false
+    priv text: TextBody = .FromHtml
+    priv attachments: Vec<Attachment> = []
+    priv in_reply_to: str = ""
+    priv references: str = ""
+    priv headers: Vec<(str, str)> = []
+    priv date: Option<std.time.Timestamp> = .None
+    priv message_id: str = ""
+}
+/// Who it's from. It's needed.
+pub fn Builder.from(move b: Builder, from: Mailbox) -> Builder { b.from = .Some(from.clone()); b }
+/// Adds recipients.
+pub fn Builder.to(move b: Builder, more: Vec<Mailbox>) -> Builder { for m in more { b.to.push(m.clone()) }; b }
+/// Adds people who get a copy.
+pub fn Builder.cc(move b: Builder, more: Vec<Mailbox>) -> Builder { for m in more { b.cc.push(m.clone()) }; b }
+/// Adds people who get a copy without the others seeing it.
+pub fn Builder.bcc(move b: Builder, more: Vec<Mailbox>) -> Builder { for m in more { b.bcc.push(m.clone()) }; b }
+/// Adds addresses that answers go to.
+pub fn Builder.reply_to(move b: Builder, more: Vec<Mailbox>) -> Builder { for m in more { b.reply_to.push(m.clone()) }; b }
+pub fn Builder.subject(move b: Builder, subject: str) -> Builder { b.subject = subject.clone(); b }
+/// The HTML: a view. Nothing in it can come later, as with `suspense`.
+pub fn Builder.html(move b: Builder, view: clotweb.View) -> Builder { b.html = .Some(view.html.clone()); b.streams = !view.jobs.is_empty(); b }
+/// Your own words for the plain text, which otherwise is made of the HTML.
+pub fn Builder.text(move b: Builder, text: str) -> Builder { b.text = .Own(text.clone()); b }
+/// Sends the HTML without any plain text.
+pub fn Builder.without_text(move b: Builder) -> Builder { b.text = .Without; b }
+pub fn Builder.attachments(move b: Builder, more: Vec<Attachment>) -> Builder { for a in more { b.attachments.push(a.clone()) }; b }
+/// Adds headers of your own, such as `("List-Unsubscribe", "<mailto:stop@example.com>")`.
+pub fn Builder.headers(move b: Builder, more: Vec<(str, str)>) -> Builder { for (name, value) in more { b.headers.push((name.clone(), value.clone())) }; b }
+/// The id of the mail that this one answers.
+pub fn Builder.in_reply_to(move b: Builder, message_id: str) -> Builder { b.in_reply_to = message_id.clone(); b }
+/// The ids of the conversation that this mail is part of.
+pub fn Builder.references(move b: Builder, ids: str) -> Builder { b.references = ids.clone(); b }
+/// The date, instead of the moment it's sent.
+pub fn Builder.date(move b: Builder, date: std.time.Timestamp) -> Builder { b.date = .Some(date); b }
+/// The id, instead of a random one.
+pub fn Builder.message_id(move b: Builder, id: str) -> Builder { b.message_id = id.clone(); b }
+/// The mail, or what is missing or wrong in it.
+pub fn Builder.build(move b: Builder) -> Mail fails { Error } {
+    let .Some(from) = b.from else { fail .MissingFrom }
+    if b.to.is_empty() && b.cc.is_empty() && b.bcc.is_empty() { fail .MissingRecipients }
+    for a in b.attachments { if !is_content_type(a.kind) { fail .InvalidContentType { content_type: printable(a.kind) } } }
+    for (name, _value) in b.headers { if !is_header_name(name) { fail .InvalidHeaderName { name: printable(name) } } }
+    if b.streams { fail .Streams }
+    let text: Option<str> = match b.text {
+        .Own(t) => .Some(t.clone())
+        .Without => .None
+        .FromHtml => if b.html is .Some(html) { let t = plain_text(html); if t.is_empty() { .None } else { .Some(t) } } else { .None }
+    }
+    if b.html is .None && text is .None { fail .MissingBody }
+    if b.html is .None && b.attachments.any({ a => a.inside }) { fail .InlineWithoutHtml }
+    Mail {
+        from: from.clone(), to: b.to.clone(), cc: b.cc.clone(), bcc: b.bcc.clone(), reply_to: b.reply_to.clone(), subject: b.subject.clone(), html: b.html.clone(), text,
+        attachments: b.attachments.clone(), in_reply_to: b.in_reply_to.clone(), references: b.references.clone(), headers: b.headers.clone(), date: b.date, message_id: b.message_id.clone(),
+    }
+}

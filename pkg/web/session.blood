@@ -1,0 +1,133 @@
+namespace clotweb
+
+// Sessions. clot makes the token a browser proves itself with and carries it in a cookie. Who a session
+// belongs to is the app's to keep, under the token's hash: whoever reads that can't sign in with it.
+
+/// The 32 random bytes a browser holds. Never store or log it: keep its [[Token.hash]].
+pub struct Token { priv bytes: [u8; 32] }
+impl Show for Token { fn show(_t: Self, mut out: str) { out.push("Token") } }
+
+pub fn Token.new(bytes: [u8; 32]) -> Token { Token { bytes } }
+/// Reads what [[Token.encode]] wrote.
+pub fn Token.decode(text: str) -> Token fails { std.Malformed } {
+    let raw = std.enc.base64_decode_vec(text, .Url)?
+    if raw.len() != 32 { fail std.Malformed { at: raw.len() } }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32 { bytes[i] = raw[i] }
+    Token { bytes }
+}
+/// The token as text that fits in a cookie or a header.
+pub fn Token.encode(t: Token) -> str { std.enc.base64_str(t.bytes, .Url) }
+/// What the app keeps instead of the token.
+pub fn Token.hash(t: Token) -> TokenHash { TokenHash { bytes: std.crypto.sha256(t.bytes) } }
+
+/// Names a session in the app's own storage. It can't be used to sign in.
+@derive(Copy, Eq, Hash)
+pub struct TokenHash { pub bytes: [u8; 32] }
+/// 64 hex digits, to store it as text.
+impl Show for TokenHash { fn show(h: Self, mut out: str) { std.enc.push_hex(mut out, h.bytes, 32) } }
+
+/// What to keep of a session, with whose it is. After `expires_at` it's worth nothing.
+@derive(Copy, Eq)
+pub struct Session { pub token_hash: TokenHash, pub expires_at: std.time.Timestamp }
+/// A session that goes on under another token. Delete what is kept under `revoked`.
+@derive(Eq)
+pub struct Rotation { pub revoked: TokenHash, pub session: Session }
+
+/// How sessions work in this app, which `main` says: [[SessionOptions.Usual]], or [[SessionOptions.With]].
+pub shareable service SessionOptions {
+    fn cookie_name() -> str;
+    /// How long a session lasts when nothing refreshes it.
+    fn lifetime() -> std.time.Duration;
+}
+/// 30 days, in a cookie called `__Host-session`.
+pub layer SessionOptions.Usual: SessionOptions {
+    fn cookie_name() -> str { "session" }
+    fn lifetime() -> std.time.Duration { std.time.seconds(30 * 24 * 60 * 60) }
+}
+pub layer SessionOptions.With(cookie_name: str, lifetime: std.time.Duration): SessionOptions {
+    fn cookie_name() -> str { cookie_name.clone() }
+    fn lifetime() -> std.time.Duration { lifetime }
+}
+
+/// How the token travels. An app whose visitors send it in another way than a cookie writes a layer for
+/// this, and gives it with [[Sessions.Of]] in a `#[layer]`.
+pub service TokenStore {
+    /// `None` when the request has no token, or something that isn't one.
+    fn read() -> Option<Token> fails { Error };
+    fn write(token: Token, max_age: std.time.Duration) fails { Error };
+    fn delete() fails { Error };
+}
+/// A cookie that scripts can't read, that is only sent over HTTPS, and that only this very host can set.
+pub layer TokenStore.InCookie: TokenStore needs { Cookies, SessionOptions } {
+    fn read() -> Option<Token> fails { Error } {
+        let c = session_cookies().get(SessionOptions.cookie_name()) ?? return .None
+        (try Token.decode(c.value_trimmed())).ok()
+    }
+    fn write(token: Token, max_age: std.time.Duration) fails { Error } {
+        session_cookies().override_max_age(max_age).add(Cookie.new(SessionOptions.cookie_name(), token.encode()))
+    }
+    fn delete() fails { Error } { session_cookies().remove(Cookie.new(SessionOptions.cookie_name(), "")) }
+}
+priv fn session_cookies() -> CookieJar { cookies().override_same_site(.Lax).override_http_only(true).override_secure(true).override_path("/").override_prefix_host() }
+
+/// The session of the request being answered.
+pub service Sessions {
+    /// Starts one, with a token nobody has seen. Keep what it returns, with who it's for.
+    fn start() -> Session fails { Error };
+    /// Ends it: the browser drops its token. Delete what is kept under the hash.
+    fn stop() -> Option<TokenHash> fails { Error };
+    /// Lets it last its whole time again. Do so after checking it, and keep the new `expires_at`.
+    fn refresh() -> Option<Session> fails { Error };
+    /// Goes on with another token, as after asking for the password again.
+    fn rotate() -> Option<Rotation> fails { Error };
+    /// What to look the session up by. That it's there doesn't say anything yet: anyone can send one.
+    fn token_hash() -> Option<TokenHash> fails { Error };
+}
+
+priv struct SessionState { priv read: bool = false, priv token: Option<Token> = .None }
+
+pub layer Sessions.Of: Sessions needs { TokenStore, SessionOptions, std.sys.Random, std.sys.Clock } {
+    let state: std.sync.Mutex<SessionState> = std.sync.Mutex.new(SessionState {})
+
+    fn start() -> Session fails { Error } { let token = new_token()?; issue(state, token)? }
+    fn stop() -> Option<TokenHash> fails { Error } {
+        let hash = known_token(state)?.map { move t => t.hash() }
+        TokenStore.delete()?
+        state.with { mut s => s = SessionState { read: true } }
+        hash
+    }
+    fn refresh() -> Option<Session> fails { Error } {
+        let token = known_token(state)? ?? return .None
+        .Some(issue(state, token)?)
+    }
+    fn rotate() -> Option<Rotation> fails { Error } {
+        let old = known_token(state)? ?? return .None
+        let token = new_token()?
+        .Some(Rotation { revoked: old.hash(), session: issue(state, token)? })
+    }
+    fn token_hash() -> Option<TokenHash> fails { Error } { known_token(state)?.map { move t => t.hash() } }
+}
+
+/// The request's token, which is read once.
+priv fn known_token(state: std.sync.Mutex<SessionState>) -> Option<Token> needs { TokenStore } fails { Error } {
+    let (read, known) = state.with { mut s => (s.read, s.token.clone()) }
+    if read { return known }
+    let token = TokenStore.read()?
+    state.with { mut s => s = SessionState { read: true, token: token.clone() } }
+    token
+}
+/// Sends `token` to the browser, to last from now on.
+priv fn issue(state: std.sync.Mutex<SessionState>, token: Token) -> Session needs { TokenStore, SessionOptions, std.sys.Clock } fails { Error } {
+    let lasts = SessionOptions.lifetime()
+    let expires_at = std.time.add(std.sys.Clock.wall(), lasts) catch { std.Overflow { .. } => fail internal_server_error() }
+    TokenStore.write(token, lasts)?
+    state.with { mut s => s = SessionState { read: true, token: .Some(token.clone()) } }
+    Session { token_hash: token.hash(), expires_at }
+}
+priv fn new_token() -> Token needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail internal_server_error() }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32 { bytes[i] = raw[i] }
+    Token { bytes }
+}

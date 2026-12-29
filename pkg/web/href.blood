@@ -1,0 +1,114 @@
+namespace clotweb
+
+// `href!(post, post_id: 42)`: the address of a page or route of the app. The compiler looks up where
+// the function answers and writes the calls that fill in its address, so nothing is looked up later.
+
+/// An address in the app, made with `href!`. Views show it as it is; elsewhere [[Href.resolve]] gives
+/// the text.
+pub struct Href {
+    priv path: str
+    priv query: Option<str> = .None
+    priv fragment: str = ""
+    priv base: str = ""
+    /// A part got a value that no address can have there.
+    priv lost: bool = false
+}
+
+pub fn Href.clot_to(path: str) -> Href { Href { path: path.clone() } }
+pub fn Href.clot_then(move h: Href, text: str) -> Href { h.path.push(text); h }
+/// Fills in `{name}`.
+pub fn Href.clot_part<T: http.ParamValue>(move h: Href, v: T) -> Href {
+    let text = ""
+    T.write_param(v, mut text)
+    h.segment(text)
+    h
+}
+/// Fills in `{*name}`.
+pub fn Href.clot_rest(move h: Href, parts: [str]) -> Href {
+    if parts.is_empty() { h.lost = true }
+    for i in 0..parts.len() {
+        if i > 0 { h.path.push("/") }
+        h.segment(parts[i])
+    }
+    h
+}
+/// A browser reads `/posts/..` as `/`, and an empty part as none. As a value may come from a visitor,
+/// such a link leads nowhere rather than somewhere else.
+priv fn Href.segment(mut h: Href, text: str) {
+    if text.is_empty() || text == "." || text == ".." { h.lost = true }
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw {
+        let apart = c <= ' ' || c >= 127 || c == '"' || c == '#' || c == '%' || c == '/' || c == '<' || c == '>' || c == '?' || c == '`' || c == '{' || c == '}' || c == '\\'
+        if apart { out.push_byte('%'); out.push_hex(c.to_u64(), 2, .Upper) } else { out.push_byte(c) }
+    }
+    h.path.push(out.into_str_lossy())
+}
+
+/// Adds the fields of a struct with `#[query_params]`.
+pub fn Href.query<Q: http.Query>(move h: Href, q: Q) -> Href {
+    let text = std.mem.replace(mut h.query, .None) ?? ""
+    let any = !text.is_empty()
+    Q.write_query(q, mut text, mut any)
+    h.query = .Some(text)
+    h
+}
+/// Adds one value to the query: `href!(posts).with("page", 2)`.
+pub fn Href.with<T: http.ParamValue>(move h: Href, name: str, v: T) -> Href {
+    let text = std.mem.replace(mut h.query, .None) ?? ""
+    if !text.is_empty() { text.push("&") }
+    push_form(mut text, name)
+    text.push("=")
+    let value = ""
+    T.write_param(v, mut value)
+    push_form(mut text, value)
+    h.query = .Some(text)
+    h
+}
+/// Leads to the element with this id.
+pub fn Href.fragment(move h: Href, id: str) -> Href { h.fragment = id.clone(); h }
+/// Puts [[BaseUrl]] in front, for a link in a mail or a feed.
+pub fn Href.absolute(move h: Href) -> Href needs { BaseUrl } { h.base = BaseUrl.as_str(); h }
+
+/// The address as text.
+pub fn Href.resolve(h: Href) -> str {
+    if h.lost { return "about:invalid" }
+    let out = "${h.base}${h.path}"
+    if h.query is .Some(q) { if !q.is_empty() { out.push("?"); out.push(q) } }
+    if !h.fragment.is_empty() { out.push("#"); out.push(h.fragment) }
+    out
+}
+
+/// Does this lead to the page `req` asks for? A link without a query does whatever the query is, so it
+/// stays marked while a list is filtered. One with a query needs the same.
+pub fn Href.is_current(h: Href, req: http.Request) -> bool {
+    let path: [u8] = h.path
+    if h.lost || !std.bytes.eq(path, req.path()) { return false }
+    let .Some(want) = h.query else { return true }
+    let asked = std.text.from_utf8_slice(req.query()) ?? return false
+    sorted_pairs(want) == sorted_pairs(asked)
+}
+priv fn sorted_pairs(query: str) -> Vec<(str, str)> {
+    let all = http.parse_query_pairs(query) ?? []
+    all.sort_by { (a: (str, str), b: (str, str)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    all
+}
+
+/// Writes `text` as browsers write the field of a form.
+priv fn push_form(mut out: str, text: str) {
+    let to = std.bytes.Bytes.with_capacity(text.len())
+    let raw: [u8] = text
+    for c in raw {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '*' || c == '-' || c == '.' || c == '_'
+        if plain { to.push_byte(c) } else if c == ' ' { to.push_byte('+') } else { to.push_byte('%'); to.push_hex(c.to_u64(), 2, .Upper) }
+    }
+    out.push(to.into_str_lossy())
+}
+
+impl Attr for Href { fn attr(v: Self, mut o: Out, open: str) { Attr.attr(v.resolve(), mut o, open) } }
+impl Node for Href { fn put(v: Self, mut o: Out) { Node.put(v.resolve(), mut o) } }
+
+/// Where a browser can be sent: `redirect("/login")` or `redirect(href!(login))`.
+pub trait Address { fn text(v: Self) -> str }
+impl Address for str { fn text(v: Self) -> str { v.clone() } }
+impl Address for Href { fn text(v: Self) -> str { v.resolve() } }

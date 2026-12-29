@@ -1,0 +1,33 @@
+// Keeps the browser's light or dark theme in a cookie.
+namespace admin
+
+@derive(Copy, Eq, std.Json)
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
+pub fn Theme.class(theme: Theme) -> Option<str> { match theme { .Light => .None, .Dark => .Some("dark") } }
+
+/// Makes the browser's own controls and scrollbars match.
+pub fn Theme.color_scheme(theme: Theme) -> str { match theme { .Light => "color-scheme: light", .Dark => "color-scheme: dark" } }
+
+pub fn Theme.toggled(theme: Theme) -> Theme { match theme { .Light => .Dark, .Dark => .Light } }
+
+pub fn current_theme() -> Theme needs { Cookies } { theme_store().parse_or(.Light).read() }
+
+pub fn toggle_theme() needs { Cookies } {
+    let _ = theme_store().parse_or(.Light).update({ mut theme => theme = theme.toggled() }).commit()
+}
+
+fn theme_store() -> clotweb.UnparsedCookieStore<Theme> { clotweb.cookie_store<Theme>(yearlong_cookies(), "theme") }
+
+/// Cookies for a preference: for the whole app, not for scripts, and kept for a year.
+fn yearlong_cookies() -> CookieJar {
+    clotweb.cookies()
+        .default_path("/")
+        .default_http_only(true)
+        .default_same_site(.Lax)
+        .default_max_age(std.time.seconds(365 * 24 * 60 * 60))
+}

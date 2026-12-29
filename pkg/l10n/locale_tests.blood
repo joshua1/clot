@@ -1,0 +1,136 @@
+namespace l10n_tests
+
+// These tests follow those of Topcoat's l10n crate: locale.rs, langid.rs, lookup.rs, negotiate.rs, request.rs, number.rs
+// and datetime.rs.
+
+fn at(text: str) -> l10n.Locale { (try l10n.Locale.parse(text)).ok() ?? l10n.Locale.unknown() }
+fn all(tags: str) -> Vec<l10n.Locale> { let out: Vec<l10n.Locale> = []; for t in tags.split(" ") { if !t.is_empty() { out.push(at(t)) } }; out }
+fn same(got: str, want: str) { if got != want { dbg(got.clone()); dbg(want.clone()) }; assert got == want }
+fn shown(l: Option<l10n.Locale>) -> str { if l is .Some(x) { "$x" } else { "none" } }
+
+test "a locale is a language and what follows it" {
+    let l = at("th-TH-u-ca-buddhist")
+    same("${l.id()}", "th-TH")
+    same(l.extensions(), "u-ca-buddhist")
+    assert at("th-TH").extensions().is_empty()
+    assert l.id().language() == "th" && l.id().country() == .Some("TH") && l.id().script() is .None && l.id().variants().is_empty()
+    assert at("en-u").id().language() == "und"
+}
+test "a bad locale says what's wrong" {
+    let read: Result<l10n.Locale, l10n.BadLocale> = try l10n.Locale.parse("en_US")
+    let .Err(e) = read else { assert false; return }
+    assert "$e".starts_with("`en_US` isn't a locale: ")
+}
+test "the direction of a language" {
+    same("${at("ar-EG").direction()}", "rtl")
+    same("${at("de-CH").id().direction()}", "ltr")
+}
+
+fn found(want: str, among: str) -> str { shown(l10n.lookup(at(want), all(among))) }
+test "lookup finds the locale or one it falls back to" {
+    same(found("de-AT", "de de-AT"), "de-AT")
+    same(found("de-CH-1996", "de de-CH"), "de-CH")
+    same(found("de-AT", "de de-CH"), "de")
+    same(found("zh-TW", "zh zh-Hant"), "zh-Hant")
+    same(found("zh-CN", "zh-Hans"), "zh-Hans")
+    same(found("es-MX", "es es-419"), "es-419")
+    same(found("pt-AO", "pt pt-PT"), "pt-PT")
+    same(found("en-GB", "en-US en"), "en")
+    same(found("de-AT-u-ca-buddhist", "de"), "de")
+    same(found("iw", "he"), "he")
+    same(found("he", "iw"), "iw")
+}
+test "lookup doesn't take another language, script or country" {
+    same(found("zh-TW", "zh"), "none")
+    same(found("sr-Latn", "sr"), "none")
+    same(found("en-GB", "en-US"), "none")
+    same(found("en", "en-US"), "none")
+    same(found("fr", "de"), "none")
+    same(found("de", ""), "none")
+}
+
+fn agreed(want: str, among: str) -> str { shown(l10n.negotiate(all(want), all(among))) }
+test "negotiate goes by what's wanted most" {
+    same(agreed("fr de en", "en de"), "de")
+    let among = "en-US en-GB zh-Hans zh-Hant"
+    same(agreed("en-GB", among), "en-GB")
+    same(agreed("en", among), "en-US")
+    same(agreed("en-AU", among), "en-US")
+    same(agreed("zh-TW", among), "zh-Hant")
+    same(agreed("zh-CN", among), "zh-Hans")
+    same(agreed("iw", "en he"), "he")
+    same(agreed("he", "en iw"), "iw")
+}
+test "negotiate can find nothing" {
+    same(agreed("sr-Latn", "en sr-Cyrl"), "none")
+    same(agreed("ja", "de fr"), "none")
+    same(agreed("", "de fr"), "none")
+    same(agreed("de", ""), "none")
+}
+
+fn en(n: l10n.Number) -> str { n.resolve_in(at("en")) }
+test "a number is written as the language does" {
+    let n = l10n.Number.new(1234.5)
+    same(en(n), "1,234.5")
+    same(n.resolve_in(at("de")), "1.234,5")
+    same(n.resolve_in(at("de-CH")), "1'234.5")
+    same(l10n.Number.new(1234567.0).resolve_in(at("hi")), "12,34,567")
+    same(l10n.Number.new(12.0).resolve_in(at("ar-EG")), "١٢")
+    provide { l10n.In(at("de")) } { same(n.resolve(), "1.234,5") }
+}
+test "the digits of a number" {
+    same(en(l10n.Number.new(1.23456)), "1.235")
+    same(en(l10n.Number.new(2.5).max_fraction_digits(0)), "3")
+    same(en(l10n.Number.new(-2.5).max_fraction_digits(0)), "-3")
+    same(en(l10n.Number.new(1.5).min_fraction_digits(2)), "1.50")
+    same(en(l10n.Number.new(7.0).min_integer_digits(3)), "007")
+    same(en(l10n.Number.new(1234.5).max_significant_digits(2)), "1,200")
+    same(en(l10n.Number.new(0.000123).max_significant_digits(2)), "0.00012")
+    same(en(l10n.Number.new(999.0).max_significant_digits(2)), "1,000")
+    same(en(l10n.Number.new(5.0).min_significant_digits(3)), "5.00")
+    same(en(l10n.Number.new(0.0).min_significant_digits(3)), "0.00")
+    same(en(l10n.Number.new(1234.5).max_significant_digits(2).max_fraction_digits(5)), "1,200")
+    same(en(l10n.Number.new(1234.5).grouping(false)), "1234.5")
+    same(en(l10n.Number.new(1.0 / 0.0)), "inf")
+    same(en(l10n.Number.from(7u8)), "7")
+}
+
+fn day() -> l10n.DateTime { l10n.DateTime.date(2026, 10, 12) ?? l10n.DateTime.new(std.time.Timestamp { ns: 0 }) }
+fn both() -> l10n.DateTime { day().at(14, 5, 9) ?? day() }
+test "a date is written as the language does" {
+    same(day().resolve_in(at("en")), "Oct 12, 2026")
+    same(day().date_style(.Long).resolve_in(at("de")), "12. Oktober 2026")
+    same(day().date_style(.Full).resolve_in(at("fr")), "lundi 12 octobre 2026")
+    same(day().date_style(.Short).resolve_in(at("en")), "10/12/26")
+    same(both().resolve_in(at("de")), "12.10.2026, 14:05")
+    provide { l10n.In(at("de")) } { same(day().resolve(), "12.10.2026") }
+}
+test "styles say which parts are shown" {
+    same(both().date_style(.Long).resolve_in(at("en")), "October 12, 2026")
+    same(both().time_style(.Medium).resolve_in(at("de")), "14:05:09")
+    same(both().time_style(.Short).resolve_in(at("de")), "14:05")
+    same(day().time_style(.Full).resolve_in(at("en")), "Oct 12, 2026")
+}
+test "a country's own calendar" {
+    assert day().resolve_in(at("th")).contains("2569")
+    assert day().date_style(.Long).resolve_in(at("fa")).contains("۱۴۰۵")
+    assert day().date_style(.Long).resolve_in(at("en-US")).contains("2026")
+}
+test "days and times that don't exist" {
+    assert l10n.DateTime.date(2026, 13, 1) is .None && l10n.DateTime.date(2026, 2, 29) is .None && l10n.DateTime.time(24, 0, 0) is .None && day().at(0, 60, 0) is .None
+}
+test "dates of the standard library" {
+    let t = std.time.Timestamp { ns: 1791813909000000000 }
+    same(l10n.DateTime.new(t).time_style(.Medium).date_style(.Medium).resolve_in(at("de")), "12.10.2026, 14:05:09")
+    same(l10n.DateTime.new(std.time.utc(t).date).resolve_in(at("de")), "12.10.2026")
+    same(l10n.DateTime.new(std.time.utc(t).time).resolve_in(at("de")), "14:05")
+}
+test "a locale in an address and in JSON" {
+    let read: Result<l10n.Locale, http.ParamError> = try http.ParamValue.from_param("de-ch")
+    assert read is .Ok(l) && l == at("de-CH")
+    let bad: Result<l10n.Locale, http.ParamError> = try http.ParamValue.from_param("no locale")
+    assert bad.is_err()
+    same(std.json.encode(at("de-CH")), "\"de-CH\"")
+    let back: Option<l10n.Locale> = (try std.json.decode("\"de-ch\"")).ok()
+    same(shown(back), "de-CH")
+}

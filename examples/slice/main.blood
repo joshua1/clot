@@ -1,0 +1,5 @@
+namespace slice
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, slice.Quotes.Slow, slice.clotapp.Live } { clotweb.start(4700)? }
+}

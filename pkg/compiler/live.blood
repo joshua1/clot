@@ -1,0 +1,257 @@
+namespace clotc
+
+// `live! { }`: a part of a page that its own code shows again and again, with an `emit! { }` for each time.
+//
+// A function with a `live!` goes on beside the page, up to the end of the `live!`. So it's called through a second
+// function, `clot_live$n`, which has another thread run it with its arguments as JSON and waits for the first
+// `emit!`. In the function itself, what follows the `live!` in its view is written first: by the
+// time the code in it runs, only the place of the `live!` is still open.
+
+/// What a function needs that stays open, or that uses one that does. The app's layer provides it.
+priv const STREAMS: str = "clotweb.Streams"
+/// What an app provides for all of that where it starts.
+priv const STACKS: str = "clotweb.Stacks"
+/// How [[Sig.calls]] notes a `live!`.
+priv const LIVE: str = "live!"
+/// Parameters of a route that keep something open once it has answered.
+priv const OPENERS: [str; 2] = ["Sse", "WebSocketUpgrade"]
+/// Words that wait, which only the code of a `live!` can use as they are.
+priv const WAITS: [str; 2] = ["pause", "wait_for"]
+priv const CONNECTED: [str; 2] = ["connected", "connected_untracked"]
+
+/// Is there a `live! {` at `i`? One in a comment doesn't count.
+priv fn is_live(b: [u8], i: u64) -> bool {
+    if !is_the_word(b, i, "live") || at(b, i + 4) != '!' || at(b, skip_blank(b, i + 5)) != '{' { return false }
+    let k = i
+    while k > 0 && b[k - 1] != '\n' {
+        k -= 1
+        if has(b, k, "//") && (k == 0 || is_space(b[k - 1]) || b[k - 1] == '\n') { return false }
+    }
+    true
+}
+
+/// Can something among these calls still show more after the page is sent?
+priv fn waits(calls: Vec<str>) -> bool { calls.contains("suspense") || calls.contains(LIVE) }
+
+/// What generated code calls to render `s`.
+priv fn entry_of(s: Sig) -> str { if s.entry.is_empty() { s.full.clone() } else { s.entry.clone() } }
+
+/// Marks the functions with a `live!`, and has everything that uses them ask for what that needs.
+priv fn mark_live(mut app: App) {
+    let found: Vec<str> = []
+    for i in 0..app.sigs.len() {
+        if !app.sigs[i].calls.contains(LIVE) { continue }
+        app.sigs[i].live = true
+        app.sigs[i].entry = "${space_of(app.sigs[i])}.clot_live$i"
+        found.push(app.sigs[i].name.clone())
+    }
+    let i: u64 = 0
+    while i < found.len() {
+        for s in app.sigs { if s.calls.contains(found[i]) && !found.contains(s.name) { found.push(s.name.clone()) } }
+        i += 1
+    }
+    for s in mut app.sigs { if found.contains(s.name) { s.needs = with_streams(s.needs) } }
+    for r in mut app.routes { if !r.keeps.is_empty() { r.sig.needs = with_streams(r.sig.needs) } }
+}
+priv fn with_streams(needs: str) -> str {
+    for n in needs.split(",") { if n.trim() == STREAMS { return needs.clone() } }
+    if needs.trim().is_empty() { STREAMS.clone() } else { "$needs, $STREAMS" }
+}
+/// Does anything in the app stay open?
+priv fn has_live(app: App) -> bool {
+    for s in app.sigs { if s.live { return true } }
+    for r in app.routes { if !r.keeps.is_empty() { return true } }
+    false
+}
+
+/// Functions with a `live!` that can't wait: the file, and the mistake.
+priv fn live_problems(app: App) -> Vec<(u64, Bad)> {
+    let found: Vec<(u64, Bad)> = []
+    for s in app.sigs {
+        if !s.live { continue }
+        if s.role is .Layout(_) { found.push((s.file, Bad { at: s.at, message: "the pages in a layout wait for all of it, so it can't have a `live!` itself. Put that in a component, and use the component here" })); continue }
+        for p in s.params {
+            if p.kind == .Value || p.kind == .Sent { continue }
+            found.push((s.file, Bad { at: p.at, message: "`${s.name}` has a `live!`, which goes on after the page is sent, so `${p.name}` can't be ${if p.kind == .Content { "content" } else { "attributes or an expression" }}: only plain data can wait. Put the `live!` in a component of its own" }))
+        }
+    }
+    found
+}
+
+/// The parameters of `s` that travel as JSON to where it's rendered.
+priv fn waiting(s: Sig) -> Vec<Param> { s.params.filter { p => !is_request(p.ty) } }
+
+/// Does it have anything that travels, itself or the locale?
+priv fn has_args(s: Sig) -> bool { !waiting(s).is_empty() || takes_locale(s) }
+
+/// The function that has another thread render `s`, which is number `d`.
+priv fn live_entry(s: Sig, d: u64) -> str {
+    let (params, values, fields, req, fails) = ("", "", "", ".None", typed(one_line(s.fails)))
+    let call = "${s.name}(mut clot_o"
+    if s.role is .Page(_) {
+        // It reads the request again over there.
+        if takes_request(s) {
+            params = ", clot_req: http.Request"
+            values = ", clot_req"
+            req = ".Some(clot_req.clone())"
+            fails = fails_too(s, "")
+            call = "clot_page$d(mut clot_o"
+        }
+    } else {
+        for p in s.params {
+            params.push(", ${p.name}: ${typed(p.ty)}")
+            values.push(", ${p.name}")
+            if is_request(p.ty) { req = ".Some(${p.name}.clone())" } else { fields.push("${p.name}: ${p.name}.clone(), ") }
+        }
+        if takes_locale(s) { fields.push("clot_locale: l10n.locale(), ") }
+    }
+    let args = if fields.is_empty() { "\"\"" } else { "std.json.encode(ClotArgs$d { $fields})" }
+    "\n/// `${s.name}`, which goes on beside the page for as long as its `live!` does.\npub fn clot_live$d(mut clot_o: clotweb.Out$params)${needs_clause(s)}${if fails.is_empty() { "" } else { " fails { $fails }" }} {\n    if clotweb.live(mut clot_o, $d, $args, $req) { return }\n    $call$values)${if fails.is_empty() { "" } else { "?" }}\n}\n"
+}
+
+/// Code that renders `d` with the JSON in `args`, by calling `run`.
+priv fn from_args(app: App, d: u64, run: str) -> str {
+    let s = app.sigs[d]
+    let decode = if !has_args(s) { "" } else { "let a = std.json.decode<${args_type(app, d)}>(args)?; " }
+    let (known, _other) = failures(s)
+    let args = ""
+    for p in s.params { args.push(if is_request(p.ty) { ", clot_req" } else { ", a.${p.name}" }) }
+    let call = told(s, known, "$run(mut clot_o$args)${if s.fails.is_empty() { "" } else { "?" }}")
+    "$decode${if takes_locale(s) { "provide { l10n.In(a.clot_locale) } { $call }" } else { call }}"
+}
+
+/// The functions of the app's layer for what stays open.
+priv fn lives(app: App, mut all: Vec<str>) -> str {
+    if !has_live(app) { return "" }
+    let (arms, needs): (str, Vec<str>) = ("", [])
+    for d in 0..app.sigs.len() {
+        let s = app.sigs[d]
+        if !s.live { continue }
+        let mine: Vec<str> = []
+        add_needs(mut mine, s)
+        let page = s.role is .Page(_)
+        also(mut needs, mine.filter { n => page || n != HERE })
+        let asks = if page { takes_request(s) } else { waiting(s).len() < s.params.len() }
+        let run = if page && asks { told(s, true, "${space_of(s)}.clot_page$d(mut clot_o, clot_req)?") } else { from_args(app, d, s.full) }
+        arms.push("                $d => { ${if asks { "let clot_req = req.clone() ?? fail clotweb.internal_server_error(); " } else { "" }}$run; }\n")
+    }
+    also(mut all, needs)
+    let live = if arms.is_empty() { "" } else { "    fn live(kind: u64, args: str, req: Option<http.Request>, mut clot_o: clotweb.Out, l: view clotweb.Lines, run: clotweb.RunId) -> Option<clotweb.Error> {\n        let _ = args\n        let _ = req\n${streaming(also_streams(needs), ".Some(run)", what_failed("kind", arms))}    }\n" }
+    also(mut all, [STACKS.clone()])
+    "    fn has_live() -> bool { true }\n    fn is_many() -> bool { $STACKS.is_many() }\n    fn on_stack(stack: u64, who: u64, job: () -> ()) -> u64 { $STACKS.run(stack, who, job) }\n    fn nap(l: view clotweb.Lines, id: clotweb.RunId, until: Option<u64>) { l.nap(id, until) }\n$live"
+}
+priv fn also_streams(needs: Vec<str>) -> Vec<str> { let all = needs.clone(); also(mut all, [STREAMS.clone()]); all }
+/// `body` of a function in the app's layer, with what it needs to keep something open when it does.
+priv fn streaming(needs: Vec<str>, run: str, body: str) -> str {
+    let layers: Vec<str> = []
+    if needs.contains(STREAMS) { layers.push("clotweb.Streams.Of(l, $run)") }
+    // What is rendered later is on another thread, and keeps things for itself.
+    for n in needs { if is_memo(n) { layers.push("$n.Fresh") } }
+    if layers.is_empty() { return body.clone() }
+    "        provide { ${std.text.join(layers, ", ")} } {\n$body        }\n"
+}
+
+/// `live! { ... }`, whose `{` is at `open`, where the output is written. With `rest`, more of the view follows.
+priv fn live_block(mut g: Gen, b: [u8], app: App, open: u64, rest: bool) -> bool fails { Bad } {
+    let from = g.p
+    if g.lives > 0 { fail Bad { at: from, message: "a function has one `live!` at most. Put this one in a component of its own" } }
+    g.lives += 1
+    let end = skip_group(b, open)? - 1
+    sync(mut g, from)
+    // The code runs second and stands first, so that an error Blood reports in it is on the right line.
+    say(mut g, "let clot_live = clotweb.Live.here(mut clot_o); ${if rest { "for clot_t in 0..2 { if clot_t == 1 { " } else { "" }}")
+    let (emits, names) = (g.emits, g.names.len())
+    let live = std.mem.replace(mut g.live, true)
+    let flat = std.mem.replace(mut g.flat, false)
+    g.p = open + 1
+    let can_fail = code(mut g, b, app, end, false)?
+    g.live = live
+    g.flat = flat
+    g.names.truncate(names)
+    if g.emits == emits { fail Bad { at: from, message: "this `live!` never shows anything. Write what it shows as `emit! { ... }`" } }
+    sync(mut g, end)
+    if rest {
+        say(mut g, " } else { ")
+        g.rest = true
+    }
+    g.p = end + 1
+    can_fail
+}
+
+/// `emit! { ... }` in a `live!`, with a `?` or a `catch { error => ... }` after it, if any.
+priv fn emit_block(mut g: Gen, b: [u8], app: App, open: u64) -> bool fails { Bad } {
+    let from = g.p
+    if !g.live { fail Bad { at: from, message: "`emit! { }` shows something in a `live! { }`, so it only works in the code of one" } }
+    let end = skip_template(b, open)? - 1
+    let next = end + 1
+    // As in a `view!`, what fails in here is passed on. The `?` says so, and may be left out.
+    if at(b, next) == '?' && at(b, next + 1) != '?' { next += 1 }
+    let word = skip_blank(b, next)
+    let arms = skip_blank(b, word + 5)
+    let caught = is_the_word(b, word, "catch") && at(b, arms) == '{'
+    g.emits += 1
+    sync(mut g, from)
+    say(mut g, "if true { ${if caught { "let clot_c: Option<clotweb.Error> = try { " } else { "" }}let clot_v = { let clot_o = clot_live.inside(clot_o); ")
+    g.live = false
+    let sealed = std.mem.replace(mut g.sealed, caught)
+    g.p = open + 1
+    let can_fail = nodes(mut g, b, app, .At(end), end)?
+    g.sealed = sealed
+    g.live = true
+    sync(mut g, end)
+    say(mut g, "clot_o }; ")
+    let show = "if !clot_live.emit(mut clot_o, move clot_v) { return }"
+    if !caught {
+        say(mut g, "$show }")
+        g.p = next
+        return can_fail
+    }
+    say(mut g, "clot_v.settle()?; clotweb.either()?; $show; .None } catch { $KNOWN_ARM .Some($SAME_ERROR), _ => .Some(clotweb.internal_server_error()) }; if clot_c is .Some(clot_x) { match clot_x { ")
+    let close = skip_group(b, arms)? - 1
+    g.p = arms + 1
+    let failing = code(mut g, b, app, close, false)?
+    sync(mut g, close)
+    say(mut g, " } } }")
+    g.p = close + 1
+    failing
+}
+
+/// `pause(...)` and `wait_for(...)` in a `live!`, which ends when nobody is there any more.
+priv fn wait_call(mut g: Gen, b: [u8], app: App, word: str, open: u64) -> bool fails { Bad } {
+    if !g.live {
+        fail Bad { at: g.p, message: if word == "pause" { "`pause(...)` waits in the code of a `live!`. In an event stream, write `events.pause(...)?`, and elsewhere `std.sys.Clock.sleep(...)`" } else { "`wait_for(...)` waits in the code of a `live!`. In an event stream, write `events.wait_for(...)?`, and for a WebSocket `socket.recv_or(...)`" } }
+    }
+    let end = skip_group(b, open)? - 1
+    say(mut g, "if !clotweb.$word(")
+    g.p = open + 1
+    let can_fail = code(mut g, b, app, end, false)?
+    say(mut g, ") { return }")
+    g.p = end + 1
+    can_fail
+}
+
+/// Is `connected()` called between two offsets? The page or shard then has the browser open a connection.
+priv fn asks_connection(b: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        if at(b, e) == '(' && b[i - 1] != '.' && text_of(b, i, e) == CONNECTED[0] { return true }
+        i = e
+    }
+    false
+}
+
+/// What a route with these parameters keeps open, as its `clotweb.Endpoint` has it, or nothing. `protocols` is
+/// what `WebSocketUpgrade.protocols(...)` holds.
+priv fn keeps_of(params: Vec<Param>, methods: Vec<str>, protocols: str, at: u64) -> str fails { Bad } {
+    let found: Vec<str> = []
+    for p in params { if one_of(OPENERS, p.ty) { found.push(p.ty.clone()) } }
+    if found.len() > 1 { fail Bad { at, message: "a route streams events or takes a WebSocket, once: it can have one `${found[0]}`" } }
+    let socket = found.contains(OPENERS[1])
+    if !protocols.is_empty() && !socket { fail Bad { at, message: "subprotocols are for a route with a `WebSocketUpgrade` among its parameters" } }
+    if found.is_empty() { return "" }
+    if !socket { return ".Events" }
+    if methods.len() != 1 || methods[0] != "Get" { fail Bad { at, message: "a browser opens a WebSocket with GET, so write `#[route(GET \"...\")]`" } }
+    ".Socket { protocols: ${if protocols.is_empty() { "[]" } else { protocols }} }"
+}

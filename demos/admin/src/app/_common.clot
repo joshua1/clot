@@ -1,0 +1,46 @@
+// What several pages use. The `_common` group has no addresses.
+namespace admin.common
+
+messages!("{mod}/l10n/{locale}.ftl")
+
+/// An amount in the visitor's language, such as `$1,234.50`.
+pub fn money(amount: admin.Money) -> str needs { l10n.Here } { t!(money, amount: amount.dollars()) }
+
+/// An amount for a form's field, such as `1234.50` in English. It has no dollar sign or thousands
+/// separators, so that [`Money.parse`] can read it.
+pub fn money_input(amount: admin.Money) -> l10n.Number {
+    l10n.Number.new(amount.dollars())
+        .min_fraction_digits(2)
+        .max_fraction_digits(2)
+        .grouping(false)
+}
+
+/// The date and time of day in UTC, such as `Oct 12, 2026, 2:05 PM UTC`.
+pub fn timestamp(at: admin.Moment) -> str needs { l10n.Here } { t!(timestamp, at: at) }
+
+pub fn role_label(role: admin.Role) -> str needs { l10n.Here } {
+    match role {
+        .Admin => t!(role_admin),
+        .Staff => t!(role_staff),
+        .Viewer => t!(role_viewer),
+    }
+}
+
+/// Leads back to the page a form was sent from.
+///
+/// Anyone can put another address in the form, so it has to be one of this app's own. Any other leads
+/// to the dashboard.
+pub fn see_back(path: str) -> Error {
+    if path.starts_with("/") && !path.starts_with("//") && !path.contains("\\") {
+        see_other(path)
+    } else {
+        see_other(href!(shell.dashboard.page))
+    }
+}
+
+/// The address being shown, with its query, to come back to.
+pub fn return_to(req: Request) -> str {
+    let path = std.text.from_utf8_lossy(req.path())
+    let query = std.text.from_utf8_lossy(req.query())
+    if query.is_empty() { path } else { "$path?$query" }
+}

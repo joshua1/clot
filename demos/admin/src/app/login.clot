@@ -1,0 +1,196 @@
+namespace admin.login
+
+messages!("{mod}/l10n/{locale}.ftl")
+
+@derive(std.Json)
+struct SignInFailed {
+    email: str,
+    email_error: Option<SignInError>,
+    password_error: Option<SignInError>,
+}
+
+@derive(Copy, std.Json)
+enum SignInError {
+    EmailMissing,
+    PasswordMissing,
+    WrongCredentials,
+}
+
+fn SignInError.message(error: SignInError) -> str needs { l10n.Here } {
+    match error {
+        .EmailMissing => t!(error_email_missing),
+        .PasswordMissing => t!(error_password_missing),
+        .WrongCredentials => t!(error_wrong_credentials),
+    }
+}
+
+#[page]
+pub fn page(req: Request) -> View needs { Context<Option<SignInFailed>>, l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    if admin.current_user()?.is_some() { fail redirect(href!(shell.dashboard.page)) }
+
+    let failed = try_context<SignInFailed>()
+    let email: Option<str> = if failed is .Some(f) { .Some(f.email.clone()) } else { .None }
+    let email_error: Option<SignInError> = if failed is .Some(f) { f.email_error } else { .None }
+    let password_error: Option<SignInError> = if failed is .Some(f) { f.password_error } else { .None }
+
+    let form_id = element_id()
+    let email_id = element_id()
+    let email_error_id = element_id()
+    let password_id = element_id()
+    let password_error_id = element_id()
+
+    view! {
+        if failed.is_some() {
+            (StatusCode.UNPROCESSABLE_ENTITY)
+        }
+
+        <main
+            class="relative flex min-h-svh flex-col items-center justify-center gap-6 p-6"
+        >
+            <div class="absolute top-3 right-3">
+                language_menu(return_to: admin.common.return_to(req))
+            </div>
+
+            <p class="flex items-center gap-2 text-lg font-semibold">
+                icon(data: iconify_icon!("lucide:store"))
+                "Backroom"
+            </p>
+
+            card(
+                attrs: attributes! { class="w-full max-w-sm" },
+                card_header(
+                    card_title((t!(sign_in)))
+                    card_description((t!(sign_in.description)))
+                )
+                card_content(
+                    // The browser doesn't check the form, so that the server's errors show.
+                    <form
+                        id=(form_id)
+                        method="post"
+                        action=(href!(submit))
+                        novalidate=""
+                    >
+                        field_group(
+                            field(
+                                field_label(
+                                    attrs: attributes! { for=(email_id) },
+                                    (t!(email))
+                                )
+                                input(
+                                    attrs: attributes! {
+                                        id=(email_id)
+                                        name="email"
+                                        type="email"
+                                        autocomplete="username"
+                                        value=(email)
+                                        aria-invalid=(then_some(email_error.is_some(), "true"))
+                                        aria-describedby=(then_some(email_error.is_some(), email_error_id))
+                                    }
+                                )
+                                if email_error is .Some(error) {
+                                    field_error(
+                                        attrs: attributes! { id=(email_error_id) },
+                                        (error.message())
+                                    )
+                                }
+                            )
+                            field(
+                                field_label(
+                                    attrs: attributes! { for=(password_id) },
+                                    (t!(password))
+                                )
+                                input(
+                                    attrs: attributes! {
+                                        id=(password_id)
+                                        name="password"
+                                        type="password"
+                                        autocomplete="current-password"
+                                        aria-invalid=(then_some(password_error.is_some(), "true"))
+                                        aria-describedby=(then_some(password_error.is_some(), password_error_id))
+                                    }
+                                )
+                                if password_error is .Some(error) {
+                                    field_error(
+                                        attrs: attributes! { id=(password_error_id) },
+                                        (error.message())
+                                    )
+                                }
+                            )
+                        )
+                    </form>
+                )
+                card_footer(
+                    button(
+                        attrs: attributes! {
+                            type="submit"
+                            form=(form_id)
+                            class="w-full"
+                        },
+                        (t!(sign_in))
+                    )
+                )
+            )
+
+            demo_accounts()
+        </main>
+    }
+}
+
+#[component]
+fn demo_accounts() -> View needs { l10n.Here } {
+    view! {
+        card(
+            attrs: attributes! { class="w-full max-w-sm" },
+            card_header(
+                card_title((t!(demo_accounts)))
+                // A text can't have markup in it, so the password follows the sentence.
+                card_description(
+                    (t!(demo_accounts.description))
+                    " "
+                    <code class="font-mono text-foreground">(admin.DEMO_PASSWORD)</code>
+                )
+            )
+            card_content(
+                <ul class="flex flex-col gap-3 text-sm">
+                    for user in admin.demo_users() {
+                        <li class="flex items-center justify-between gap-4">
+                            <div class="flex flex-col">
+                                <span class="font-medium">(user.name)</span>
+                                <span class="text-muted-foreground">(user.email)</span>
+                            </div>
+                            badge(
+                                variant: admin.ui.BadgeVariant.Outline,
+                                (admin.common.role_label(user.role))
+                            )
+                        </li>
+                    }
+                </ul>
+            )
+        )
+    }
+}
+
+@derive(http.Query)
+struct Credentials {
+    email: str,
+    password: str,
+}
+
+#[route(POST)]
+fn submit(Form(credentials): Form<Credentials>) needs { Sessions, sql.Db } fails { Error, sql.Error } {
+    let email = credentials.email
+    let password = credentials.password
+    let email_error: Option<SignInError> = if email.trim().is_empty() { .Some(.EmailMissing) } else { .None }
+    let password_error: Option<SignInError> = if password.is_empty() { .Some(.PasswordMissing) } else { .None }
+
+    if email_error.is_none() && password_error.is_none() {
+        if admin.User.authenticate(email, password)? is .Some(user) {
+            admin.sign_in(user)?
+            fail see_other(href!(shell.dashboard.page))
+        }
+        email_error = .Some(.WrongCredentials)
+    }
+
+    // Show the page again, as if it was asked for, with what was typed and what is wrong with it.
+    fail rewrite(href!(page)).method(.Get).with(SignInFailed { email, email_error, password_error })
+}

@@ -1,0 +1,45 @@
+namespace sessiondemo
+
+priv bundle App = { std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Clock.Test, clotweb.SessionOptions.Usual, sessiondemo.Database.InMemory, sessiondemo.clotapp.Live }
+
+/// The home page for a browser with these cookies.
+priv fn home(cookie: str) -> str needs { clotweb.Pages, std.sys.Stdio } { clotweb.ask(http.TestReq.get("/").header("Cookie", cookie)).body_text() ?? "" }
+/// The cookie after signing in as `name`.
+priv fn signed_in(name: str, cookie: str) -> str needs { clotweb.Pages, std.sys.Stdio } {
+    let res = clotweb.ask(http.TestReq.post("/login").header("Cookie", cookie).header("Content-Type", "application/x-www-form-urlencoded").body_text("name=$name"))
+    if res.status != 303 || res.header("Location") != .Some("/") { return "status ${res.status}" }
+    (res.header("Set-Cookie") ?? "none").to_owned().split(";")[0].clone()
+}
+
+test "signing in and out" {
+    provide { App } {
+        assert home("").contains("currently not logged in")
+        let ada = signed_in("Ada", "")
+        let bo = signed_in("Bo", "")
+        assert ada.starts_with("__Host-session=") && ada != bo
+        assert home(ada).contains("currently logged in as: Ada") && home(bo).contains("currently logged in as: Bo")
+        // Signing in always gives a new token, so nobody can choose another's beforehand.
+        assert signed_in("Eve", ada) != ada
+
+        let out = clotweb.ask(http.TestReq.post("/logout").header("Cookie", ada))
+        assert out.status == 303 && (out.header("Set-Cookie") ?? "").contains("Max-Age=0")
+        // The old cookie is worth nothing now, also for somebody who kept it.
+        assert home(ada).contains("currently not logged in") && home(bo).contains("logged in as: Bo")
+    }
+}
+test "another website can't sign a visitor in or out" {
+    provide { App } {
+        let ada = signed_in("Ada", "")
+        let res = clotweb.ask(http.TestReq.post("/logout").header("Cookie", ada).header("Origin", "https://evil.example").header("Sec-Fetch-Site", "cross-site"))
+        assert res.status == 403 && home(ada).contains("logged in as: Ada")
+    }
+}
+test "a session ends by itself" {
+    provide { App } {
+        let ada = signed_in("Ada", "")
+        std.sys.Clock.sleep(std.time.seconds(30 * 24 * 60 * 60 - 1))
+        assert home(ada).contains("logged in as: Ada")
+        std.sys.Clock.sleep(std.time.seconds(2))
+        assert home(ada).contains("currently not logged in")
+    }
+}

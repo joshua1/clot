@@ -1,0 +1,177 @@
+namespace l10n
+
+/// A number to show as a language writes it: `1,234.5` in English and `1.234,5` in German. The options are those of
+/// JavaScript's `Intl.NumberFormat`, and without them there are up to three digits after the point.
+@derive(Copy)
+pub struct Number {
+    priv value: f64
+    priv integer: Option<u64> = .None
+    priv least_fraction: Option<u64> = .None
+    priv most_fraction: Option<u64> = .None
+    priv least_significant: Option<u64> = .None
+    priv most_significant: Option<u64> = .None
+    priv grouped: bool = true
+}
+/// What a number can be made from.
+pub trait ToNumber { fn to_number(v: Self) -> f64 }
+impl ToNumber for f64 { fn to_number(v: Self) -> f64 { v } }
+impl ToNumber for u64 { fn to_number(v: Self) -> f64 { v.to_f64() } }
+impl ToNumber for u32 { fn to_number(v: Self) -> f64 { v.to_f64() } }
+impl ToNumber for u16 { fn to_number(v: Self) -> f64 { v.to_f64() } }
+impl ToNumber for u8 { fn to_number(v: Self) -> f64 { v.to_f64() } }
+impl ToNumber for i64 { fn to_number(v: Self) -> f64 { v.to_f64() } }
+impl ToNumber for i32 { fn to_number(v: Self) -> f64 { v.to_f64() } }
+impl ToNumber for i16 { fn to_number(v: Self) -> f64 { v.to_f64() } }
+impl ToNumber for i8 { fn to_number(v: Self) -> f64 { v.to_f64() } }
+
+priv const MOST_DIGITS: u64 = 21
+priv const MOST_FRACTION: u64 = 100
+pub fn Number.new(value: f64) -> Number { Number { value } }
+/// Any number: `l10n.Number.from(items.len())`.
+pub fn Number.from<T: ToNumber>(value: T) -> Number { Number { value: T.to_number(value) } }
+pub fn Number.value(n: Number) -> f64 { n.value }
+/// Fills up with zeros in front, to `count` digits before the point.
+pub fn Number.min_integer_digits(n: Number, count: u64) -> Number { let out = n; out.integer = .Some(std.num.min(count, MOST_DIGITS)); out }
+/// Fills up with zeros, to `count` digits after the point.
+pub fn Number.min_fraction_digits(n: Number, count: u64) -> Number { let out = n; out.least_fraction = .Some(std.num.min(count, MOST_FRACTION)); out }
+/// Rounds to `count` digits after the point.
+pub fn Number.max_fraction_digits(n: Number, count: u64) -> Number { let out = n; out.most_fraction = .Some(std.num.min(count, MOST_FRACTION)); out }
+/// Fills up with zeros, to `count` digits in all. With this or `max_significant_digits`, the fraction options don't count.
+pub fn Number.min_significant_digits(n: Number, count: u64) -> Number { let out = n; out.least_significant = .Some(std.num.min(count, MOST_DIGITS)); out }
+/// Rounds to `count` digits in all.
+pub fn Number.max_significant_digits(n: Number, count: u64) -> Number { let out = n; out.most_significant = .Some(std.num.min(count, MOST_DIGITS)); out }
+/// Whether there's a sign between the thousands.
+pub fn Number.grouping(n: Number, grouped: bool) -> Number { let out = n; out.grouped = grouped; out }
+/// The number as the current locale writes it.
+pub fn Number.resolve(n: Number) -> str needs { Here } { n.resolve_in(locale()) }
+pub fn Number.resolve_in(n: Number, locale: Locale) -> str { number_text(n, style_of(locale.tag.canonical())) }
+
+/// How a language writes numbers.
+priv struct Style { digits: Vec<str>, point: str, group: str, before: str, after: str, first: u64, other: u64, least: u64 }
+/// The row of the nearest locale in `table`, whose rows are 11 letters for the locale and `wide` for the value.
+priv fn nearest(table: str, wide: u64, steps: Vec<str>) -> u64 {
+    for s in steps { if place_of(table, 11, wide, s) is .Some(at) { return at } }
+    place_of(table, 11, wide, "und") ?? 0
+}
+/// Where the value of `key` is in a table of sorted rows, which have `name` letters for the key.
+priv fn place_of(table: str, name: u64, wide: u64, key: str) -> Option<u64> {
+    let row = name + wide
+    let low: u64 = 0
+    let high = table.len() / row
+    while low < high {
+        let middle = (low + high) / 2
+        let at = middle * row
+        let order: i64 = 0
+        let i: u64 = 0
+        while i < name && order == 0 {
+            let want: u8 = if i < key.len() { key.byte(i) } else { ' ' }
+            order = want.to_i64() - table.byte(at + i).to_i64()
+            i += 1
+        }
+        if order == 0 { return if key.len() <= name { .Some(at + name) } else { .None } }
+        if order < 0 { high = middle } else { low = middle + 1 }
+    }
+    .None
+}
+/// Row `i` of a list of texts, whose places are in `places`.
+priv fn row_of(texts: str, places: str, i: u64) -> str { texts[fluent.number_at(places, i * 3, 3)..fluent.number_at(places, i * 3 + 3, 3)].clone() }
+priv fn style_of(tag: fluent.Tag) -> Style {
+    let parts = row_of(STYLES, STYLES_AT, fluent.number_at(NUMBERS, nearest(NUMBERS, 1, tag.chain()), 1)).split("|")
+    let digits: Vec<str> = []
+    for c in parts[0].chars() { let d = ""; std.text.push_char(mut d, c); digits.push(d) }
+    let sizes = parts[5].clone()
+    Style {
+        digits, point: parts[1].clone(), group: parts[2].clone(), before: parts[3].clone(), after: parts[4].clone()
+        first: (sizes.byte(0) - '0').to_u64(), other: (sizes.byte(1) - '0').to_u64(), least: (sizes.byte(2) - '0').to_u64()
+    }
+}
+
+/// A number in digits: `whole` of them come before the point.
+priv struct Digits { negative: bool, all: Vec<u8>, whole: i64 }
+/// `None` when the number has no digits, such as one divided by zero.
+priv fn digits_of(value: f64) -> Option<Digits> {
+    let text = "$value"
+    let out = Digits { negative: false, all: [], whole: 0 }
+    let i: u64 = 0
+    if text.starts_with("-") { out.negative = true; i = 1 }
+    let point = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '.' { point = true } else if c == 'e' || c == 'E' {
+            let e: Option<i64> = (try std.num.parse_i64(text[i + 1..].clone().replace("+", ""))).ok()
+            let .Some(power) = e else { return .None }
+            out.whole += power
+            break
+        } else if c >= '0' && c <= '9' { out.all.push(c - '0'); if !point { out.whole += 1 } } else { return .None }
+        i += 1
+    }
+    if out.all.is_empty() { return .None }
+    // No zeros in front.
+    let zeros: u64 = 0
+    while zeros < out.all.len() && out.all[zeros] == 0 { zeros += 1 }
+    if zeros == out.all.len() { out.all = []; out.whole = 0 } else { out.all = out.all.slice(zeros, out.all.len()); out.whole -= zeros.to_i64() }
+    .Some(out)
+}
+/// Rounds to `keep` digits after the point, and a half away from zero. Then no zero is left at the end.
+priv fn round(mut d: Digits, keep: i64) {
+    let kept = d.whole + keep
+    if kept < d.all.len().to_i64() {
+        let up = kept >= 0 && d.all[kept.to_u64()] >= 5
+        d.all = if kept > 0 { d.all.slice(0, kept.to_u64()) } else { [] }
+        if up {
+            let i = d.all.len()
+            while i > 0 && d.all[i - 1] == 9 { i -= 1 }
+            if i == 0 { d.all = [1]; d.whole = if kept > 0 { d.whole + 1 } else { 1 - keep } } else { d.all = d.all.slice(0, i); d.all[i - 1] = d.all[i - 1] + 1 }
+        }
+    }
+    while !d.all.is_empty() && d.all[d.all.len() - 1] == 0 { let _ = try d.all.pop() }
+    if d.all.is_empty() { d.whole = 0 }
+}
+/// The digits to show: those before the point, and those after it.
+priv fn rounded(n: Number) -> Option<(bool, Vec<u8>, Vec<u8>)> {
+    let .Some(d) = digits_of(n.value) else { return .None }
+    let least_after: i64 = 0
+    if n.least_significant is .None && n.most_significant is .None {
+        let least = n.least_fraction ?? 0
+        round(mut d, std.num.max(n.most_fraction ?? 3, least).to_i64())
+        least_after = least.to_i64()
+    } else {
+        let least = n.least_significant ?? 1
+        let most = std.num.max(n.most_significant ?? MOST_DIGITS, least)
+        // Zero has one digit.
+        let start = if d.all.is_empty() { 1 } else { d.whole }
+        round(mut d, most.to_i64() - start)
+        // Rounding can add a digit, as from 999 to 1000.
+        let now = if d.all.is_empty() { 1 } else { d.whole }
+        least_after = least.to_i64() - now
+    }
+    let whole: Vec<u8> = []
+    let after: Vec<u8> = []
+    let i: i64 = 0
+    while i < d.whole { whole.push(if i < d.all.len().to_i64() { d.all[i.to_u64()] } else { 0 }); i += 1 }
+    // Zeros between the point and the first digit.
+    i = d.whole
+    while i < d.all.len().to_i64() { after.push(if i < 0 { 0 } else { d.all[i.to_u64()] }); i += 1 }
+    while after.len().to_i64() < least_after { after.push(0) }
+    let wide = n.integer ?? 1
+    if whole.len() < std.num.max(wide, 1) {
+        let padded: Vec<u8> = []
+        for _ in whole.len()..std.num.max(wide, 1) { padded.push(0) }
+        for x in whole { padded.push(x) }
+        whole = padded
+    }
+    .Some((d.negative, whole, after))
+}
+priv fn number_text(n: Number, s: Style) -> str {
+    let .Some(r) = rounded(n) else { return if n.value != n.value { "NaN" } else if n.value > 0.0 { "inf" } else { "-inf" } }
+    let out = if r.0 { s.before.clone() } else { "" }
+    let count = r.1.len()
+    for i in 0..count {
+        out.push(s.digits[r.1[i].to_u64()])
+        let left = count - i - 1
+        if n.grouped && left > 0 && count >= s.first + s.least && left >= s.first && (left - s.first) % s.other == 0 { out.push(s.group) }
+    }
+    if !r.2.is_empty() { out.push(s.point); for x in r.2 { out.push(s.digits[x.to_u64()]) } }
+    if r.0 { out.push(s.after) }
+    out
+}

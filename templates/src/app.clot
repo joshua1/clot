@@ -1,0 +1,146 @@
+namespace NAME
+
+//? module
+// This file is `/`. The files in the folder `app` beside it are the addresses below it.
+module_router!()
+
+//? end
+//? font
+/// The FAMILY font family, loaded from Fontsource.
+const FONT: Font = fontsource_font!(FONT, weight: [400, 700], style: Normal)
+
+//? end
+ROOT_LAYOUT
+fn root(slot: Slot) -> View {
+    view! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <title>"TITLE"</title>
+                //? tailwind
+                <link rel="stylesheet" href=(tailwind.stylesheet!())>
+                //? else
+                <link rel="stylesheet" href=(asset!("styles.css"))>
+                //? end
+                //? font
+                font.link(font: FONT)
+                //? end
+                //? runtime
+                runtime.script()
+                //? end
+                //? htmx
+                <script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.10/dist/htmx.min.js"></script>
+                //? end
+                //? datastar
+                <script
+                    type="module"
+                    src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.2/bundles/datastar.js"
+                ></script>
+                //? end
+                //? alpine_ajax
+                // `defer` ensures that Alpine initializes after the page body has been parsed.
+                <script
+                    defer=""
+                    src="https://cdn.jsdelivr.net/npm/@imacrayon/alpine-ajax@0.12.4/dist/cdn.min.js"
+                ></script>
+                <script defer="" src="https://cdn.jsdelivr.net/npm/alpinejs@3.15.0/dist/cdn.min.js"></script>
+                //? end
+                dev.script()
+            </head>
+            //? own_font
+            <body style=("font-family: \"${FONT.family()}\", sans-serif")>
+                (slot)
+            </body>
+            //? else
+            <body>(slot)</body>
+            //? end
+        </html>
+    }
+}
+
+HOME_PAGE
+fn home() -> View {
+    view! {
+        //? ui
+        <main class="mx-auto max-w-2xl px-4 py-16">
+            card(
+                card_header(
+                    card_title(
+                        icon(
+                            data: iconify_icon!("lucide:sparkles"),
+                            attrs: attributes! { class="inline-block" }
+                        )
+                        " "
+                        "TITLE"
+                    )
+                    card_description(
+                        "Edit "
+                        <code>"src/app.clot"</code>
+                        " and save to see your changes."
+                    )
+                )
+                //? example
+                card_content(
+                    // A link styled like a button, with the button component's classes.
+                    <a
+                        class=(ui.button_variants(ui.ButtonVariant.Primary, ui.ButtonSize.Md))
+                        href=(href!(todos.page))
+                    >
+                        "Todo example"
+                    </a>
+                )
+                //? end
+            )
+        </main>
+        //? else
+        //? tailwind
+        <main class="mx-auto max-w-2xl px-4 py-16">
+            <h1 class="text-3xl font-bold">
+                //? icons
+                icon(
+                    data: iconify_icon!("SPARKLES"),
+                    attrs: attributes! { class="inline-block" }
+                )
+                " "
+                //? end
+                "TITLE"
+            </h1>
+            <p class="mt-4">
+                "Edit "
+                <code>"src/app.clot"</code>
+                " and save to see your changes."
+            </p>
+            //? example
+            <p class="mt-4">
+                <a class="text-blue-600 underline" href=(href!(todos.page))>
+                    "Todo example"
+                </a>
+            </p>
+            //? end
+        </main>
+        //? else
+        <main>
+            //? icons
+            <h1>
+                icon(data: iconify_icon!("SPARKLES"))
+                " "
+                "TITLE"
+            </h1>
+            //? else
+            <h1>"TITLE"</h1>
+            //? end
+            <p>
+                "Edit "
+                <code>"src/app.clot"</code>
+                " and save to see your changes."
+            </p>
+            //? example
+            <p><a href=(href!(todos.page))>"Todo example"</a></p>
+            //? end
+        </main>
+        //? end
+        //? end
+    }
+}

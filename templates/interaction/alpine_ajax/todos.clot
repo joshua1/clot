@@ -1,0 +1,136 @@
+namespace NAME.todos
+
+// Alpine AJAX submits these forms in the background, follows the redirect back to
+// this page, and replaces only the elements named by `x-target`. Without JavaScript,
+// the forms submit normally.
+TODOS_PAGE
+fn page() -> ViewNEEDS {
+    let todos = LIST.list()FAIL
+
+    view! {
+        <mainMAIN>
+            //? ui
+            <h1 class="text-3xl font-semibold tracking-tight">"Todos"</h1>
+            //? else
+            <h1HEADING>"Todos"</h1>
+            //? end
+            //? ui
+            <form
+                class="mt-4 flex gap-2"
+                id="new_todo"
+                method="post"
+                action=(href!(create))
+                x-target="new_todo todos"
+            >
+                input(
+                    attrs: attributes! {
+                        type="text"
+                        name="title"
+                        placeholder="What needs doing?"
+                        required=""
+                    }
+                )
+                button(attrs: attributes! { type="submit" }, "Add")
+            </form>
+            //? else
+            <form
+                //? tailwind
+                class="mt-4"
+                //? end
+                id="new_todo"
+                method="post"
+                action=(href!(create))
+                x-target="new_todo todos"
+            >
+                <input
+                    //? tailwind
+                    class="rounded border px-2 py-1"
+                    //? end
+                    type="text"
+                    name="title"
+                    placeholder="What needs doing?"
+                    required=""
+                >
+                " "
+                <buttonBUTTON type="submit">"Add"</button>
+            </form>
+            //? end
+            <div id="todos">
+                if todos.is_empty() {
+                    <pMT4>"Nothing to do."</p>
+                } else {
+                    <ulSPACED>
+                        for todo in todos {
+                            <liROW>
+                                <form
+                                    method="post"
+                                    action=(href!(TODO_AT.toggle, todo_id: todo.id))
+                                    x-target="todos"
+                                >
+                                    //? ui
+                                    button(
+                                        variant: NAME.ui.ButtonVariant.Outline,
+                                        size: NAME.ui.ButtonSize.Sm,
+                                        attrs: attributes! { type="submit" },
+                                        if todo.done {
+                                            "Undo"
+                                        } else {
+                                            "Done"
+                                        }
+                                    )
+                                    //? else
+                                    <buttonBUTTON type="submit">
+                                        if todo.done {
+                                            "Undo"
+                                        } else {
+                                            "Done"
+                                        }
+                                    </button>
+                                    //? end
+                                </form>
+                                if todo.done {
+                                    <s>(todo.title)</s>
+                                } else {
+                                    <span>(todo.title)</span>
+                                }
+                                <form
+                                    method="post"
+                                    action=(href!(TODO_AT.delete, todo_id: todo.id))
+                                    x-target="todos"
+                                >
+                                    //? ui
+                                    button(
+                                        variant: NAME.ui.ButtonVariant.Ghost,
+                                        size: NAME.ui.ButtonSize.Sm,
+                                        attrs: attributes! { type="submit" },
+                                        "Delete"
+                                    )
+                                    //? else
+                                    <buttonBUTTON type="submit">
+                                        "Delete"
+                                    </button>
+                                    //? end
+                                </form>
+                            </li>
+                        }
+                    </ul>
+                }
+            </div>
+        </main>
+    }
+}
+
+/// The fields of the form that adds a todo.
+@derive(http.Query)
+struct NewTodo {
+    title: str
+}
+
+CREATE_ROUTE
+fn create(Form(new_todo): Form<NewTodo>)ROUTE_NEEDS {
+    let title = new_todo.title.trim()
+    if !title.is_empty() { LIST.add(title)FAIL }
+
+    // Redirect back to the list, so a reload does not submit the form again.
+    fail see_other(href!(page))
+}

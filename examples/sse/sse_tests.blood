@@ -1,0 +1,19 @@
+namespace ssedemo
+
+// In a test a stream ends by itself after 64 events, without waiting between them.
+test "ticks go on from the last one a browser saw" {
+    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, ssedemo.clotapp.Live } {
+        let first = clotweb.ask(http.TestReq.get("/ticks"))
+        assert first.header("Content-Type") is .Some("text/event-stream")
+        let text = first.body_text() ?? ""
+        assert text.starts_with("event: tick\ndata: 0\nid: 0\nretry: 1000\n\nevent: tick\ndata: 1\n")
+        let next = clotweb.ask(http.TestReq.get("/ticks").header("Last-Event-ID", "41")).body_text() ?? ""
+        assert next.starts_with("event: tick\ndata: 42\nid: 42\n")
+    }
+}
+test "a job reports how far it is, and ends" {
+    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, ssedemo.clotapp.Live } {
+        let text = clotweb.ask(http.TestReq.get("/job")).body_text() ?? ""
+        assert text.starts_with("event: progress\ndata: {\"percent\":0}\n\n") && text.ends_with("data: {\"percent\":90}\n\nevent: done\ndata: finished\n\n")
+    }
+}

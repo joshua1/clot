@@ -1,0 +1,94 @@
+namespace clot
+
+/// Browser state: an id on the wire and the value this render started with.
+pub struct Signal { pub id: str, pub value: i64 }
+
+/// What a hole may hold.
+pub trait Fragment { fn put(v: Self, mut b: ViewBuilder) }
+
+pub struct View { pub markup: str = "" }
+pub fn View.as_str(v: View) -> str { v.markup.clone() }
+
+/// One token of a `$( .. )` expression: template text, or a captured value.
+priv enum Tok { Text(str), Sig(str, i64), Num(i64) }
+
+pub struct ViewBuilder {
+    priv out: str
+    priv depth: u64
+    priv toks: Vec<Tok>
+    priv in_attr: bool
+}
+
+@interpolator
+pub fn begin(_holes: u64, _static_bytes: u64) -> ViewBuilder {
+    ViewBuilder { out: "", depth: 0, toks: [], in_attr: false }
+}
+
+pub fn ViewBuilder.lit(mut b: ViewBuilder, chunk: str) {
+    let run: str = ""
+    let i: u64 = 0
+    while i < chunk.len() {
+        let c = chunk.byte(i)
+        if b.depth == 0 && c == '$' && i + 1 < chunk.len() && chunk.byte(i + 1) == '(' {
+            b.out.push(run)
+            run = ""
+            b.in_attr = b.out.ends_with("=")
+            b.depth = 1
+            i += 2
+            continue
+        }
+        if b.depth > 0 && c == '(' { b.depth += 1 }
+        if b.depth > 0 && c == ')' {
+            b.depth -= 1
+            if b.depth == 0 {
+                b.toks.push(.Text(run.clone()))
+                run = ""
+                close_expr(mut b)
+                i += 1
+                continue
+            }
+        }
+        run.push(chunk[i..i + 1])
+        i += 1
+    }
+    if b.depth > 0 { b.toks.push(.Text(run)) } else { b.out.push(run) }
+}
+
+pub fn ViewBuilder.val<T: Fragment>(mut b: ViewBuilder, value: T) { T.put(value, mut b) }
+pub fn ViewBuilder.finish(move b: ViewBuilder) -> View { View { markup: b.out.clone() } }
+
+/// The same tokens twice: as JavaScript, and evaluated here for the first render.
+priv fn close_expr(mut b: ViewBuilder) {
+    let js: str = ""
+    let shown: i64 = 0
+    let add = false
+    for t in b.toks {
+        match t {
+            .Text(s) => { js.push(s); if s.contains("+") { add = true } }
+            .Sig(id, v) => { js.push("cx.signal(\"$id\")"); shown = if add { shown + v } else { v } }
+            .Num(n) => { js.push("$n"); shown = if add { shown + n } else { n } }
+        }
+    }
+    if b.in_attr { b.out.push("\"${esc(js)}\"") } else { b.out.push("<!--expr:${esc(js)}-->$shown<!--/expr-->") }
+    b.toks = []
+}
+
+priv fn esc(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }
+
+impl Fragment for str {
+    fn put(v: Self, mut b: ViewBuilder) { b.out.push(esc(v)) }
+}
+impl Fragment for i64 {
+    fn put(v: Self, mut b: ViewBuilder) { if b.depth > 0 { b.toks.push(.Num(v)) } else { b.out.push("$v") } }
+}
+impl Fragment for Signal {
+    fn put(v: Self, mut b: ViewBuilder) { b.toks.push(.Sig(v.id.clone(), v.value)) }
+}
+impl Fragment for View {
+    fn put(v: Self, mut b: ViewBuilder) { b.out.push(v.markup) }
+}
+impl Fragment for Vec<View> {
+    fn put(v: Self, mut b: ViewBuilder) { for x in v { b.out.push(x.markup) } }
+}
+impl Fragment for () { fn put(_v: Self, mut _b: ViewBuilder) {} }
+

@@ -1,0 +1,33 @@
+namespace livedemo.error_handling
+
+// A failed emission can be caught instead of ending the `live!`, so it can
+// emit a fallback in its place.
+#[page]
+pub fn page() -> View needs { std.sys.Clock } {
+    view! {
+        <h1>"Error handling"</h1>
+        (live! {
+            emit! { <p>"Loading..."</p> }
+            emit! { content() } catch {
+                error => emit! {
+                    <p>
+                        "The content is unavailable: "
+                        (error.message)
+                    </p>
+                }
+            }
+        })
+    }
+}
+
+#[component]
+fn content() -> View needs { std.sys.Clock } fails { Error } {
+    let content = load_content()?
+    view! { <p>(content)</p> }
+}
+
+// Stands in for an upstream service that is down.
+fn load_content() -> str needs { std.sys.Clock } fails { Error } {
+    std.sys.Clock.sleep(std.time.seconds(1))
+    fail Error { message: "the upstream service is unreachable", ..internal_server_error() }
+}

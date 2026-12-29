@@ -1,0 +1,84 @@
+namespace clotc
+
+priv fn laid_out(text: str) -> str { only(text, FORMATTED.to_vec()) }
+priv fn only(text: str, names: Vec<str>) -> str {
+    match format(Source { path: "app.clot", text: text.clone() }, names) { .Ok(t) => t, .Err(p) => "${p.line}:${p.column}: ${p.message}" }
+}
+/// Whether `text` becomes `want`, and stays that.
+priv fn becomes(text: str, want: str) -> bool {
+    let got = laid_out(text)
+    if got != want { dbg(got.clone()) }
+    got == want && laid_out(want) == want
+}
+
+test "what fits stays on one line, and what doesn't gets a line for each thing" {
+    assert becomes("fn a() { view!{<a   href = \"/x\"  (attrs)  disabled>\"y\"</a>} }", "fn a() { view! { <a href=\"/x\" (attrs) disabled>\"y\"</a> } }")
+    assert becomes("view! { <p>\"one\" \"two\"</p> }", "view! {\n    <p>\n        \"one\"\n        \"two\"\n    </p>\n}")
+    assert becomes("    view! { <br/><p></p> }", "    view! {\n        <br />\n        <p></p>\n    }")
+    let class = "a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h i j k l m n o p q r s t u"
+    assert becomes("view! { <p id=\"x\" class=\"$class\">\"y\"</p> }", "view! {\n    <p\n        id=\"x\"\n        class=\"$class\"\n    >\n        \"y\"\n    </p>\n}")
+    assert becomes("view! {   }\nview! {}\nclass!()", "view! {}\nview! {}\nclass!()")
+}
+test "control flow has lines of its own" {
+    assert becomes(
+        "view! { if a > 1 { \"x\" } else if b {} else { <br> } for x in y { (x) } match z { Some(q) if q > 1 => \"a\", None => { \"b\" } _ => <p></p> } let w = 1; }"
+        "view! {\n    if a > 1 {\n        \"x\"\n    } else if b {} else {\n        <br>\n    }\n    for x in y {\n        (x)\n    }\n    match z {\n        Some(q) if q > 1 => \"a\",\n        None => {\n            \"b\"\n        }\n        _ => <p></p>,\n    }\n    let w = 1;\n}"
+    )
+    assert becomes("view! { <ul>#[key(x.id)] for x in y { if x.off { continue; } <li>(x.name)</li> }</ul> }", "view! {\n    <ul>\n        #[key(x.id)]\n        for x in y {\n            if x.off {\n                continue;\n            }\n            <li>(x.name)</li>\n        }\n    </ul>\n}")
+    // A `let` may end with its line, which then has to stay.
+    assert becomes("view! {\n  let a = 1\n  (a)\n}", "view! {\n    let a = 1\n    (a)\n}")
+}
+test "white space beside text without quotes stays, as it shows on the page" {
+    for text in [
+        "view! { <p>Hi (name), welcome back</p> }", "view! { <p>Hi<b>you</b> there</p> }", "view! { <p> a </p> }", "view! { <p>a  (b)   c</p> }",
+        "view! { <p>Don't \"panic\": it's fine, isn't it</p> }", "view! { <p>(a)b</p> }",
+    ] { assert becomes(text, text) }
+    // A line's end is a space there, so lines stay lines.
+    assert becomes("view! { <p>one\n two <b>three</b>\n\n\n (four)</p> }", "view! {\n    <p>\n        one\n        two <b>three</b>\n\n        (four)\n    </p>\n}")
+    // The tag's own line would add nothing, so long text may leave it, unless a space is there.
+    let long = "a text that goes on and on and on, and on, and then some more, until it is too long for a line"
+    assert becomes("view! { <p>$long</p> }", "view! {\n    <p>\n        $long\n    </p>\n}")
+    assert becomes("view! { <p> $long</p> }", "view! {\n    <p> $long\n    </p>\n}")
+    assert becomes("view! { match a { 1 => Hello, you,\n _ => (b) } }", "view! {\n    match a {\n        1 => Hello, you,\n        _ => (b),\n    }\n}")
+}
+test "comments stay where they are" {
+    assert becomes(
+        "view! { // top\n <p>\"a\"</p> // behind\n // above\n\n <ul // why\n id=\"x\">\n // only this\n </ul>\n // last\n }"
+        "view! {\n    // top\n    <p>\"a\"</p> // behind\n    // above\n\n    <ul\n        // why\n        id=\"x\"\n    >\n        // only this\n    </ul>\n    // last\n}"
+    )
+    assert becomes("view! { card(a: 1, // one\n b: 2\n // end\n ) }", "view! {\n    card(\n        a: 1, // one\n        b: 2\n        // end\n    )\n}")
+    assert becomes("view! { <p>Hi // note\n there</p> }", "view! {\n    <p>\n        Hi // note\n        there\n    </p>\n}")
+    // One in a place clot can't keep it isn't lost: the file stays as it is.
+    assert laid_out("view! { <p id // why\n =\"x\"></p> }").contains("without losing something")
+}
+test "Blood keeps its own lines, and moves along with them" {
+    assert becomes(
+        "view! { <button @click=$$(async |_e| {\n    save().await;\n\n\n      done.set(true);\n})>\"Save\"</button> }"
+        "view! {\n    <button\n        @click=$$(async |_e| {\n            save().await;\n\n              done.set(true);\n        })\n    >\n        \"Save\"\n    </button>\n}"
+    )
+    // Text over several lines is part of the page.
+    assert becomes("view! { <pre>\"a\n  b\"</pre> <script>let x = `\n  y`;</script> }", "view! {\n    <pre>\"a\n  b\"</pre>\n    <script>let x = `\n  y`;</script>\n}")
+    assert becomes("view! { (f(a, // why\n)) }", "view! {\n    (f(a, // why\n    ))\n}")
+}
+test "macros in macros are laid out too, and those in code" {
+    assert becomes("view! { button(attrs: attributes!{type=\"submit\",  disabled=(true)}, \"Add\") }", "view! { button(attrs: attributes! { type=\"submit\" disabled=(true) }, \"Add\") }")
+    assert becomes("live! {\n    loop { emit! {<p>(n)</p><b></b>}?; pause(1) }\n}", "live! {\n    loop { emit! {\n        <p>(n)</p>\n        <b></b>\n    }?; pause(1) }\n}")
+    assert becomes("let c = class!(\"a\",\"b\" if x,)", "let c = class!(\"a\", \"b\" if x)")
+    let long = "a rather long list of classes for this"
+    assert becomes("let c = class!(\"$long\", \"$long\" if x, \"c\" if y else \"d\")", "let c = class!(\n    \"$long\",\n    \"$long\" if x,\n    \"c\" if y else \"d\",\n)")
+    // In a comment or text it's no macro.
+    for text in ["// view!{<p></p>}\n", "let a = \"view!{<p></p>}\"", "/// Write `view!{}`.\nfn a() {}"] { assert becomes(text, text) }
+}
+test "files, fonts and links" {
+    assert becomes("asset!(\"./logo.png\",rename:\"x\")", "asset!(\"./logo.png\", rename: \"x\")")
+    assert becomes("href!(post,post_id:42)", "href!(post, post_id: 42)")
+    assert becomes(
+        "font! { \"Inter\", @font-face { src: url(\"./a.woff2\") format(\"woff2\"); font-weight: 400 } @font-face { src: url(asset!(\"./b.woff2\")) } }"
+        "font! {\n    \"Inter\",\n    @font-face {\n        src: url(\"./a.woff2\") format(\"woff2\");\n        font-weight: 400;\n    }\n    @font-face { src: url(asset!(\"./b.woff2\")) }\n}"
+    )
+}
+test "only the macros that are asked for, and mistakes with their place" {
+    assert only("view! {<p></p>}\nclass!(\"a\",\"b\")", ["class"]) == "view! {<p></p>}\nclass!(\"a\", \"b\")"
+    assert laid_out("fn a() {\n    view! { <p>\"x\"</b> }\n}").starts_with("2:")
+    assert laid_out("view! { <p>\"x\" }").contains("never closed")
+}

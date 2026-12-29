@@ -1,0 +1,728 @@
+namespace clotweb
+
+// Serving compiled pages. The connection thread only moves bytes: pages render on a pool of workers, a
+// page's slow regions render on workers of their own after the page is sent, and what stays open has threads
+// of its own too (live.blood).
+
+/// The address of a page, such as `/posts/{id}`, of a shard or of a procedure, and the number it's
+/// known by. With `any` it answers every method, as the page for unknown addresses does.
+pub struct Route { pub pattern: str, pub id: u64, pub any: bool = false }
+
+/// A file built into the program: a stylesheet, or what `asset!("./logo.svg")` names. Its
+/// address holds a hash of its content. `packed` says its text is base64, for what isn't text.
+pub struct File { pub content_type: str, pub text: str, pub packed: bool = false }
+priv fn File.answer(move f: File) -> http.Response {
+    let File { content_type, text, packed } = move f
+    // This takes a third of a millisecond for 2 MB.
+    let data = if packed { std.enc.base64_decode_vec(text, .Standard) ?? [] } else { std.bytes.of_str(text) }
+    http.Response.bytes(200, move data).with_content_type(content_type).with_header("Cache-Control", FOREVER)
+}
+
+/// An app's pages. The compiler writes the layer, `YOUR_APP.clotapp.Live`. Several threads use it at once,
+/// so Blood refuses to start an app with a service that only one of them may use. `l` is what those threads
+/// share, for whatever is live in what they render.
+pub service Pages {
+    fn routes() -> Vec<Route>;
+    /// Renders a page in its layouts, for the request that asks for it.
+    fn page(id: u64, req: http.Request, mut o: Out, l: view Lines) -> Answer;
+    /// Renders the component of a `suspense`, and says why when it failed.
+    fn part(kind: u64, args: str, mut o: Out, l: view Lines) -> Option<Error>;
+    /// Renders a component with a `live!` as run `run`, for as long as that goes on, and says why when it failed. A
+    /// page or shard also gets the request it's for.
+    fn live(_kind: u64, _args: str, _req: Option<http.Request>, mut _o: Out, _l: view Lines, _run: RunId) -> Option<Error> { .Some(internal_server_error()) }
+    /// Does anything in the app stay open?
+    fn has_live() -> bool { false }
+    /// Can more of that wait than there are threads for it? See [[Stacks]], which an app that has any provides.
+    fn is_many() -> bool { false }
+    /// [[Stacks.run]] with the app's own.
+    fn on_stack(_stack: u64, _who: u64, job: () -> ()) -> u64 {
+        job()
+        STACK_DONE
+    }
+    /// [[Lines.nap]] with them.
+    fn nap(_l: view Lines, _id: RunId, _until: Option<u64>) {}
+    /// Renders fallback `kind` of an `error_boundary` that something in a `suspense` failed in. Gives the
+    /// error back, or another, when the fallback doesn't take it.
+    fn fallback(_kind: u64, move error: Error, mut _o: Out, _l: view Lines) -> Option<Error> { .Some(error) }
+    /// The addresses the browser asks for a shard at.
+    fn shards() -> Vec<Route> { [] }
+    /// Renders a shard again, with arguments from the browser.
+    fn shard(_id: u64, _args: Sent, _req: http.Request, mut _o: Out, _l: view Lines) -> Answer { .Failed }
+    /// The addresses the browser calls procedures at.
+    fn procedures() -> Vec<Route> { [] }
+    /// Runs a procedure with arguments from the browser and writes its result for it.
+    fn procedure(_id: u64, _args: Sent, _req: http.Request, mut _o: Out, _l: view Lines) -> Answer { .Failed }
+    /// The app's API routes.
+    fn endpoints() -> Vec<Endpoint> { [] }
+    /// Answers API route `id`, its place in [[endpoints]]. One that keeps something open is run `run`.
+    fn endpoint(_id: u64, _req: http.Request, _l: view Lines, _run: Option<RunId>) -> Answer { .Failed }
+    /// The addresses of something beside the app that answers for itself, such as blood-rpc. It runs on
+    /// threads of its own, so however slow it is, pages aren't held up.
+    fn mounts() -> Vec<Endpoint> fails { http.RouteConflict } { [] }
+    /// Answers the request for mount `meta.route_id`, its place in [[mounts]].
+    fn mounted(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(respond(not_found())) }
+    /// The built-in file called `name`.
+    fn file(name: str) -> Option<File>;
+}
+
+/// Names one response. Both numbers are kept as they are: were they mixed into one, two visitors
+/// could end up with the same name, and one would be sent the other's regions.
+@derive(Copy, Eq, Hash)
+pub struct Reply {
+    priv connection: u64, priv request: u64
+    /// It goes over a WebSocket, whose number `connection` is then.
+    priv socket: bool = false
+}
+
+priv const HTML_TYPE: str = "text/html; charset=utf-8"
+priv const ROUTE_SCRIPT: u32 = 1_000_000
+priv const ROUTE_FILE: u32 = 1_000_001
+/// Page `n` is route `ROUTE_PAGES + n`. Smaller numbers belong to whatever is mounted beside.
+priv const ROUTE_PAGES: u32 = 1_000_002
+/// A page that answers every method has a number for each of them, as the router wants: page `n` is also
+/// routes `ROUTE_ANY + n * 8` and up.
+priv const ROUTE_ANY: u32 = 1_500_000
+/// Page `n`, asked for again by the browser script with the values of its signals.
+priv const ROUTE_AGAIN: u32 = 2_000_000
+priv const ROUTE_SHARDS: u32 = 3_000_000
+priv const ROUTE_CALLS: u32 = 4_000_000
+/// Endpoint `n` is route `ROUTE_API + n`, and mount `n` is `ROUTE_MOUNTS + n`.
+priv const ROUTE_API: u32 = 5_000_000
+priv const ROUTE_MOUNTS: u32 = 6_000_000
+priv const FRAMES_TYPE: str = "application/x-ndjson"
+/// The address changes with the content, so browsers may keep it for good.
+priv const FOREVER: str = "public, max-age=31536000, immutable"
+
+priv fn reply_of(meta: http.RequestMeta) -> Reply { Reply { connection: meta.conn_id.raw(), request: meta.request_id } }
+
+/// What an answer is for: the response it goes in, and whether that is on a connection the browser keeps open.
+@derive(Copy)
+priv struct Way { priv flight: Reply, priv connected: bool = false }
+
+/// The number of the route a request is for. The browser script asks for a page again with POST, also
+/// when the app has a POST route of its own at that address, or the page answers every method.
+priv fn route_of(meta: http.RequestMeta, req: http.Request, endpoints: Vec<Endpoint>) -> u32 {
+    if meta.route_id >= ROUTE_PAGES && meta.route_id < ROUTE_AGAIN {
+        let page = if meta.route_id < ROUTE_ANY { meta.route_id - ROUTE_PAGES } else { (meta.route_id - ROUTE_ANY) / 8 }
+        return page + if req.method() is .Post && from_script(req) { ROUTE_AGAIN } else { ROUTE_PAGES }
+    }
+    if meta.route_id < ROUTE_API || meta.route_id >= ROUTE_MOUNTS { return meta.route_id }
+    let page = endpoints[(meta.route_id - ROUTE_API).to_u64()].page ?? return meta.route_id
+    if req.method() is .Post && from_script(req) { ROUTE_AGAIN + page.to_u32() } else { meta.route_id }
+}
+priv fn from_script(req: http.Request) -> bool { req.header("x-topcoat-runtime") == .Some("true") }
+
+/// Turns away a request that another website had a visitor's browser send, and one to call a procedure
+/// or render something again that isn't from the app's own pages.
+priv fn refusal(route: u32, req: http.Request, endpoints: Vec<Endpoint>) -> Option<Error> {
+    if route < ROUTE_AGAIN || route >= ROUTE_MOUNTS { return .None }
+    if route >= ROUTE_API { return if endpoints[(route - ROUTE_API).to_u64()].origins.allows(req) { .None } else { .Some(forbidden()) } }
+    if !OriginPolicy.allows(OriginPolicy {}, req) { return .Some(forbidden()) }
+    if route < ROUTE_SHARDS && !from_script(req) { return .Some(method_not_allowed("GET, HEAD")) }
+    // Another site can send a form without being asked first, but not this type.
+    if media_type(req) != "application/json" { return .Some(bad_request("expected request with `Content-Type: application/json`")) }
+    .None
+}
+
+/// The answer when something failed for a reason that is the app's own business. It's reported here.
+priv fn failed(what: str) -> http.Outcome needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("clot: $what failed")
+    http.Outcome.Reply(respond(internal_server_error()))
+}
+/// What the browser script is told when it sends something that doesn't fit.
+pub fn unfit() -> Error { bad_request("this doesn't fit what the page asks for") }
+priv fn refused_call() -> http.Outcome { http.Outcome.Reply(respond(unfit())) }
+
+/// Sends an answer of the app's own. A 500 is reported, whether the app gave it or a layer made it of
+/// something that failed.
+priv fn own_answer(move r: http.Response, what: str) -> http.Outcome needs { std.sys.Stdio } {
+    let why = take_why(mut r)
+    if r.status == 500 { std.sys.Stdio.eprintln("clot: $what failed$why") }
+    http.Outcome.Reply(r)
+}
+
+/// `GET` for `Method.Get`.
+priv fn verb(m: http.Method) -> str {
+    let parts = std.text.show(m).split(".")
+    std.text.ascii_upper_str(parts[parts.len() - 1].clone())
+}
+priv fn pattern_of(routes: Vec<Route>, id: u64) -> str {
+    for r in routes { if r.id == id { return r.pattern.clone() } }
+    "?"
+}
+
+/// Runs the procedure a request calls. The result is JSON, and so is a mistake the procedure returns
+/// as a value. One that fails is a 500 that says no more.
+priv fn call(id: u64, req: http.Request, l: view Lines) -> http.Outcome needs { Pages, std.sys.Stdio } {
+    let args = read_call(req.body_bytes()) catch { Unfit {} => return refused_call() }
+    let o = Out.new(256)
+    match Pages.procedure(id, args, req, mut o, l) {
+        .Done => http.Outcome.Reply(called(mut o))
+        .Refused => refused_call()
+        .Reply(r) => own_answer(r, "the procedure ${pattern_of(Pages.procedures(), id)}")
+        .Failed => failed("the procedure ${pattern_of(Pages.procedures(), id)}")
+    }
+}
+
+/// Is this the route of an address that ends in `{*rest}`?
+priv fn takes_rest(t: Table, route: u32) -> bool { t.rests.contains(route) }
+
+/// Where to send a request whose address has a slash at the end that the app's doesn't, or the other way
+/// round: `/posts/42/` for `/posts/{id}`.
+priv fn with_other_slash(t: Table, req: http.Request) -> Option<http.Response> {
+    let .Some(router) = t.twins else { return .None }
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let path = req.path()
+    // A browser takes `//evil.example` for a website, and `/\evil.example` too.
+    if path.len() > 1 && (path[1] == '/' || path[1] == '\\') { return .None }
+    if router.match_bytes(.Get, path, mut spans) is .Found { .. } {
+        let to = std.bytes.Bytes.new()
+        to.push_bytes(path)
+        if to.view_of()[to.len() - 1] == '/' { to.truncate(to.len() - 1) } else { to.push_byte('/') }
+        if !req.query().is_empty() { to.push_byte('?'); to.push_bytes(req.query()) }
+        return .Some(respond(redirect_permanent(to.into_str_lossy())))
+    }
+    .None
+}
+
+/// Sends a page or shard, followed by what `o` still has to come.
+priv fn deliver(way: Way, req: http.Request, move r: http.Response, mut o: Out, l: view Lines) -> http.Outcome needs { Pages, std.sys.Stdio } {
+    let frames = way.connected || (req.header("accept") ?? "").contains(FRAMES_TYPE)
+    let whole = o.jobs.is_empty() && o.runs.is_empty()
+    if whole && !frames { return http.Outcome.Reply(r) }
+    let body = std.bytes.Bytes.with_capacity(r.body.as_bytes().len() + 64)
+    if frames {
+        frame(mut body, "snapshot", r.body.as_bytes())
+        r.content_type = FRAMES_TYPE.clone()
+    } else { body.push_bytes(r.body.as_bytes()) }
+    if whole {
+        r.body = http.Body.Bytes(std.bytes.Bytes.into_vec(move body))
+        return http.Outcome.Reply(r)
+    }
+    l.open(way.flight, move body, std.mem.replace(mut o.jobs, []), o.runs, frames)
+    if l.is_served() { return http.Outcome.Pull { head: head_of(r), flight: http.FlightId.new(0) } }
+    r.body = http.Body.Bytes(std.bytes.Bytes.into_vec(rest_of_answer(l, way.flight)))
+    http.Outcome.Reply(r)
+}
+/// Renders what a response still has to come, one part after the other, where no other thread does.
+priv fn rest_of_answer(l: view Lines, flight: Reply) -> std.bytes.Bytes needs { Pages, std.sys.Stdio } {
+    let all = std.bytes.Bytes.new()
+    while l.pull(flight, mut all) is .Wait {
+        let .Some(p) = l.next() else { break }
+        render_part(l, p)
+    }
+    all
+}
+
+/// Answers the request for a route of the app.
+priv fn answer(meta: http.RequestMeta, req: http.Request, t: Table, l: view Lines, way: Way) -> http.Outcome needs { Pages, std.sys.Stdio } {
+    let first = answer_once(meta, req, t, l, way)
+    let out = if sent_on(first) is .Some(to) { follow(meta, req, t, l, way, to) } else { first }
+    if l.has_live() && !(out is http.Outcome.Pull { .. }) { l.quiet(way.flight) }
+    out
+}
+priv fn answer_once(meta: http.RequestMeta, req: http.Request, t: Table, l: view Lines, way: Way) -> http.Outcome needs { Pages, std.sys.Stdio } {
+    let route = route_of(meta, req, t.endpoints)
+    if takes_rest(t, route) { if with_other_slash(t, req) is .Some(r) { return http.Outcome.Reply(r) } }
+    // `/docs/` isn't one of the addresses of `/docs/{*rest}`.
+    if req.param_count > 0 && req.params[req.param_count.to_u64() - 1].len == 0 { return http.Outcome.Reply(respond(not_found())) }
+    if route >= ROUTE_API {
+        let id = (route - ROUTE_API).to_u64()
+        let what = "the route ${verb(t.endpoints[id].method)} ${t.endpoints[id].pattern}"
+        if t.endpoints[id].keeps is .Events { return stream(id, req, l, way, what) }
+        return match Pages.endpoint(id, req, l, .None) { .Reply(r) => own_answer(r, what), _ => failed(what) }
+    }
+    if route >= ROUTE_CALLS { return call((route - ROUTE_CALLS).to_u64(), req, l) }
+    let o = Out.new(8192)
+    o.flight = way.flight
+    o.connected = way.connected
+    o.dev = t.dev.clone()
+    let args = Sent {}
+    if route >= ROUTE_AGAIN {
+        let (sent, given) = read_render(req.body_bytes()) catch { Unfit {} => return refused_call() }
+        args = sent
+        o.given = given
+    }
+    let is_page = route < ROUTE_SHARDS
+    let id = (if route < ROUTE_AGAIN { route - ROUTE_PAGES } else if is_page { route - ROUTE_AGAIN } else { route - ROUTE_SHARDS }).to_u64()
+    let given = if is_page { Pages.page(id, req, mut o, l) } else {
+        // The place the shard has in its page, so its signals keep their ids.
+        o.identity = read_id(req.header("x-topcoat-identity") ?? "") catch { Unfit {} => return refused_call() }
+        Pages.shard(id, args, req, mut o, l)
+    }
+    if o.hid is .Some(why) { std.sys.Stdio.eprintln("clot: something in ${named(is_page, id)} failed, and its `error_boundary` showed a fallback$why") }
+    // What a run failed with couldn't stop the page itself.
+    let ended = if std.mem.replace(mut o.fault, .None) is .Some(why) { Answer.Reply(respond(why)) } else { given }
+    match move ended {
+        .Done => { let r = page_response(mut o); deliver(way, req, move r, mut o, l) }
+        .Refused => refused_call()
+        .Failed => failed(named(is_page, id))
+        .Reply(r) => {
+            let answer = r
+            // A layer may answer with something else than the page it went around.
+            if unmark(mut answer) { deliver(way, req, move answer, mut o, l) } else { own_answer(move answer, named(is_page, id)) }
+        }
+    }
+}
+/// Has a run answer a route that may stream events, and sends what it streams for as long as that goes on.
+priv fn stream(id: u64, req: http.Request, l: view Lines, way: Way, what: str) -> http.Outcome needs { Pages, std.sys.Stdio } {
+    if !l.has_live() { return trial_of(id, req, l, what) }
+    let .Some(run) = l.begin(way.flight, 0, 0, [], [], .Route { id, req: req.clone() }) else { return http.Outcome.Reply(respond(service_unavailable(1))) }
+    let (start, _over) = l.start_of(run)
+    match move start {
+        .Answered { answer: .Reply(r), beat, streams } => {
+            if !streams { return own_answer(r, what) }
+            l.open(way.flight, std.bytes.Bytes.new(), [], [run], false, beat)
+            http.Outcome.Pull { head: head_of(r), flight: http.FlightId.new(0) }
+        }
+        .Broke(why) => own_answer(respond(why), what)
+        _ => failed(what)
+    }
+}
+/// Answers such a route in an app's own tests: with what it streams until it ends or has sent enough.
+priv fn trial_of(id: u64, req: http.Request, l: view Lines, what: str) -> http.Outcome needs { Pages, std.sys.Stdio } {
+    let answer = Pages.endpoint(id, req, l, .None)
+    let said = l.board.with { mut b => std.mem.replace(mut b.trial, .None) }
+    let .Reply(r) = move answer else { return failed(what) }
+    let .Some(text) = said else { return own_answer(r, what) }
+    if r.status == 500 { return own_answer(r, what) }
+    let all = if r.status == LEFT { event_stream() } else { r }
+    all.body = http.Body.Bytes(std.bytes.of_str(text))
+    http.Outcome.Reply(all)
+}
+/// What a page or shard is called in a report.
+priv fn named(is_page: bool, id: u64) -> str needs { Pages } { if is_page { "the page ${pattern_of(Pages.routes(), id)}" } else { "the shard ${pattern_of(Pages.shards(), id)}" } }
+
+/// Answers for a mount, which sees the numbers its own routes have.
+priv fn mounted(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome needs { Pages } {
+    let id = meta.route_id - ROUTE_MOUNTS
+    req.route_id = id
+    Pages.mounted(http.RequestMeta { route_id: id, ..meta }, mut req, body)
+}
+
+/// Nothing beside the pages. Provide another `http.Exchange`, such as blood-rpc's `rpc.Http`, to
+/// serve it from the same port.
+pub layer OnlyPages: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(respond(not_found()))
+    }
+}
+
+/// Does a POST route have the same address as page `id`?
+priv fn shares_post(endpoints: Vec<Endpoint>, id: u64) -> bool {
+    for e in endpoints { if e.method is .Post && e.page == .Some(id) { return true } }
+    false
+}
+priv fn plan_for(limit: BodyLimit) -> http.BodyPlan { .Worker { max_bytes: .Some(limit.bytes) } }
+/// `/posts/{id}/*rest` as `/posts/{p0}/*p1`. Parts are read by their place, and the router refuses two
+/// routes that name one part differently, such as `/posts/{id}` and `/posts/{post}/edit`.
+priv fn unnamed(pattern: str) -> str {
+    let raw: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let (i, n) = (0u64, 0u64)
+    while i < raw.len() {
+        out.push_byte(raw[i])
+        let rest = raw[i] == '*' && i > 0 && raw[i - 1] == '/'
+        if raw[i] == '{' || rest {
+            out.push_str("p$n")
+            n += 1
+            i = std.bytes.find_byte(raw, i, raw.len(), if rest { '/' } else { '}' })
+            continue
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+/// Adds a route of the app's own, where `{name}` can also hold a slash, sent as `%2F`.
+priv fn add_own(mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32, limit: BodyLimit) fails { http.RouteConflict } {
+    b.add_prefixed("/", method, unnamed(pattern), id, http.RoutePolicy { encoding: .Encoded, body_plan: plan_for(limit) })?
+}
+
+/// Adds every route of the app. `again` adds those only the browser script uses, to ask for a page again.
+priv fn add_routes(mut b: http.RouterBuilder, endpoints: Vec<Endpoint>, again: bool) needs { Pages } fails { http.RouteConflict } {
+    b.add(.Get, RUNTIME_PATH, ROUTE_SCRIPT)?
+    b.add(.Get, "/_clot/files/{name}", ROUTE_FILE)?
+    let usual = BodyLimit {}
+    for r in Pages.routes() {
+        if r.any {
+            let others = [http.Method.Post, .Put, .Delete, .Patch, .Options]
+            for i in 0..others.len() { add_own(mut b, others[i], r.pattern, ROUTE_ANY + r.id.to_u32() * 8 + i.to_u32(), usual)? }
+        }
+        add_own(mut b, .Get, r.pattern, ROUTE_PAGES + r.id.to_u32(), usual)?
+        if again && !r.any && !shares_post(endpoints, r.id) { add_own(mut b, .Post, r.pattern, ROUTE_AGAIN + r.id.to_u32(), usual)? }
+    }
+    for r in Pages.shards() { add_own(mut b, .Post, r.pattern, ROUTE_SHARDS + r.id.to_u32(), usual)? }
+    for r in Pages.procedures() { add_own(mut b, .Post, r.pattern, ROUTE_CALLS + r.id.to_u32(), usual)? }
+    for i in 0..endpoints.len() { add_own(mut b, endpoints[i].method, endpoints[i].pattern, ROUTE_API + i.to_u32(), endpoints[i].limit)? }
+    let mounts = Pages.mounts()?
+    for i in 0..mounts.len() { b.add_with_plan(mounts[i].method, mounts[i].pattern, ROUTE_MOUNTS + i.to_u32(), plan_for(mounts[i].limit))? }
+}
+
+/// Every address of the app's own, with the number of its route.
+priv fn own_patterns(endpoints: Vec<Endpoint>) -> Vec<(str, u32)> needs { Pages } {
+    let all: Vec<(str, u32)> = []
+    for r in Pages.routes() { all.push((r.pattern.clone(), ROUTE_PAGES + r.id.to_u32())) }
+    for r in Pages.shards() { all.push((r.pattern.clone(), ROUTE_SHARDS + r.id.to_u32())) }
+    for r in Pages.procedures() { all.push((r.pattern.clone(), ROUTE_CALLS + r.id.to_u32())) }
+    for i in 0..endpoints.len() { all.push((endpoints[i].pattern.clone(), ROUTE_API + i.to_u32())) }
+    all
+}
+/// The addresses in `all` with the slash at their end added or taken off, where that isn't one of the
+/// app's too. `/` and those that take the rest of an address have no other form.
+priv fn twins_of(all: Vec<(str, u32)>) -> http.Router fails { http.RouteConflict } {
+    let taken: Vec<str> = []
+    for (pattern, _id) in all { taken.push(unnamed(pattern)) }
+    let b = http.RouterBuilder.new()
+    let n = taken.len()
+    for i in 0..n {
+        let one = taken[i].clone()
+        if one == "/" || one.contains("/*") { continue }
+        let twin = if one.ends_with("/") { one[0..one.len() - 1].clone() } else { "$one/" }
+        if taken.contains(twin) { continue }
+        b.add_prefixed("/", .Get, twin, i.to_u32(), http.RoutePolicy { encoding: .Encoded })?
+        taken.push(twin)
+    }
+    http.RouterBuilder.compile(move b)?
+}
+
+/// What the server knows about an app's routes. It's worked out once.
+pub struct Table {
+    priv endpoints: Vec<Endpoint>
+    /// Without the browser script's own routes, to tell others which methods an address has. `None`
+    /// when two routes clash, which [[Site]] refuses to serve.
+    priv public: Option<http.Router>
+    /// With them, for what a page asks for over its own connection.
+    priv whole: Option<http.Router>
+    /// The app's addresses with the other slash at their end.
+    priv twins: Option<http.Router>
+    /// The routes that take the rest of an address.
+    priv rests: Vec<u32>
+    /// The address of the dev server, when `clot dev` runs the app.
+    priv dev: str = ""
+    priv compression: Compression = Compression {}
+}
+pub fn table() -> Table needs { Pages } {
+    let endpoints = Pages.endpoints()
+    let public = try router_of(endpoints, false)
+    let whole = try router_of(endpoints, true)
+    let all = own_patterns(endpoints)
+    let twins = try twins_of(all)
+    let rests: Vec<u32> = []
+    for (pattern, id) in all { if pattern.contains("/*") { rests.push(id) } }
+    Table { endpoints, public: public.ok(), whole: whole.ok(), twins: twins.ok(), rests }
+}
+priv fn router_of(endpoints: Vec<Endpoint>, again: bool) -> http.Router needs { Pages } fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    add_routes(mut b, endpoints, again)?
+    http.RouterBuilder.compile(move b)?
+}
+/// The largest body any route takes. A route's own limit can only be below what the server takes.
+priv fn largest_body(t: Table) -> u64 {
+    let standard = BodyLimit {}
+    let largest = standard.bytes
+    for e in t.endpoints { largest = std.num.max(largest, e.limit.bytes) }
+    largest
+}
+
+/// The methods the app has at the address of `req`, when it's one of the app's.
+priv fn methods_at(t: Table, req: http.Request) -> Option<str> {
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let .Some(router) = t.public else { return .None }
+    match router.match_bytes(req.method(), req.path(), mut spans) {
+        .WrongMethod { allow } => .Some(allow.to_owned())
+        _ => .None
+    }
+}
+
+/// What a request says about how its answer is sent, whatever the answer is.
+@derive(Copy)
+priv struct Wish {
+    /// An HTTP/1.0 client that asked to keep its connection. It waits for the server to say so too, which `http`
+    /// doesn't, so its connection ends with the answer.
+    priv waiting: bool = false
+    priv gzip: bool = false
+}
+priv fn wish_of(req: http.Request, route: u32) -> Wish {
+    // What is mounted beside the app sends its answers as it likes.
+    let own = route >= ROUTE_SCRIPT && route != http.NO_ROUTE
+    Wish { waiting: req.head.minor == 0 && req.head.keep_alive, gzip: own && takes_gzip(req.header("accept-encoding") ?? "") }
+}
+/// Only `on_send` may end a connection, so the answer carries a mark that far.
+priv const LAST_MARK: str = "X-Clot-Last"
+priv fn parting(move r: http.Response, waiting: bool) -> http.Response { if waiting { r.with_header(LAST_MARK, "1") } else { r } }
+priv fn close_if_last(mut head: http.ResponseHead) {
+    if !head.headers.contains(LAST_MARK) { return }
+    head.headers.remove(LAST_MARK)
+    head.headers.set("Connection", "close") ?? ()
+}
+priv fn parted(move out: http.Outcome, w: Wish, c: Compression, l: Lines, flight: Reply) -> http.Outcome {
+    match move out {
+        .Reply(r) => http.Outcome.Reply(parting(packed(move r, w.gzip, c), w.waiting))
+        .Pull { head, flight: id } => {
+            if c.gzip && !is_dense(head.headers.get("Content-Type") ?? "") && !head.headers.contains("Content-Encoding") {
+                head.headers.append("Vary", "Accept-Encoding") ?? ()
+                if w.gzip && l.pack(flight, level_of(c)) { head.headers.set("Content-Encoding", "gzip") ?? () }
+            }
+            http.Outcome.Pull { head, flight: id }
+        }
+        other => other
+    }
+}
+priv fn handled(t: Table, l: view Lines, meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody, w: Wish) -> http.Outcome needs { Pages, http.Exchange, std.sys.Stdio } {
+    if door_of(t, l, meta, req) is .Some(door) { return open_door(l, t, meta, req, move door) }
+    if req.match_status == 405 || meta.route_id == http.NO_ROUTE { if with_other_slash(t, req) is .Some(r) { return http.Outcome.Reply(r) } }
+    if req.match_status == 405 { if methods_at(t, req) is .Some(allow) { return http.Outcome.Reply(respond(method_not_allowed(allow))) } }
+    if meta.route_id == http.NO_ROUTE || meta.route_id < ROUTE_SCRIPT { return http.Exchange.handle(meta, mut req, body) }
+    if meta.route_id == ROUTE_SCRIPT {
+        let script = http.Response.text(200, RUNTIME_JS.clone()).with_content_type("text/javascript; charset=utf-8").with_header("Cache-Control", FOREVER)
+        return http.Outcome.Reply(packed_file(l, RUNTIME_PATH, script, w.gzip, t.compression))
+    }
+    if meta.route_id == ROUTE_FILE {
+        let name = req.param(0) ?? ""
+        let .Some(f) = Pages.file(name) else { return http.Outcome.Reply(respond(not_found())) }
+        return http.Outcome.Reply(packed_file(l, name, f.answer(), w.gzip, t.compression))
+    }
+    if meta.route_id >= ROUTE_MOUNTS { return mounted(meta, mut req, body) }
+    answer(meta, req, t, l, Way { flight: reply_of(meta) })
+}
+
+/// The pages and the browser script, in front of another exchange that gets every other request.
+pub layer Site(t: Table, l: view Lines): http.Exchange needs { Pages, http.Exchange, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        add_routes(mut b, t.endpoints, true)?
+        http.Exchange.routes(mut b)?
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // Only the connection thread can hand a connection over, so it answers these itself: see [[Lanes]].
+        let door = door_of(t, l, meta, req).is_some()
+        l.note_door(door)
+        if door { return http.ExchangeHeadVerdict.Proceed }
+        if meta.route_id == http.NO_ROUTE || meta.route_id < ROUTE_SCRIPT { return http.Exchange.check_head(meta, req) }
+        if refusal(route_of(meta, req, t.endpoints), req, t.endpoints) is .Some(no) { http.ExchangeHeadVerdict.Reply(parting(respond(no), wish_of(req, meta.route_id).waiting)) } else { http.ExchangeHeadVerdict.Proceed }
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let w = wish_of(req, meta.route_id)
+        parted(handled(t, l, meta, mut req, body, w), w, t.compression, l, reply_of(meta))
+    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        close_if_last(mut head)
+        http.Exchange.on_send(meta, mut head)
+    }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if meta.route_id >= ROUTE_PAGES && meta.route_id != http.NO_ROUTE { l.pull(reply_of(meta), mut out) } else { http.Exchange.pull(meta, flight, mut out) }
+    }
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        match l.take_guest(meta.conn_id, move detached) { .Some(back) => http.Exchange.on_upgrade(meta, flight, move back), .None => .None }
+    }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.route_id >= ROUTE_PAGES && meta.route_id != http.NO_ROUTE { l.forget(reply_of(meta)) } else { http.Exchange.on_close(meta, reason) }
+    }
+}
+
+/// Renders what `error_boundary` shows for something in it that failed after the page was sent, asking the
+/// innermost first. Returns the place it goes and what to put there, or `None` when none of them takes it.
+priv fn fall_back(l: view Lines, job: Job, move error: Error) -> Option<(u64, Out)> needs { Pages } {
+    let i = job.bounds.len()
+    let why = error
+    while i > 0 {
+        i -= 1
+        let b = job.bounds[i]
+        let o = job.out()
+        o.identity = b.identity
+        o.bounds = job.bounds[0..i].to_vec()
+        match Pages.fallback(b.kind, why.clone(), mut o, l) {
+            .None => { return .Some((b.place, o)) }
+            .Some(next) => why = next
+        }
+    }
+    .None
+}
+
+/// Where `error` sends the browser, when the page is on its way already. No browser follows a redirect to
+/// a script, but a page that goes there itself would run it.
+priv fn late_redirect(error: Error) -> Option<str> {
+    for (name, value) in error.headers { if name == "Location" { return if is_script(value, 0) { .None } else { .Some(value.clone()) } } }
+    .None
+}
+
+/// Renders what is in a `suspense` until the server stops.
+priv fn render_parts(l: view Lines) needs { Pages, std.sys.Stdio } { while l.next() is .Some(p) { render_part(l, p) } }
+priv fn render_part(l: view Lines, p: Pending) needs { Pages, std.sys.Stdio } {
+    let o = p.job.out()
+    o.flight = p.flight
+    o.pass = p.job.place
+    let failed = Pages.part(p.job.kind, p.job.args, mut o, l)
+    if failed.is_none() { failed = std.mem.replace(mut o.fault, .None) }
+    let place = p.job.place
+    if failed is .Some(error) {
+        // As the page is on its way already, a redirect becomes a step the browser takes itself.
+        let to = late_redirect(error)
+        let own = error.status.code == 500
+        let why = why_of(error.headers)
+        let shown = fall_back(l, p.job, move error)
+        if shown.is_none() { if to is .Some(location) {
+            l.leave(p.flight, location)
+            return
+        } }
+        if own || shown.is_none() { std.sys.Stdio.eprintln("clot: a `suspense` component failed: number ${p.job.kind} in gen/clot_app.blood$why") }
+        if shown is .Some((at, fallback)) { place = at; o = fallback } else {
+            o = Out.value()
+            o.raw("<p>This part of the page failed to load.</p>")
+        }
+        o.pass = p.job.place
+    }
+    l.finish(p.flight, p.job, place, move o)
+}
+
+priv fn region_workers(l: view Lines, count: u64) needs { Pages, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.with_capacity<std.tasks.Task<(), std.tasks.NoError>>(count)
+        for _i in 0..count { tasks.push(fork { render_parts(l) }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Refuses routes that can't be served together, and says which, before the port opens.
+priv fn check_routes() needs { http.Exchange, std.sys.Stdio } fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    let made: Result<http.Router, http.RouteConflict> = try { http.Exchange.routes(mut b)?; http.RouterBuilder.compile(move b)? }
+    let .Err(e) = made else { return }
+    let why = match e {
+        .Duplicate { method, path, .. } => "two routes answer ${verb(method)} $path"
+        .InvalidPattern { path, reason, .. } => "the address $path can't be served: $reason"
+        _ => std.text.show(e)
+    }
+    std.sys.Stdio.eprintln("clot can't start: $why")
+    fail e
+}
+
+/// Answers one request without opening a port, for an app's own tests. What is in a `suspense` comes behind the
+/// page, as a browser gets it, and a `live!` ends at its first emission.
+pub fn ask(req: http.TestReq) -> http.TestRes needs { Pages, std.sys.Stdio } {
+    let l = plain_lines()
+    let answer = ask_with(l, req)
+    release_lines(move l)
+    answer
+}
+/// The request a function gets, for tests of code that takes one: `hx_request(clotweb.request_of(http.TestReq.get("/")))`.
+pub fn request_of(req: http.TestReq) -> http.Request fails { http.TestReqError, Error } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(req.to_http1_bytes()?)
+    let scan: u64 = 0
+    match http.next_request_with_limits(rx, mut scan, http.ConnLimits { max_body: rx.len() }) { .Whole { req } => http.Request.from_wire(req, move rx), _ => fail broken("this isn't a request") }
+}
+priv fn ask_with(l: view Lines, req: http.TestReq) -> http.TestRes needs { Pages, std.sys.Stdio } {
+    let t = table()
+    provide { OnlyPages } { provide { Site(t, l) } { http.call_exchange(req, http.Config { max_body: largest_body(t) }) } }
+}
+
+/// How an app is served.
+@derive(Copy)
+pub struct Options {
+    pub port: u16 = 3000
+    /// Threads that render pages and shards and run procedures. Blood has no `async`, so one that waits for a
+    /// database holds its thread: this is how many can wait at once, and the rest queue. An app that never waits
+    /// needs no more than one for each CPU core. 0 is 128, or 64 for an app that keeps things open.
+    pub workers: u64 = 0
+    /// Threads that render what is in a `suspense`, kept apart so it never holds up a page. 0 is 64.
+    pub region_workers: u64 = 0
+    /// Threads that answer blood-rpc calls from other programs, kept apart for the same reason. 0 is 32, or 16.
+    pub rpc_workers: u64 = 0
+    /// Threads that run the code of `live!` regions, event streams and WebSockets. One that waits for news leaves
+    /// its thread to others, but one that waits for a database holds it. 0 is all the threads the rest leaves:
+    /// about 90.
+    pub live_workers: u64 = 0
+    /// How many of those can be open at once. Beyond it the answer is 503. 0 is 65,536 with [[Stacks.Small]], and
+    /// as many as there are threads for them with [[Stacks.Threads]].
+    pub max_live: u64 = 0
+    /// Connections the server keeps open, WebSockets aside. Beyond it new ones are closed. 0 is 65,536, or what the
+    /// machine lets a program have.
+    pub max_connections: u64 = 0
+    /// Page requests taken at once. Beyond it the answer is 503, so a rush can't use up memory.
+    pub max_in_flight: u64 = 1024
+    /// After Ctrl-C: how long answers and streams that are under way get to finish. 0 cuts them off.
+    pub shutdown_ms: u64 = 5000
+    /// How answers are compressed. `clotweb.Compression.disable()` leaves that to a proxy in front of the app.
+    pub compression: Compression = Compression {}
+    /// Listen beyond this machine.
+    pub public: bool = false
+}
+
+/// Serves the app on `http://127.0.0.1:port` until Ctrl-C. The environment variables `HOST` and `PORT` go
+/// before what is said here.
+pub fn start(port: u16, options: Options = Options {}) needs { Pages, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    provide { OnlyPages } { start_with(Options { port, ..options })? }
+}
+
+/// How much can be open at once when an app doesn't say.
+priv const MOST_OPEN: u64 = 65_536
+/// How many threads each kind of work gets.
+@derive(Copy, Eq, Show)
+priv struct Threads { priv pages: u64, priv mounts: u64, priv regions: u64, priv live: u64 }
+priv fn asked_or(asked: u64, usual: u64) -> u64 { if asked == 0 { usual } else { asked } }
+/// Shares out the threads this machine lets a program have, `most`. Every kind that is used gets one at least.
+priv fn shared_out(o: Options, most: u64, mounts: bool, live: bool) -> Threads {
+    let pages = std.num.clamp(asked_or(o.workers, if live { 64 } else { 128 }), 1, most - 3)
+    let calls = if mounts { std.num.clamp(asked_or(o.rpc_workers, if live { 16 } else { 32 }), 1, most - pages - 2) } else { 0 }
+    let regions = std.num.clamp(asked_or(o.region_workers, 64), 1, most - pages - calls - 1)
+    let left = most - pages - calls - regions
+    Threads { pages, mounts: calls, regions, live: if live { std.num.clamp(asked_or(o.live_workers, left), 1, left) } else { 0 } }
+}
+
+/// Refuses routes that can't be served together, before the port opens.
+priv fn check_site(t: Table) needs { Pages, http.Exchange, std.sys.Stdio } fails { http.RouteConflict } {
+    let l = plain_lines()
+    defer release_lines(move l)
+    check_with(l, t)?
+}
+priv fn check_with(l: view Lines, t: Table) needs { Pages, http.Exchange, std.sys.Stdio } fails { http.RouteConflict } { provide { Site(t, l) } { check_routes()? } }
+
+/// Serves the app beside the `http.Exchange` in scope.
+pub fn start_with(options: Options) needs { Pages, http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let t = Table { dev: std.sys.Env.var("CLOT_DEV_URL") ?? "", compression: options.compression, ..table() }
+    check_site(t)?
+    let live = Pages.has_live()
+    // The rest is for this thread, those that wait for others, and what an app starts itself. The threads for what
+    // stays open mostly sleep, so an app that has them can use more.
+    let most = std.num.max(if live { std.tasks.Tasks.carrier_limit() * 7 / 8 } else { http.WorkerPool.max_workers() }, 9) - 5
+    let count = shared_out(options, most, !Pages.mounts()?.is_empty(), live)
+    let lane = new_lane(options.max_in_flight)
+    defer release_lane(move lane)
+    let call_lane = new_lane(options.max_in_flight)
+    defer release_lane(move call_lane)
+    let (addr, port) = listen_at(options)
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port, max_conns: asked_or(options.max_connections, MOST_OPEN), drain_ms: options.shutdown_ms, config: http.Config { max_body: largest_body(t) } })?
+    if t.dev.is_empty() { std.sys.Stdio.eprintln("clot is listening on http://${std.sys.Ipv4Addr.from_bits(addr).text()}:${server.port()}") } else { tell_ready(t.dev, addr, server.port()) }
+    let many = live && Pages.is_many()
+    let most = if many { asked_or(options.max_live, MOST_OPEN) } else { count.live }
+    let l = new_lines(count.live, most, count.pages + count.regions, many, .Some(handle))
+    defer release_lines(move l)
+    serve(lane, call_lane, l, count, t, move server, signals)?
+}
+
+/// Answers until a signal asks to stop, and then lets every thread finish what it has.
+priv fn serve(pages: view Lane, mounts: view Lane, l: view Lines, count: Threads, t: Table, move server: http.BoundServer, signals: std.sys.SignalWatcher) needs { Pages, http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    scope {
+        let paging = fork { workers(pages, t, l, count.pages) }
+        let calling = fork { workers(mounts, t, l, count.mounts) }
+        let parts = fork { region_workers(l, count.regions) }
+        let open = fork { live_threads(l) }
+        let sockets = fork { hub(l, pages, t) }
+        defer {
+            close_lane(pages)
+            close_lane(mounts)
+            l.close()
+            std.tasks.Task.join_ok(move paging)
+            std.tasks.Task.join_ok(move calling)
+            std.tasks.Task.join_ok(move parts)
+            std.tasks.Task.join_ok(move open)
+            std.tasks.Task.join_ok(move sockets)
+        }
+        provide { http.SseHub.None, Lanes(pages, mounts, l) } {
+            provide { Site(t, l), http.Ticker.None, http.PipeLane.None } { http.BoundServer.run_on_signals(move server, signals)? }
+        }
+    }
+}

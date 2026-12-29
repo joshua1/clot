@@ -1,0 +1,110 @@
+namespace admin
+
+// Made-up sales and visitors, worked out from the time. They rise during the day and fall at night, and
+// everyone sees the same ones at the same moment. They have nothing to do with what is in the database.
+
+const MINUTE: i64 = 60
+const DAY: i64 = 24 * 60 * 60
+/// The busiest moment, in seconds since midnight UTC.
+const PEAK: i64 = 16 * 60 * 60
+/// How many minutes of sales there are to see.
+const SALES_HISTORY: i64 = 30
+/// How many seconds of visitors there are to see.
+const VISITOR_HISTORY: i64 = 60
+
+@derive(Eq)
+pub struct SalesStats {
+    /// Since midnight UTC.
+    pub today: Sales,
+    /// Yesterday from midnight UTC until the same time of day.
+    pub yesterday: Sales,
+    /// For each minute, oldest first. The last is the current one, which isn't over yet.
+    pub by_minute: Vec<Sales>,
+}
+pub fn SalesStats.now() -> SalesStats needs { std.sys.Clock } { SalesStats.at(std.sys.Clock.wall().ns / 1_000_000_000) }
+/// The sales at a Unix time in seconds.
+fn SalesStats.at(second: i64) -> SalesStats {
+    let midnight = second - rem(second, DAY)
+    let current = second - rem(second, MINUTE)
+    let by_minute: Vec<Sales> = []
+    for i in 0..SALES_HISTORY {
+        let start = current - (SALES_HISTORY - 1 - i) * MINUTE
+        by_minute.push(Sales.between(start, std.num.min(start + MINUTE, second + 1)))
+    }
+    SalesStats { today: Sales.between(midnight, second + 1), yesterday: Sales.between(midnight - DAY, second - DAY + 1), by_minute }
+}
+
+@derive(Eq)
+pub struct VisitorStats {
+    pub current: i64,
+    /// How many there were at this time yesterday.
+    pub yesterday: i64,
+    /// For each second, oldest first.
+    pub by_second: Vec<i64>,
+}
+pub fn VisitorStats.now() -> VisitorStats needs { std.sys.Clock } { VisitorStats.at(std.sys.Clock.wall().ns / 1_000_000_000) }
+/// The visitors at a Unix time in seconds.
+fn VisitorStats.at(second: i64) -> VisitorStats {
+    let by_second: Vec<i64> = []
+    for i in 0..VISITOR_HISTORY { by_second.push(visitors(second - (VISITOR_HISTORY - 1 - i))) }
+    VisitorStats { current: visitors(second), yesterday: visitors(second - DAY), by_second }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sales { pub orders: i64, pub revenue: Money }
+/// The sales from `start` until just before `end`, in Unix seconds.
+fn Sales.between(start: i64, end: i64) -> Sales {
+    let sales = Sales { orders: 0, revenue: Money { cents: 0 } }
+    let minute = quot(start, MINUTE)
+    while minute * MINUTE < end {
+        let count = orders_in_minute(minute)
+        for order in 0..count {
+            let spacing = MINUTE / count
+            let placed = minute * MINUTE + order * spacing + noise(1, minute, order, spacing)
+            if placed >= start && placed < end {
+                sales.orders += 1
+                sales.revenue.cents += 2_500 + noise(2, minute, order, 15_000)
+            }
+        }
+        minute += 1
+    }
+    sales
+}
+pub fn Sales.average_order(s: Sales) -> Money { Money { cents: if s.orders == 0 { 0 } else { s.revenue.cents / s.orders } } }
+
+/// How busy it is, from 350 at night to 1000 at the peak.
+fn busyness(second: i64) -> i64 {
+    let away = (rem(second, DAY) - PEAK).abs()
+    let away = std.num.min(away, DAY - away)
+    1_000 - away * 650 / (DAY / 2)
+}
+/// Made-up orders in a minute, counted from the start of Unix time.
+fn orders_in_minute(minute: i64) -> i64 {
+    let expected = busyness(minute * MINUTE) * 14 / 1_000
+    std.num.max(expected + noise(3, minute, 0, 5) - 2, 0)
+}
+fn visitors(second: i64) -> i64 {
+    let expected = busyness(second) * 180 / 1_000
+    expected + wave(second, 30, 40) + wave(second, 7, 12) + noise(4, second, 0, 5) - 2
+}
+/// Goes from one random value to the next, with a new one every `period` seconds. It stays around zero,
+/// within a range of about `height`.
+fn wave(second: i64, period: i64, height: i64) -> i64 {
+    let step = quot(second, period)
+    let from = noise(5, period * 1_000_003 + step, 0, height)
+    let to = noise(5, period * 1_000_003 + step + 1, 0, height)
+    from + (to - from) * rem(second, period) / period - height / 2
+}
+/// Always the same value from 0 to just below `below`, for the same numbers.
+@overflow(wrap)
+fn noise(kind: u64, a: i64, b: i64, below: i64) -> i64 {
+    // The last steps of SplitMix64, which turn numbers that are close into ones that aren't.
+    let x = kind * 0x9e3779b97f4a7c15 + a.to_u64() * 0xbf58476d1ce4e5b9 + b.to_u64() * 0x94d049bb133111eb
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+    x = x ^ (x >> 31)
+    (x % below.to_u64()).to_i64()
+}
+/// What is left after dividing by `by`, which is never negative.
+fn rem(n: i64, by: i64) -> i64 { let r = n % by; if r < 0 { r + by } else { r } }
+fn quot(n: i64, by: i64) -> i64 { (n - rem(n, by)) / by }

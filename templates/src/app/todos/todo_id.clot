@@ -1,0 +1,18 @@
+namespace NAME.todos.one
+
+//? module
+// The addresses of one todo: `/todos/{todo_id}` and what comes below it.
+module_param!(todo_id)
+
+//? end
+TOGGLE_ROUTE
+fn toggle(todo_id: i64)ROUTE_NEEDS {
+    LIST.toggle(todo_id)FAIL
+    fail see_other(href!(NAME.todos.page))
+}
+
+DELETE_ROUTE
+fn delete(todo_id: i64)ROUTE_NEEDS {
+    LIST.remove(todo_id)FAIL
+    fail see_other(href!(NAME.todos.page))
+}

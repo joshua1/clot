@@ -1,0 +1,12 @@
+namespace edgedemo
+
+/// JavaScript calls this for every request. There is no server to start.
+@export("clot_fetch")
+pub fn fetch(head: [u8], body: [u8]) {
+    provide { worker.Edge, edgedemo.clotapp.Live } { worker.fetch(head, body) }
+}
+
+/// The same app with a server of its own, for `clot dev`.
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, edgedemo.clotapp.Live } { clotweb.start(4970)? }
+}

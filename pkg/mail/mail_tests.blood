@@ -1,0 +1,175 @@
+namespace mail_tests
+
+// Topcoat's tests of its mail crate (topcoat-mail/src/mail.rs, mime.rs, mailbox.rs, attachment.rs, text.rs and transport/).
+
+/// Ends the test, as there is no value to go on with.
+priv fn stop<T: Clone>(why: str) -> T { let _ = dbg(why.clone()); let none: Vec<T> = []; none[0].clone() }
+priv fn box(address: str) -> mail.Mailbox { mail.Mailbox.new(address) catch { e => stop("$address: $e") } }
+priv fn named(name: str, address: str) -> mail.Mailbox { mail.Mailbox.named(name, address) catch { e => stop("$address: $e") } }
+priv fn view_of(html: str) -> clotweb.View { let v = clotweb.View.new(); v.html = html.clone(); v }
+priv fn base() -> mail.Builder { mail.Mail.builder().from(named("Ada", "ada@example.com")).to([box("bob@example.com")]) }
+priv fn built(move b: mail.Builder) -> mail.Mail { b.build() catch { e => stop("$e") } }
+priv fn refused(move b: mail.Builder) -> str { match try b.build() { .Ok(_) => "it was fine", .Err(e) => "$e" } }
+priv fn text_of(html: str) -> str { built(base().html(view_of(html))).text() ?? "" }
+
+test "a mail keeps every field" {
+    let m = built(base().to([named("Grace Hopper", "grace@example.com")]).cc([box("carol@example.com")]).bcc([box("dan@example.com")]).reply_to([box("replies@example.com")])
+        .subject("Hello").html(view_of("<p>Hello</p>")).text("Hello there").attachments([mail.Attachment.new("invoice.pdf", "application/pdf", "%PDF-")])
+        .headers([("List-Unsubscribe", "<mailto:stop@example.com>")]).in_reply_to("<earlier@example.com>").references("<earlier@example.com>")
+        .date(std.time.Timestamp { ns: 0 }).message_id("<mail@example.com>"))
+    assert m.from() == named("Ada", "ada@example.com")
+    assert m.to() == [box("bob@example.com"), named("Grace Hopper", "grace@example.com")]
+    assert m.cc() == [box("carol@example.com")]
+    assert m.bcc() == [box("dan@example.com")]
+    assert m.reply_to() == [box("replies@example.com")]
+    assert m.subject() == "Hello"
+    assert m.html() == .Some("<p>Hello</p>")
+    assert m.text() == .Some("Hello there")
+    assert m.attachments().len() == 1
+    assert m.headers()[0].1 == "<mailto:stop@example.com>"
+    assert m.in_reply_to() == .Some("<earlier@example.com>")
+    assert m.references() == .Some("<earlier@example.com>")
+    assert m.message_id() == .Some("<mail@example.com>")
+    assert m.recipients() == ["bob@example.com", "grace@example.com", "carol@example.com", "dan@example.com"]
+}
+test "what a mail doesn't say is empty" {
+    let m = built(base().text("Hi"))
+    assert m.cc().is_empty() && m.bcc().is_empty() && m.reply_to().is_empty() && m.attachments().is_empty() && m.headers().is_empty()
+    assert m.subject() == ""
+    assert m.html() == .None
+    assert m.in_reply_to() == .None
+    assert m.references() == .None
+}
+test "the text is made of the HTML unless it's given" {
+    assert built(base().html(view_of("<p>Hi <b>Bob</b></p>"))).text() == .Some("Hi Bob")
+    assert built(base().html(view_of("<p>Hi</p>")).text("Hey")).text() == .Some("Hey")
+    assert built(base().html(view_of("<p>Hi</p>")).without_text()).text() == .None
+    assert built(base().html(view_of("<img src=\"cid:logo\">"))).text() == .None
+}
+test "any kind of recipient will do" {
+    let from = box("ada@example.com")
+    assert refused(mail.Mail.builder().from(from).bcc([box("dan@example.com")]).text("Hi")) == "it was fine"
+    assert refused(mail.Mail.builder().from(from).cc([box("carol@example.com")]).text("Hi")) == "it was fine"
+}
+test "a mail that lacks something is refused" {
+    assert refused(mail.Mail.builder().to([box("bob@example.com")]).text("Hi")) == "the mail has no `from`"
+    assert refused(mail.Mail.builder().from(box("ada@example.com")).text("Hi")) == "the mail has no recipients"
+    assert refused(base()) == "the mail has no body"
+    assert refused(base().without_text()) == "the mail has no body"
+    assert refused(base().text("Hi").attachments([mail.Attachment.inline("logo", "image/png", "PNG")])) == "the mail has an inline attachment but no HTML to show it"
+}
+test "what can't be written is refused" {
+    assert refused(base().text("Hi").attachments([mail.Attachment.new("a.bin", "not a mime type", "")])) == "`not a mime type` isn't a content type"
+    assert refused(base().text("Hi").headers([("Bad Name", "value")])) == "`Bad Name` can't be the name of a header"
+    assert refused(base().text("Hi").headers([("A:\r\nBcc", "x@example.com")])) == "`A:Bcc` can't be the name of a header"
+}
+test "a value can't start a header of its own" {
+    let wire = built(base().text("Hi").subject("Hi\r\nBcc: eve@example.com").headers([("X-Note", "a\nTo: eve@example.com")])).formatted()
+    assert !wire.contains("\r\nBcc:")
+    assert !wire.contains("\nTo: eve")
+    let m = built(mail.Mail.builder().from(named("Ada\r\nBcc: eve@example.com", "ada@example.com")).to([box("bob@example.com")]).text("Hi"))
+    assert !m.formatted().contains("\nBcc:")
+}
+
+test "addresses are read from every form" {
+    assert box("ada@example.com").name() == .None
+    assert named("Ada Lovelace", "ada@example.com").address() == "ada@example.com"
+    assert (try mail.Mailbox.parse("Ada Lovelace <ada@example.com>")).ok() == .Some(named("Ada Lovelace", "ada@example.com"))
+    assert (try mail.Mailbox.parse("ada@example.com")).ok() == .Some(box("ada@example.com"))
+    assert "${named("Ada Lovelace", "ada@example.com")}" == "Ada Lovelace <ada@example.com>"
+    assert "${box("ada@example.com")}" == "ada@example.com"
+}
+test "what isn't an address is refused" {
+    for bad in ["not-an-address", "Ada <ada@example.com>", "@example.com", "ada@", "a b@example.com", "ada@exa mple.com", "ada@example.com\r\nRCPT TO:<eve@example.com>", ".ada@example.com", "ada@-example.com"] {
+        assert (try mail.Mailbox.new(bad)).err().is_some()
+    }
+    assert (try mail.Mailbox.parse("no-at-sign")).is_err()
+    assert (try mail.Mailbox.parse("Ada <ada@example.com")).is_err()
+}
+test "an attachment is a download or inside" {
+    let file = mail.Attachment.new("invoice.pdf", "application/pdf", "%PDF-")
+    assert file.filename() == .Some("invoice.pdf")
+    assert file.content_id() == .None
+    assert file.content_type() == "application/pdf"
+    let logo = mail.Attachment.inline("logo", "image/png", "PNG")
+    assert logo.filename() == .None
+    assert logo.content_id() == .Some("logo")
+}
+
+test "text alone is one part" {
+    let wire = built(base().subject("Hello").text("Hi Bob").date(std.time.Timestamp { ns: 0 }).message_id("<mail@example.com>")).formatted()
+    assert wire == "From: Ada <ada@example.com>\r\nDate: Thu, 01 Jan 1970 00:00:00 +0000\r\nMessage-ID: <mail@example.com>\r\nTo: bob@example.com\r\nSubject: Hello\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nHi Bob\r\n"
+}
+test "HTML goes with its text, which comes first" {
+    let wire = built(base().html(view_of("<h1>Hi</h1><p>Bye now</p>"))).formatted()
+    assert wire.contains("Content-Type: multipart/alternative;")
+    assert (wire.find("Content-Type: text/plain; charset=utf-8\r\n") ?? 9999) < (wire.find("Content-Type: text/html; charset=utf-8\r\n") ?? 0)
+    assert wire.contains("\r\n\r\nHi\r\n\r\nBye now\r\n")
+    assert wire.contains("<h1>Hi</h1><p>Bye now</p>")
+}
+test "HTML alone is one part" {
+    let wire = built(base().html(view_of("<h1>Hi</h1>")).without_text()).formatted()
+    assert wire.contains("Content-Type: text/html; charset=utf-8\r\n") && wire.contains("<h1>Hi</h1>")
+    assert !wire.contains("multipart")
+}
+test "pictures go with the HTML" {
+    let wire = built(base().text("Hi Bob").html(view_of("<img src=\"cid:logo\">")).attachments([mail.Attachment.inline("logo", "image/png", "PNG")])).formatted()
+    assert wire.contains("Content-Type: multipart/alternative;") && wire.contains("Content-Type: multipart/related;")
+    assert wire.contains("Content-ID: <logo>\r\nContent-Disposition: inline\r\n")
+}
+test "downloads go with all of it" {
+    let wire = built(base().text("Hi Bob").attachments([mail.Attachment.new("invoice.pdf", "application/pdf", "%PDF-")])).formatted()
+    assert wire.contains("Content-Type: multipart/mixed;")
+    assert wire.contains("Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n")
+}
+test "nobody sees who is in bcc" {
+    let m = built(base().bcc([box("dan@example.com")]).text("Hi"))
+    assert m.recipients().contains("dan@example.com")
+    assert !m.formatted().contains("Bcc") && !m.formatted().contains("dan@example.com")
+}
+test "headers of the app's own, and those of a conversation" {
+    let wire = built(base().text("Hi").headers([("List-Unsubscribe", "<mailto:stop@example.com>")]).in_reply_to("<earlier@example.com>").references("<earlier@example.com>")).formatted()
+    assert wire.contains("List-Unsubscribe: <mailto:stop@example.com>\r\n")
+    assert wire.contains("In-Reply-To: <earlier@example.com>\r\nReferences: <earlier@example.com>\r\n")
+}
+
+test "text: blocks stand apart and lines break" { assert text_of("<h1>Title</h1><p>One</p><div>a</div><div>b<br>c</div>") == "Title\n\nOne\n\na\nb\nc" }
+test "text: blanks collapse" { assert text_of("<p>Spread\n    out\t text </p>") == "Spread out text" }
+test "text: words go on through elements in a line" { assert text_of("<p><strong>Bold</strong> and <em>italic</em>.</p>") == "Bold and italic." }
+test "text: lists" {
+    assert text_of("<ul><li>One</li><li>Two</li></ul>") == "- One\n- Two"
+    assert text_of("<ol><li>First</li><li>Second</li></ol>") == "1. First\n2. Second"
+}
+test "text: links keep where they go" {
+    assert text_of(r#"<a href="https://example.com/?a=1&amp;b=2">Click here</a>"#) == "Click here (https://example.com/?a=1&b=2)"
+    assert text_of(r#"<a href="https://example.com">https://example.com</a>"#) == "https://example.com"
+    assert text_of(r#"<a href="mailto:ada@example.com">Write Ada</a>"#) == "Write Ada"
+}
+test "text: pictures are their words" { assert text_of(r#"<p><img src="cid:logo" alt="The logo"> and <img src="cid:pixel"></p>"#) == "The logo and" }
+test "text: heads, styles and scripts have none" {
+    assert text_of("<!DOCTYPE html><html><head><title>Page</title><style>body { color: red; }</style></head><body><script>let x = 1;</script><p>Visible</p></body></html>") == "Visible"
+}
+test "text: tables are lines" { assert text_of("<table><tr><td>A</td><td>B</td></tr><tr><td>C</td></tr></table>") == "A\nB\nC" }
+test "text: entities" { assert text_of("<p>&lt;3 &amp;&nbsp;m&#111;re&#x21;</p>") == "<3 & more!" }
+test "text: names of elements in capitals" { assert text_of("<P>One</P><UL><LI>Two</LI></UL>") == "One\n\n- Two" }
+test "text: HTML with mistakes" {
+    assert text_of("a < b") == "a"
+    assert text_of("<p>unclosed") == "unclosed"
+    assert text_of("<!-- open comment") == ""
+}
+
+test "a transport gives a mail its date and id" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, mail.MemoryTransport } {
+        let first = mail.send(built(base().text("Hi"))) catch { e => stop("$e") }
+        let second = mail.send(built(base().text("Hi"))) catch { e => stop("$e") }
+        assert first.message_id().starts_with("<") && first.message_id().ends_with("@example.com>")
+        assert first != second
+        let all = mail.Sent.all()
+        assert all.len() == 2
+        assert all[0].message_id() == .Some(first.message_id())
+        assert all[0].date().is_some()
+        assert all[1].subject() == ""
+        mail.Sent.clear()
+        assert mail.Sent.all().is_empty()
+    }
+}

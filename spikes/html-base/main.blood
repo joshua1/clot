@@ -1,0 +1,17 @@
+namespace p7
+
+test "clot syntax keeps the escaping of the standard html builder" {
+    let count = clot.Signal { id: "s1", value: 41 }
+    let step: i64 = 1
+    let name = "<script>"
+    let bad = "javascript:alert(1)"
+    let title = "a \" b"
+    let page = clot"""
+    <a href="$bad" title="$title">$name</a><button @click=$($count.set($count.get() + $step))>+</button><p>$($count.get() + $step)</p>
+    """
+    dbg(page.as_str().to_owned())
+    assert page.as_str().contains("href=\"about:invalid\"")
+    assert page.as_str().contains("&lt;script&gt;")
+    assert page.as_str().contains("data-topcoat-on:click=\"cx.signal(&quot;s1&quot;).set(")
+    assert page.as_str().contains("-->42<!--")
+}

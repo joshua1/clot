@@ -1,0 +1,24 @@
+namespace modulesdemo.posts.id
+
+// Topcoat's example has no such page. This file stands for any post: /posts/42.
+module_param!(post_id)
+
+#[page]
+fn page(post_id: u64) -> View {
+    view! {
+        <h1>
+            "Post "
+            (post_id)
+        </h1>
+        <p><a href=(href!(page, post_id: post_id + 1))>"next"</a></p>
+    }
+}
+
+// `./edit` continues the address of the file: /posts/42/edit.
+#[page("./edit")]
+fn edit(post_id: u64) -> View { view! {
+    <h1>
+        "Edit "
+        (post_id)
+    </h1>
+} }

@@ -1,0 +1,111 @@
+namespace clotc
+
+// Services that last for one request: its cookies and its session. The app's layer provides them around
+// whatever answers the request, and adds the changes to the answer however that turned out.
+
+priv const PER_REQUEST: [str; 2] = ["clotweb.Cookies", "clotweb.Sessions"]
+
+priv fn per_request(needs: Vec<str>) -> bool { for n in needs { if one_of(PER_REQUEST, n) { return true } }; false }
+/// The layer for what `#[memoize]` keeps, if that is needed.
+priv fn memo_layer(needs: Vec<str>) -> str { for n in needs { if is_memo(n) { return "$n.Fresh" } }; "" }
+
+/// What the app has to provide so that `needs` are there.
+priv fn asked_of_app(needs: Vec<str>) -> Vec<str> {
+    let all = needs.filter { n => !one_of(PER_REQUEST, n) && !is_memo(n) && n != STREAMS }
+    if per_request(needs) { also(mut all, ["std.sys.Random"]) }
+    if needs.contains("clotweb.Sessions") { also(mut all, ["clotweb.SessionOptions", "std.sys.Clock"]) }
+    all
+}
+
+/// One function of the app's layer: `name`, which answers with `body` and needs `needs`. When some of that
+/// lasts for one request, the body goes in a function `beside` the layer. `req` is what the body calls the
+/// request, and `call` is for procedures.
+priv fn answering(name: str, params: str, req: str, body: str, needs: Vec<str>, mut beside: str) -> str {
+    let route = name == "endpoint"
+    let out = if route { "" } else { ", mut clot_o: clotweb.Out" }
+    let open = needs.contains(STREAMS)
+    // What tells the live threads apart comes last.
+    let lines = "${if open { ", l" } else { ", _l" }}: view clotweb.Lines${if route { "${if open { ", run" } else { ", _run" }}: Option<clotweb.RunId>" } else { "" }}"
+    let run = if route { "run" } else { ".None" }
+    if !per_request(needs) { return "    fn $name($params, $req: http.Request$out$lines) -> clotweb.Answer {\n${streaming(needs, run, body)}    }\n" }
+    beside.push("\npriv fn clot_answer_$name($params, $req: http.Request$out) -> clotweb.Answer${wants(needs)} {\n$body}\n")
+    let sessions = if needs.contains("clotweb.Sessions") { ", clotweb.TokenStore.InCookie, clotweb.Sessions.Of" } else { "" }
+    let args = std.text.join(params.split(", ").map { p => p.split(":")[0].clone() }, ", ")
+    let streams = "${if open { "clotweb.Streams.Of(l, $run), " } else { "" }}${if memo_layer(needs).is_empty() { "" } else { "${memo_layer(needs)}, " }}"
+    "    fn $name($params, req: http.Request$out$lines) -> clotweb.Answer {\n${if route { "        let clot_o = clotweb.Out.value()\n" } else { "" }}        provide { ${streams}clotweb.Cookies.Of(req)$sessions } { clotweb.with_cookies(clot_answer_$name($args, req${if route { "" } else { ", mut clot_o" }}), mut clot_o, ${name == "procedure"}) }\n    }\n"
+}
+
+/// Everything component `s` needs that lasts for one request, by its short name.
+priv fn fleeting(s: Sig) -> Vec<str> {
+    let needs: Vec<str> = []
+    add_needs(mut needs, s)
+    let found: Vec<str> = []
+    for n in needs { if one_of(PER_REQUEST, n) { found.push(n[8..n.len()].clone()) } }
+    found
+}
+
+/// Components in a `suspense` that want the request's cookies or session, and an `#[rpc]` layer that does.
+priv fn late_problems(app: App, deferred: Vec<u64>) -> Vec<(u64, Bad)> {
+    let found: Vec<(u64, Bad)> = []
+    for d in deferred {
+        let c = app.sigs[d]
+        if c.live { continue }
+        for n in fleeting(c) { found.push((c.file, Bad { at: c.at, message: "`${c.name}` needs `$n`, but it's rendered after the page is sent, when no cookie can be set any more. Read what it needs in the page and pass that as arguments" })) }
+    }
+    for c in app.sigs {
+        if !c.live { continue }
+        for n in fleeting(c) { found.push((c.file, Bad { at: c.at, message: "`${c.name}` needs `$n`, but its `live!` goes on after the page is sent, when no cookie can be set any more. Put the `live!` in a component of its own, and pass that what it needs as arguments" })) }
+    }
+    if app.known.rpc is .Some(l) { for n in fleeting(l) { found.push((l.file, Bad { at: l.at, message: "an `#[rpc]` layer also answers other programs, which have no cookies, so it can't need `$n`" })) } }
+    found
+}
+
+/// What a fallback that is shown late needs, given that the component around it needs `own`. The request's
+/// cookies and session are gone by then, and so is what a layer gave.
+priv fn needs_later(app: App, own: Sig, b: [u8], from: u64, to: u64) -> str fails { Bad } {
+    let given: Vec<str> = []
+    for l in app.layers { also(mut given, l.gives) }
+    let around: Vec<str> = []
+    if own.role is .Page(path) { for l in layers_at(app, path) { also(mut around, app.layers[l].gives) } }
+    let needs: Vec<str> = []
+    add_needs(mut needs, own)
+    let calls = deep(app, calls_in(b, from, to))
+    let kept: Vec<str> = []
+    for n in needs {
+        let request = one_of(PER_REQUEST, n)
+        if !request && !given.contains(n) { kept.push(n.clone()); continue }
+        let dot = n.rfind(".") ?? 0
+        let short = n[dot + 1..n.len()].clone()
+        let used = text_of(b, from, to).contains("$short.") || (n == "clotweb.Cookies" && calls.contains("cookies"))
+        for s in app.sigs {
+            if !calls.contains(s.name) { continue }
+            let its: Vec<str> = []
+            add_needs(mut its, s)
+            used = used || its.contains(n)
+        }
+        if used && request { fail Bad { at: from, message: "this fallback uses `$short`, but it may be shown after the page is sent, for something in a `suspense`, when no cookie can be set any more. Leave it out, or put the `suspense` outside this `error_boundary`" } }
+        if used && around.contains(n) { fail Bad { at: from, message: "this fallback uses `$short`, which a layer gives, but it may be shown after the page is sent, for something in a `suspense`, when the layer is done. Leave it out, or put the `suspense` outside this `error_boundary`" } }
+        // A function it calls may need it, which can't be seen from here.
+        if used || (!request && calls_others(app, b, from, to)) { kept.push(n.clone()) }
+    }
+    // As the component wrote them, since its own names only mean something in its namespace.
+    let written: Vec<str> = []
+    for n in own.needs.split(",") { if !n.trim().is_empty() && kept.contains(full_need(space_of(own), n.trim())) { written.push(n.trim()) } }
+    std.text.join(written, ", ")
+}
+
+/// Is a plain function called here?
+priv fn calls_others(app: App, b: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        let word = text_of(b, i, e)
+        if at(b, e) == '(' && b[i - 1] != '.' && !one_of(["if", "match", "for", "while", "return", "suspense", "error_boundary"], word) {
+            let own = for s in app.sigs { if s.name == word { break true } } else { false }
+            if !own { return true }
+        }
+        i = e
+    }
+    false
+}

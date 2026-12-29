@@ -1,0 +1,76 @@
+namespace clotcli
+
+// `clot asset`: the files the views name, for an app whose files come from somewhere else than the app.
+
+priv const BUNDLE: str = "dist/assets"
+/// The names of the files clot wrote into that folder, one on each line.
+priv const BUNDLED: str = ".clot-files"
+
+/// The files the app serves, or `None` after reporting what is wrong with the views.
+priv fn assets_of(folder: str, host: Option<str>) -> Option<Vec<clotc.Asset>> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let sources = views_of(folder)?
+    let extras = gather(folder, sources, host)?
+    let assets = extras.assets.clone()
+    match clotc.compile(sources, extras) { .Err(problems) => { report(folder, sources, problems); .None }, .Ok(_) => .Some(assets) }
+}
+/// The path or address a view gave.
+priv fn source_of(a: clotc.Asset) -> str { a.key.lines()[0].replace("asset ", "") }
+priv fn sized(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let tenths = (bytes + 50) / 100
+    if tenths < 10_000 { "${tenths / 10}.${tenths % 10} kB" } else { "${tenths / 10_000}.${tenths / 1000 % 10} MB" }
+}
+
+priv fn list_assets(folder: str, host: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let .Some(assets) = assets_of(folder, host)? else { return 1 }
+    for a in assets { say("${clotc.address_of_file(host, a.name)}\n    ${source_of(a)}, ${a.content_type}, ${sized(a.data.len())}\n") }
+    if assets.is_empty() { say("the views name no files\n") }
+    0
+}
+
+/// Writes the files to a folder that can go on a CDN as it is: their names say what is in them, so they can be
+/// kept there forever.
+priv fn bundle_assets(folder: str, host: Option<str>, out: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let .Some(assets) = assets_of(folder, host)? else { return 1 }
+    let to = out ?? std.path.join(folder, BUNDLE)
+    std.sys.Fs.make_dir_all(to)?
+    let names: Vec<str> = []
+    let total: u64 = 0
+    for a in assets {
+        let path = std.path.join(to, a.name)
+        names.push(a.name.clone())
+        total += a.data.len()
+        let old: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        if !(old is .Some(o) && o == a.data) { std.sys.Fs.write(path, a.data)? }
+    }
+    drop_bundled(to, names)?
+    std.sys.write_text(std.path.join(to, BUNDLED), "${std.text.join(names, "\n")}\n")?
+    say("clot: ${counted(names.len(), "file")} in ${std.path.normalize(to)}, ${sized(total)}\n")
+    0
+}
+/// Removes what was bundled before, apart from `keep`. Anything else in the folder stays.
+priv fn drop_bundled(from: str, keep: Vec<str>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gone: u64 = 0
+    for name in text_at(std.path.join(from, BUNDLED)).lines() {
+        if name.is_empty() || name.contains("/") || name.starts_with(".") || keep.contains(name) { continue }
+        let path = std.path.join(from, name)
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)?; gone += 1 }
+    }
+    gone
+}
+
+/// Removes the bundle, and what was downloaded for every app: a build downloads it again.
+priv fn clean_assets(folder: str, out: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Trouble, std.sys.IoError } {
+    let from = out ?? std.path.join(folder, BUNDLE)
+    let gone = drop_bundled(from, [])?
+    let list = std.path.join(from, BUNDLED)
+    if std.sys.Fs.exists(list)? {
+        std.sys.Fs.remove(list)?
+        if std.sys.Fs.list(from)?.is_empty() { std.sys.Fs.remove_tree(from)? }
+    }
+    let downloads = std.path.join(cache()?, "assets")
+    let kept = if std.sys.Fs.exists(downloads)? { std.sys.Fs.list(downloads)?.len() } else { 0 }
+    if kept > 0 { std.sys.Fs.remove_tree(downloads)? }
+    say("clot: removed ${counted(gone, "bundled file")} and ${counted(kept, "downloaded file")}\n")
+    0
+}

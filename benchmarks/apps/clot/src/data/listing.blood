@@ -1,0 +1,67 @@
+namespace harbor
+
+/// Number of products on one listing page.
+pub const PAGE_SIZE: u64 = 24
+
+/// The order of products in a listing.
+@derive(Copy, Eq)
+pub enum Sort { Newest, PriceAsc, PriceDesc, Rating }
+pub const SORTS: [Sort; 4] = [Sort.Newest, Sort.PriceAsc, Sort.PriceDesc, Sort.Rating]
+
+pub fn Sort.from_param(value: str) -> Option<Sort> {
+    for sort in SORTS { if sort.param() == value { return .Some(sort) } }
+    .None
+}
+/// The value of the `sort` query parameter.
+pub fn Sort.param(s: Sort) -> str {
+    match s { .Newest => "newest", .PriceAsc => "price-asc", .PriceDesc => "price-desc", .Rating => "rating" }
+}
+pub fn Sort.label(s: Sort) -> str {
+    match s { .Newest => "Newest", .PriceAsc => "Price: low to high", .PriceDesc => "Price: high to low", .Rating => "Top rated" }
+}
+fn Sort.index(s: Sort) -> u64 { match s { .Newest => 0, .PriceAsc => 1, .PriceDesc => 2, .Rating => 3 } }
+impl http.ParamValue for Sort {
+    fn from_param(value: str) -> Self fails { http.ParamError } {
+        Sort.from_param(value) ?? fail http.ParamError.InvalidValue { text: value.clone(), expected: "an order for products" }
+    }
+    fn write_param(value: Self, mut out: str) { out.push(value.param()) }
+}
+
+/// Orders two products. Ties are broken by ascending id.
+fn Sort.compare(s: Sort, a: ProductSummary, b: ProductSummary) -> Ordering {
+    let first = match s {
+        .Newest => b.created_at.cmp(a.created_at)
+        .PriceAsc => a.price_cents.cmp(b.price_cents)
+        .PriceDesc => b.price_cents.cmp(a.price_cents)
+        .Rating => if a.rating_tenths() == b.rating_tenths() { b.review_count.cmp(a.review_count) } else { b.rating_tenths().cmp(a.rating_tenths()) }
+    }
+    if first == .Equal { a.id.cmp(b.id) } else { first }
+}
+
+/// One page of a product listing.
+pub struct Listing {
+    pub category: Option<Category>
+    pub sort: Sort
+    pub page: u64
+    pub page_count: u64
+    pub total: u64
+}
+
+/// 1-based position of the first product on this page, or 0 if the listing is empty.
+pub fn Listing.first_position(l: Listing) -> u64 { if l.total == 0 { 0 } else { (l.page - 1) * PAGE_SIZE + 1 } }
+/// 1-based position of the last product on this page.
+pub fn Listing.last_position(l: Listing) -> u64 { std.num.min(l.page * PAGE_SIZE, l.total) }
+pub fn Listing.category_slug(l: Listing) -> Option<str> { if l.category is .Some(c) { .Some(c.slug.clone()) } else { .None } }
+
+/// Why listing parameters could not be resolved.
+@derive(Copy, Eq, Show)
+pub enum ListingError { CategoryNotFound, InvalidSort, InvalidPage, PageNotFound }
+
+/// Parses a page number made of ASCII digits. Numbers too large to represent are past any last page.
+fn parse_page(value: str) -> u64 fails { ListingError } {
+    let raw: [u8] = value
+    for c in raw { if !std.text.is_ascii_digit(c) { fail .InvalidPage } }
+    let page = std.num.parse_u64(value) catch { std.Overflow { .. } => fail .PageNotFound, _ => fail .InvalidPage }
+    if page == 0 { fail .InvalidPage }
+    page
+}

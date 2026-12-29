@@ -1,0 +1,1042 @@
+namespace clotc
+
+// Runtime expressions, `$(...)`: one pass over the source writes the Blood that gives the value on
+// the server and the JavaScript that gives it again in the browser. The JavaScript is Topcoat's
+// (its `grammar/src/expr`), because Topcoat's browser script runs it.
+
+/// A name's meaning inside an expression, from the code around it.
+@derive(Copy, Eq)
+priv enum Kind {
+    /// An ordinary value: the browser gets a copy of what it was when the page rendered.
+    Plain
+    /// A `Signal`: the browser reads and writes the live value.
+    Signal
+    /// An `Expr`: used as its value on the server, evaluated again in the browser.
+    Expr
+    /// Content passed to a component (`Child`, `Slot`).
+    Content
+}
+priv struct Name { priv name: str, priv kind: Kind }
+
+/// One piece of an expression's JavaScript.
+priv enum Bit {
+    /// JavaScript known now.
+    Text(str)
+    /// A Blood expression whose value is written into the JavaScript when the page renders.
+    Capture(str)
+    /// A whole number that must have the same type as the Blood expression `like`.
+    Like { like: str, digits: str }
+}
+
+/// A compiled `$(...)`.
+priv struct Runtime {
+    /// The value on the server, or the handler as a closure.
+    priv blood: str
+    /// `blood` may set `clot_f`, which must be there: see [[NOTED]].
+    priv noted: bool
+    priv bits: Vec<Bit>
+    /// It reads a signal, so the browser must keep it up to date.
+    priv live: bool
+    /// `Expr` names it reads, which may or may not be live.
+    priv maybe: Vec<str>
+    priv closure: bool
+    /// It can only run in the browser (`raw!` without a Blood value).
+    priv browser_only: bool
+    priv end: u64
+    /// The blood-rpc constants it calls, as written.
+    priv rpc: Vec<str>
+    /// `blood` is statements that write the value to the page, rather than the value.
+    priv placed: bool
+}
+
+/// What an app declares for the browser to use: its procedures and records.
+priv struct Known {
+    priv procedures: Vec<Sig> = []
+    priv records: Vec<Shape> = []
+    /// The `#[rpc]` layer, which answers blood-rpc calls.
+    priv rpc: Option<Sig> = .None
+    priv serving: Serving = Serving {}
+    /// The namespace of the file being compiled.
+    priv space: str = ""
+    /// The namespace of the app's own file.
+    priv app: str = ""
+    /// What each layer needs, together with everything in it.
+    priv layer_needs: Vec<Vec<str>> = []
+}
+/// A `#[record]`, with the name and type of each field.
+priv struct Shape { priv full: str, priv fields: Vec<(str, str)> }
+
+priv struct Js {
+    priv p: u64
+    priv names: Vec<Name>
+    priv blood: std.bytes.Bytes
+    priv text: std.bytes.Bytes
+    priv bits: Vec<Bit>
+    priv scope: Vec<Local>
+    priv locals: u64
+    priv live: bool
+    priv maybe: Vec<str>
+    priv browser_only: bool
+    /// Inside `.set(...)`, where a text literal must be the owned kind a signal holds.
+    priv owned: bool
+    /// The offset of a bare whole number that is still looking for its type.
+    priv loose: Option<Loose>
+    /// Blood of the type the enclosing block should give, such as `count.get()` in `count.set(...)`.
+    priv want: Option<str>
+    priv known: Known
+    /// What writes a result to the page, such as `clotweb.node(mut clot_o, `, while a result is being read whose
+    /// branches each write their own: Blood can't tell the type of `None` in one from the other.
+    priv sink: str
+    /// Where the block of the `if` being read starts. As in Rust, the `{` after `if n > MOST` isn't a struct's.
+    priv body: u64
+    /// The closure around this code is `async`.
+    priv waits: bool
+    /// The block being compiled has an `.await`, not counting closures in it.
+    priv awaited: bool
+    /// It's an event handler, which never runs on the server.
+    priv handler: bool
+    priv rpc: Vec<str>
+}
+/// A name the expression declares. `like` is Blood of the same type that the server can work
+/// out; a handler's event has none.
+priv struct Local { priv name: str, priv js: str, priv like: Option<str> }
+/// Where a whole number without a type sits in the output.
+priv struct Loose { priv bit: u64, priv blood_at: u64, priv digits: str }
+
+priv const WIRE_INTS: [(str, str, str); 10] = [
+    ("i64", "i64", "64"), ("u64", "usize", "64"), ("i32", "i32", "32"), ("u32", "u32", "32"),
+    ("i16", "i16", "16"), ("u16", "u16", "16"), ("i8", "i8", "8"), ("u8", "u8", "8"),
+    ("usize", "usize", "64"), ("isize", "isize", "64"),
+]
+
+/// Compiles the expression that starts at `from`, up to the `)` that closes `$(`.
+/// With `sink`, the Blood writes the value to the page itself if it has to: then the result is `placed`.
+priv fn runtime(b: [u8], from: u64, names: Vec<Name>, known: Known = Known {}, sink: str = "") -> Runtime fails { Bad } {
+    let j = Js {
+        p: from, names: names.clone(), blood: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), bits: [], scope: [],
+        locals: 0, live: false, maybe: [], browser_only: false, owned: false, loose: .None, want: .None, body: 0, sink: if has_branches(b, from, sink)? { sink.clone() } else { "" },
+        known: known.clone(), waits: false, awaited: false, handler: false, rpc: [],
+    }
+    let closure = starts_closure(b, skip_blank(b, from))
+    j.handler = closure
+    let placed = !j.sink.is_empty()
+    if placed { result(mut j, b)? } else { expr(mut j, b, 0)? }
+    settle(mut j, .None)
+    j.p = skip_blank(b, j.p)
+    if at(b, j.p) == ',' { j.p = skip_blank(b, j.p + 1) }
+    if at(b, j.p) != ')' { fail Bad { at: j.p, message: "I can't read this part of the `$$(...)` expression" } }
+    cut(mut j)
+    let blood = j.blood.to_str() ?? ""
+    // A handler never runs here.
+    if closure { blood = unnoted(blood) }
+    Runtime { noted: blood.contains(NOTED), blood, bits: j.bits, live: j.live, maybe: j.maybe, closure, browser_only: j.browser_only, end: j.p, rpc: j.rpc, placed }
+}
+
+priv fn js_put(mut j: Js, s: str) { j.text.push_str(s) }
+/// Ends the current run of known JavaScript.
+priv fn cut(mut j: Js) {
+    if j.text.is_empty() { return }
+    let t = std.mem.replace(mut j.text, std.bytes.Bytes.new())
+    j.bits.push(.Text(t.into_str_lossy()))
+}
+priv fn blood_text(j: Js, from: u64) -> str { j.blood.to_str_range(from, j.blood.len()) ?? "" }
+
+/// `|a, b| body`, `a => body`, `(a, b) => body` or `{ a => body }`, each with or without `async`.
+priv fn starts_closure(b: [u8], from: u64) -> bool {
+    let i = if is_the_word(b, from, "async") { skip_blank(b, from + 5) } else { from }
+    if at(b, i) == '|' { return true }
+    if is_word_start(at(b, i)) { return has(b, skip_blank(b, word_end(b, i)), "=>") }
+    if at(b, i) == '(' {
+        let end = try skip_group(b, i)
+        return if end is .Ok(e) { has(b, skip_blank(b, e), "=>") } else { false }
+    }
+    if at(b, i) == '{' {
+        let k = skip_blank(b, i + 1)
+        if has(b, k, "=>") { return true }
+        while is_word(at(b, k)) || at(b, k) == ',' || at(b, k) == ' ' { k += 1 }
+        return k > i + 1 && has(b, k, "=>")
+    }
+    false
+}
+
+/// Gives the last loose number the type of `like`, or `i64` when nothing decides it.
+priv fn settle(mut j: Js, like: Option<str>) {
+    if std.mem.replace(mut j.loose, .None) is .Some(l) {
+        match like {
+            .Some(w) => {
+                // `0u32` stands for the type itself, so the JavaScript is known now.
+                if !w.starts_with("0") { j.bits[l.bit] = .Like { like: w.clone(), digits: l.digits }; return }
+                let ty = w[1..w.len()].clone()
+                j.bits[l.bit] = .Text(int_wire(ty, l.digits))
+                insert(mut j.blood, l.blood_at + l.digits.len(), ty)
+            }
+            .None => {
+                j.bits[l.bit] = .Text(int_wire("i64", l.digits))
+                insert(mut j.blood, l.blood_at + l.digits.len(), "i64")
+            }
+        }
+    }
+}
+
+priv fn insert(mut b: std.bytes.Bytes, at: u64, s: str) {
+    let tail = b.view_range(at, b.len()).to_vec()
+    b.truncate(at)
+    b.push_str(s)
+    b.push_bytes(tail)
+}
+
+priv fn int_wire(ty: str, digits: str) -> str {
+    for (name, wire, bits) in WIRE_INTS {
+        if name == ty { return "(cx.hydrate({\"t\":\"$wire\",\"bits\":$bits,\"v\":\"$digits\"}))" }
+    }
+    ""
+}
+
+/// Blood of type `ty` for [[settle]], when that is a whole number.
+priv fn like_type(ty: str) -> Option<str> {
+    for (name, _w, _b) in WIRE_INTS { if name == ty { return .Some("0$ty") } }
+    .None
+}
+
+/// `text` with the expression's own variables replaced by Blood of the same type, or nothing when
+/// one of them only exists in the browser. It says what type a value has, not what it is.
+priv fn on_server(j: Js, text: str) -> Option<str> {
+    let b: [u8] = text
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let e = word_end(b, i)
+        if e == i {
+            let n = try skip_token(b, i)
+            let to = if n is .Ok(k) { k } else { i + 1 }
+            out.push(text_of(b, i, to))
+            i = to
+            continue
+        }
+        let word = text_of(b, i, e)
+        if i == 0 || b[i - 1] != '.' {
+            for l in j.scope { if l.name == text_of(b, i, e) { word = "(${l.like ?? return .None})" } }
+        }
+        out.push(word)
+        i = e
+    }
+    .Some(unnoted(out))
+}
+/// How a call ends that notes in `clot_f` when it has no right answer. What shows the value declares that.
+priv const NOTED: str = ", mut clot_f)"
+/// `text` without those notes, for where it only says what type something has.
+priv fn unnoted(text: str) -> str {
+    let out = text.replace(NOTED, ")").replace("clotweb.Signed.neg(", "(").replace("clotweb.at(", "clotweb.pick(")
+    for m in ["Calc.add", "Calc.sub", "Calc.mul", "Calc.div", "Remains.rem"] { out = out.replace("clotweb.$m(", "clotweb.Calc.like(") }
+    out
+}
+
+priv fn operator(b: [u8], i: u64) -> Option<(str, str, u64)> {
+    let two = [("==", "eq", 2u64), ("!=", "ne", 2), ("<=", "le", 3), (">=", "ge", 3)]
+    for (op, method, power) in two { if has(b, i, op) && !has(b, i, "=>") { return .Some((op.clone(), method.clone(), power)) } }
+    if has(b, i, "=>") || has(b, i, "&&") || has(b, i, "||") { return .None }
+    let one = [("<", "lt", 3u64), (">", "gt", 3), ("+", "add", 4), ("-", "sub", 4), ("*", "mul", 5), ("/", "div", 5), ("%", "rem", 5)]
+    for (op, method, power) in one { if has(b, i, op) { return .Some((op.clone(), method.clone(), power)) } }
+    .None
+}
+
+/// The methods of the values in Topcoat's browser script that Blood's have too.
+priv const BROWSER_METHODS: [str; 28] = [
+    "get", "set", "read", "toggle", "increment", "decrement", "push_str", "clone", "to_owned", "len", "is_empty", "contains", "starts_with",
+    "ends_with", "trim", "trim_start", "trim_end", "is_some", "is_none", "is_ok", "is_err", "ok", "err", "then", "then_some",
+    "prevent_default", "stop_propagation", "stop_immediate_propagation",
+]
+
+/// An expression whose operators bind at least as tightly as `power`.
+priv fn expr(mut j: Js, b: [u8], power: u64) fails { Bad } {
+    j.p = skip_blank(b, j.p)
+    let blood_at = j.blood.len()
+    unary(mut j, b)?
+    while true {
+        let i = skip_blank(b, j.p)
+        if has(b, i, "&&") || has(b, i, "||") {
+            fail Bad { at: i, message: "`&&` and `||` don't work inside `$$(...)`: use `if a { b } else { false }`" }
+        }
+        let .Some((op, method, p)) = operator(b, i) else { break }
+        if p <= power { break }
+        let left_loose = std.mem.replace(mut j.loose, .None)
+        let left = blood_text(j, blood_at)
+        j.p = i + op.len()
+        js_put(mut j, ".$method(")
+        // A result may not fit its type, so it's a function that says so: see `clotweb.Calc`.
+        let sum = one_of(["add", "sub", "mul", "div", "rem"], method)
+        if sum {
+            let call = if method == "rem" { "clotweb.Remains.rem(" } else { "clotweb.Calc.$method(" }
+            insert(mut j.blood, blood_at, call)
+            if left_loose is .Some(l) { left_loose = .Some(Loose { blood_at: l.blood_at + call.len(), ..l }) }
+            j.blood.push_str(", ")
+        } else { j.blood.push_str(" $op ") }
+        let right_at = j.blood.len()
+        expr(mut j, b, p)?
+        js_put(mut j, ")")
+        // A number takes the type of the other side.
+        if left_loose is .Some(l) {
+            if j.loose.is_some() { settle(mut j, .None) }
+            let right = blood_text(j, right_at)
+            j.loose = .Some(l)
+            settle(mut j, on_server(j, right))
+        } else if j.loose.is_some() {
+            if on_server(j, left) is .Some(like) { settle(mut j, .Some(like)) }
+            else { fail Bad { at: i, message: "give this number its type, such as `1i64`: the server can't work it out from a browser value" } }
+        }
+        for side in [left, blood_text(j, right_at)] {
+            if side.starts_with("Option.Some(") || side.starts_with(".None") { fail Bad { at: i, message: "the browser script can't compare an `Option`. Ask it `is_some()` or `is_none()`, or keep a value for none in the signal" } }
+        }
+        if sum { j.blood.push_str(NOTED) }
+    }
+}
+
+priv fn unary(mut j: Js, b: [u8]) fails { Bad } {
+    j.p = skip_blank(b, j.p)
+    let c = at(b, j.p)
+    if c == '-' && is_digit(at(b, j.p + 1)) { return number(mut j, b)? }
+    if c == '!' || c == '-' {
+        j.p += 1
+        j.blood.push_str(if c == '!' { "!" } else { "clotweb.Signed.neg(" })
+        unary(mut j, b)?
+        if c == '-' { settle(mut j, .None); j.blood.push_str(NOTED) }
+        js_put(mut j, if c == '!' { ".not()" } else { ".neg()" })
+        return
+    }
+    if c == '&' { j.p += 1; return unary(mut j, b)? }
+    let blood_at = j.blood.len()
+    // JavaScript's `await` goes before the value and Blood's after it, so leave room.
+    cut(mut j)
+    let front = j.bits.len()
+    if j.waits { j.bits.push(.Text("")) }
+    primary(mut j, b)?
+    postfix(mut j, b, blood_at, front)?
+}
+
+/// `.name`, `.0`, `.await`, `.method(args)` and `[index]` after a value, whose JavaScript starts at
+/// `front`.
+priv fn postfix(mut j: Js, b: [u8], blood_at: u64, front: u64) fails { Bad } {
+    while true {
+        let i = skip_blank(b, j.p)
+        if at(b, i) == '[' {
+            settle(mut j, .None)
+            // Topcoat writes the opening bracket before the value, so rebuild it.
+            js_put(mut j, ".index(")
+            insert(mut j.blood, blood_at, "clotweb.at(")
+            j.blood.push_str(", ")
+            j.p = i + 1
+            expr(mut j, b, 0)?
+            if j.loose is .Some(l) { let d = l.digits.clone(); j.bits[l.bit] = .Text(int_wire("u64", d)); j.loose = .None }
+            j.p = expect(b, j.p, ']')?
+            js_put(mut j, ").deref()")
+            j.blood.push_str(NOTED)
+            continue
+        }
+        if at(b, i) != '.' || at(b, i + 1) == '.' { return }
+        let from = i + 1
+        if is_digit(at(b, from)) {
+            let e = from
+            while is_digit(at(b, e)) { e += 1 }
+            js_put(mut j, "[${text_of(b, from, e)}]")
+            j.blood.push_str(".${text_of(b, from, e)}")
+            j.p = e
+            continue
+        }
+        let e = word_end(b, from)
+        if e == from { fail Bad { at: i, message: "a name should follow this `.`" } }
+        let name = text_of(b, from, e)
+        if name == "await" {
+            if !j.waits { fail Bad { at: i, message: "`.await` needs an `async` closure around it, such as `$$(async |_e| { ... })`" } }
+            settle(mut j, .None)
+            js_put(mut j, ")")
+            cut(mut j)
+            if j.bits[front] is .Text(so_far) { j.bits[front] = .Text("(await $so_far") }
+            j.awaited = true
+            j.p = e
+            continue
+        }
+        if at(b, e) != '(' {
+            js_put(mut j, ".$name")
+            j.blood.push_str(".$name")
+            j.p = e
+            continue
+        }
+        settle(mut j, .None)
+        js_put(mut j, if name == "then" { ".then_(" } else { ".$name(" })
+        let receiver = blood_text(j, blood_at)
+        if !one_of(BROWSER_METHODS, name) {
+            fail Bad { at: from, message: "`$name` doesn't work inside `$$(...)`: the browser script has no such method. It has `len`, `is_empty`, `contains`, `starts_with`, `ends_with`, `trim`, `is_some`, `is_none`, `then`, `then_some` and `clone`, besides a signal's own. What the server alone works out goes in `(...)`, and other JavaScript in `raw!`" }
+        }
+        // Blood's `bool` has no `then_some`, and its `trim` only knows ASCII, so those become functions.
+        let free = one_of(["then_some", "then", "trim", "trim_start", "trim_end"], name)
+        // `to_owned` is Rust's way to copy text.
+        let blood_name = if name == "to_owned" { "clone" } else { name }
+        if free { j.blood.truncate(blood_at); j.blood.push_str("clotweb.$name($receiver") } else { j.blood.push_str(".$blood_name(") }
+        j.p = skip_blank(b, e + 1)
+        let first = true
+        while at(b, j.p) != ')' {
+            if !first { js_put(mut j, ", ") }
+            if !first || free { j.blood.push_str(", ") }
+            let was = std.mem.replace(mut j.owned, name == "set")
+            // `count.set(5)`: the number is what the signal holds.
+            let like: Option<str> = if name == "set" { on_server(j, "$receiver.get()") } else { .None }
+            let wanted = std.mem.replace(mut j.want, like.clone())
+            if free && name == "then" { closure_argument(mut j, b)? } else { expr(mut j, b, 0)? }
+            settle(mut j, like)
+            j.owned = was
+            j.want = wanted
+            first = false
+            j.p = skip_blank(b, j.p)
+            if at(b, j.p) == ',' { j.p = skip_blank(b, j.p + 1) }
+            else if at(b, j.p) != ')' { fail Bad { at: j.p, message: "I expected `,` or `)` here" } }
+        }
+        j.p += 1
+        js_put(mut j, ")")
+        j.blood.push_byte(')')
+    }
+}
+
+priv fn expect(b: [u8], from: u64, c: u8) -> u64 fails { Bad } {
+    let i = skip_blank(b, from)
+    if at(b, i) != c { fail Bad { at: i, message: "I expected `${quote_byte(c)}` here" } }
+    i + 1
+}
+
+priv fn closure_argument(mut j: Js, b: [u8]) fails { Bad } {
+    j.p = skip_blank(b, j.p)
+    if starts_closure(b, j.p) { closure(mut j, b)? } else { fail Bad { at: j.p, message: "I expected a closure here" } }
+}
+
+priv fn number(mut j: Js, b: [u8]) fails { Bad } {
+    let from = j.p
+    let k = if at(b, from) == '-' { from + 1 } else { from }
+    let digits = std.bytes.Bytes.new()
+    if k > from { digits.push_byte('-') }
+    while is_digit(at(b, k)) || at(b, k) == '_' { if b[k] != '_' { digits.push_byte(b[k]) }; k += 1 }
+    if at(b, k) == '.' && is_digit(at(b, k + 1)) {
+        k += 1
+        digits.push_byte('.')
+        while is_digit(at(b, k)) || at(b, k) == '_' { if b[k] != '_' { digits.push_byte(b[k]) }; k += 1 }
+        let text = digits.into_str_lossy()
+        if has(b, k, "f64") { k += 3 }
+        js_put(mut j, "cx.hydrate($text)")
+        j.blood.push_str(text)
+        j.p = k
+        return
+    }
+    let text = digits.into_str_lossy()
+    let e = word_end(b, k)
+    j.p = e
+    if e > k {
+        let ty = text_of(b, k, e)
+        let wire = int_wire(ty, text)
+        if wire.is_empty() { fail Bad { at: k, message: "`$ty` is not a number type I know" } }
+        js_put(mut j, wire)
+        j.blood.push_str("$text$ty")
+        return
+    }
+    cut(mut j)
+    if j.loose.is_some() { settle(mut j, .None) }
+    j.loose = .Some(Loose { bit: j.bits.len(), blood_at: j.blood.len(), digits: text.clone() })
+    j.bits.push(.Text(""))
+    j.blood.push_str(text)
+}
+
+priv fn primary(mut j: Js, b: [u8]) fails { Bad } {
+    let i = j.p
+    let c = at(b, i)
+    if starts_closure(b, i) { return closure(mut j, b)? }
+    if is_digit(c) { return number(mut j, b)? }
+    if c == '"' || is_raw_string(b, i) {
+        let (text, end) = literal(b, i)?
+        js_put(mut j, if j.owned { "cx.hydrate(" } else { "cx.hydrate({\"t\":\"str\",\"v\":" })
+        js_put(mut j, json_text(text))
+        js_put(mut j, if j.owned { ")" } else { "})" })
+        push_quoted(mut j.blood, text)
+        j.p = end
+        return
+    }
+    if c == '(' {
+        j.p = skip_blank(b, i + 1)
+        if at(b, j.p) == ')' { js_put(mut j, "undefined"); j.blood.push_str("()"); j.p += 1; return }
+        // One value in brackets, or a tuple.
+        let tuple = is_tuple(b, i)?
+        js_put(mut j, if tuple { "cx.tuple([" } else { "(" })
+        j.blood.push_byte('(')
+        while at(b, j.p) != ')' {
+            expr(mut j, b, 0)?
+            if tuple { settle(mut j, .None) }
+            j.p = skip_blank(b, j.p)
+            if at(b, j.p) == ',' {
+                j.p = skip_blank(b, j.p + 1)
+                if at(b, j.p) != ')' { js_put(mut j, ", "); j.blood.push_str(", ") }
+            } else if at(b, j.p) != ')' { fail Bad { at: j.p, message: "I expected `)` here" } }
+        }
+        js_put(mut j, if tuple { "])" } else { ")" })
+        j.blood.push_byte(')')
+        j.p += 1
+        return
+    }
+    if c == '{' { return at_once(mut j, b, false)? }
+    if c == '.' && is_word_start(at(b, i + 1)) { return constructor(mut j, b, i + 1)? }
+    let e = word_end(b, i)
+    if e == i { fail Bad { at: i, message: "I expected a value here" } }
+    let word = text_of(b, i, e)
+    if word == "true" || word == "false" {
+        js_put(mut j, "cx.hydrate($word)")
+        j.blood.push_str(word)
+        j.p = e
+        return
+    }
+    if word == "if" { return at_once(mut j, b, true)? }
+    if word == "Some" || word == "None" || word == "Ok" || word == "Err" { return constructor(mut j, b, i)? }
+    if word == "raw" && at(b, e) == '!' { return raw_js(mut j, b, e + 1)? }
+    for gone in ["async", "await", "while", "loop", "for", "match", "return", "break", "continue"] {
+        if word == gone { fail Bad { at: i, message: "`$word` doesn't work inside `$$(...)` yet" } }
+    }
+    let to = e
+    while at(b, to) == '.' && is_word_start(at(b, to + 1)) { to = word_end(b, to + 1) }
+    let path = text_of(b, i, to)
+    let own_name = for l in j.scope { if l.name == word { break true } } else { false }
+    if at(b, to) == '(' && !own_name {
+        if path == "rpc.call" { j.p = to + 1; return rpc_call(mut j, b, i)? }
+        if to == e && is_capital(b, i, to) {
+            // `Title(text.get())` makes a refined type's value. The server checks its rule when it arrives.
+            if !j.handler { fail Bad { at: i, message: "`$word(...)` only works in an event handler: while a page renders, a value that breaks the type's rule would stop it" } }
+            j.p = to + 1
+            j.blood.push_str("$word(")
+            let blood_at = j.blood.len()
+            value_of_type(mut j, b, "")?
+            own(mut j, blood_at)
+            j.p = expect(b, j.p, ')')?
+            j.blood.push_byte(')')
+            return
+        }
+        if find_procedure(j.known, path, i)? is .Some(s) { j.p = to; return ask(mut j, b, s, i)? }
+        if to == e { fail Bad { at: i, message: "there is no procedure called `$word`. The browser can only call a function that has `#[procedure]`" } }
+    }
+    let open = skip_blank(b, to)
+    if at(b, open) == '{' && open != j.body && is_capital(b, i, to) { j.p = open + 1; return record(mut j, b, path)? }
+    j.p = e
+    for k in 0..j.scope.len() {
+        let Local { name, js, .. } = j.scope[j.scope.len() - 1 - k].clone()
+        if name == word {
+            js_put(mut j, js)
+            j.blood.push_str(word)
+            return
+        }
+    }
+    capture(mut j, b, word)
+}
+
+/// Does the last name in `b[from..to]` start with a capital, as types do?
+priv fn is_capital(b: [u8], from: u64, to: u64) -> bool {
+    let k = to
+    while k > from && b[k - 1] != '.' { k -= 1 }
+    b[k] >= 'A' && b[k] <= 'Z'
+}
+
+/// Does the expression that starts at `from` have to write itself, part by part? It does if it says `None` anywhere
+/// up to the `)` that closes it, or is a tuple shown as text.
+priv fn has_branches(b: [u8], from: u64, sink: str) -> bool fails { Bad } {
+    if sink.is_empty() { return false }
+    let k = skip_blank(b, from)
+    if at(b, k) == '(' && is_text(sink) && is_apart(b, k, true)? { return true }
+    let deep: u64 = 0
+    while k < b.len() && (b[k] != ')' || deep > 0) {
+        if is_the_word(b, k, "None") { return true }
+        if b[k] == '(' { deep += 1; k += 1 } else if b[k] == ')' { deep -= 1; k += 1 }
+        else if b[k] == '{' || b[k] == '}' || b[k] == '[' || b[k] == ']' { k += 1 }
+        else { k = skip_token(b, k)? }
+    }
+    false
+}
+
+/// Is a value for this [[Js.sink]] shown as text, where the parts of a tuple follow each other? In an attribute they
+/// make up one value.
+priv fn is_text(sink: str) -> bool { sink.starts_with("clotweb.node(") }
+
+/// Reads a value that goes to the page, for [[Js.sink]]: each branch of an `if`, the end of a block and each part
+/// of a tuple writes its own.
+priv fn result(mut j: Js, b: [u8]) fails { Bad } {
+    j.p = skip_blank(b, j.p)
+    if is_apart(b, j.p, is_text(j.sink))? { return parts(mut j, b)? }
+    let sink = std.mem.replace(mut j.sink, "")
+    j.blood.push_str(sink)
+    expr(mut j, b, 0)?
+    settle(mut j, .None)
+    j.blood.push_byte(')')
+    j.sink = sink
+}
+priv fn parts(mut j: Js, b: [u8]) fails { Bad } {
+    let i = j.p
+    if b[i] == '{' { return at_once(mut j, b, false)? }
+    if is_the_word(b, i, "if") { return at_once(mut j, b, true)? }
+    let word = if b[i] == '.' { i + 1 } else { i }
+    if is_the_word(b, word, "None") { js_put(mut j, "cx.none()"); j.p = word_end(b, word); return }
+    if is_the_word(b, word, "Some") {
+        js_put(mut j, "cx.some(")
+        j.p = expect(b, word_end(b, word), '(')?
+        result(mut j, b)?
+        js_put(mut j, ")")
+        j.p = expect(b, j.p, ')')?
+        return
+    }
+    js_put(mut j, "cx.tuple([")
+    j.p = skip_blank(b, i + 1)
+    let any = false
+    while at(b, j.p) != ')' {
+        let from = j.blood.len()
+        result(mut j, b)?
+        if j.blood.len() > from {
+            if any { insert(mut j.blood, from, "; ") }
+            any = true
+        }
+        j.p = skip_blank(b, j.p)
+        if at(b, j.p) == ',' {
+            j.p = skip_blank(b, j.p + 1)
+            if at(b, j.p) != ')' { js_put(mut j, ", ") }
+        } else if at(b, j.p) != ')' { fail Bad { at: j.p, message: "I expected `)` here" } }
+    }
+    js_put(mut j, "])")
+    j.p += 1
+}
+/// Is what starts at `i` a `None`, or a block or `if` with nothing done to it, such as `.len()`? With `text`, a tuple
+/// and a `Some` count too.
+priv fn is_apart(b: [u8], i: u64, text: bool) -> bool fails { Bad } {
+    let k = i
+    let word = if at(b, i) == '.' { i + 1 } else { i }
+    if is_the_word(b, word, "None") { k = word_end(b, word) }
+    else if text && is_the_word(b, word, "Some") && at(b, word_end(b, word)) == '(' { k = skip_group(b, word_end(b, word))? }
+    else if at(b, i) == '{' || (text && at(b, i) == '(' && is_tuple(b, i)?) { k = skip_group(b, i)? }
+    else if is_the_word(b, i, "if") {
+        loop {
+            k = skip_group(b, block_after(b, k + 2)?)?
+            let other = skip_blank(b, k)
+            if !is_the_word(b, other, "else") { fail Bad { at: i, message: "this `if` shows nothing sometimes: say so with `else { None }`" } }
+            k = skip_blank(b, other + 4)
+            if !is_the_word(b, k, "if") { k = skip_group(b, k)?; break }
+        }
+    } else { return false }
+    let c = at(b, skip_blank(b, k))
+    c == ')' || c == '}' || c == ','
+}
+
+/// A block or an `if` as a value. JavaScript has neither, so it's a function called at once.
+priv fn at_once(mut j: Js, b: [u8], is_if: bool) fails { Bad } {
+    cut(mut j)
+    let front = j.bits.len()
+    j.bits.push(.Text("(() => "))
+    let before = std.mem.replace(mut j.awaited, false)
+    if is_if { condition(mut j, b)? } else { block(mut j, b)? }
+    js_put(mut j, if j.awaited { ")())" } else { ")()" })
+    if j.awaited { j.bits[front] = .Text("(await (async () => ") }
+    j.awaited = j.awaited || before
+}
+
+priv fn find_procedure(known: Known, path: str, at: u64) -> Option<Sig> fails { Bad } {
+    let found: Option<Sig> = .None
+    for s in known.procedures {
+        if s.full == path { return .Some(s.clone()) }
+        if !s.full.ends_with(".$path") { continue }
+        if found is .Some(other) { fail Bad { at, message: "more than one procedure is called `$path`: write `${other.full}` or `${s.full}`" } }
+        found = .Some(s.clone())
+    }
+    found
+}
+
+/// `double(count.get()).await`. On the server only the types are checked, against a function that
+/// takes the same arguments and is never run.
+priv fn ask(mut j: Js, b: [u8], s: Sig, from: u64) fails { Bad } {
+    if !j.waits { fail Bad { at: from, message: "`${s.name}` runs on the server, so call it in an `async` closure, such as `@click=$$(async |_e| { ... })`" } }
+    let .Procedure(url) = s.role else { return }
+    js_put(mut j, "(cx.hydrate({\"t\":\"Procedure\",\"path\":\"$url\"})).call(")
+    j.blood.push_str("${space_of(s)}.clot_ask_${s.name}(")
+    j.p = skip_blank(b, j.p + 1)
+    let n: u64 = 0
+    while at(b, j.p) != ')' {
+        if n > 0 { js_put(mut j, ", "); j.blood.push_str(", ") }
+        value_of_type(mut j, b, if n < s.params.len() { s.params[n].ty } else { "" })?
+        n += 1
+        j.p = skip_blank(b, j.p)
+        if at(b, j.p) == ',' { j.p = skip_blank(b, j.p + 1) }
+        else if at(b, j.p) != ')' { fail Bad { at: j.p, message: "I expected `,` or `)` here" } }
+    }
+    if n != s.params.len() { fail Bad { at: from, message: "`${s.name}` takes ${s.params.len()} ${if s.params.len() == 1 { "value" } else { "values" }}, and this gives it $n" } }
+    j.p += 1
+    js_put(mut j, ")")
+    j.blood.push_byte(')')
+    if !is_the_word(b, skip_blank(b, j.p) + 1, "await") { fail Bad { at: j.p, message: "add `.await`: without it, `${s.name}` isn't called" } }
+}
+
+/// `rpc.call(ADD, NewTodo { ... }).await`, for a blood-rpc constant.
+priv fn rpc_call(mut j: Js, b: [u8], from: u64) fails { Bad } {
+    if !j.waits { fail Bad { at: from, message: "`rpc.call` runs on the server, so use it in an `async` closure, such as `@click=$$(async |_e| { ... })`" } }
+    if j.known.rpc.is_none() { fail Bad { at: from, message: "put `#[rpc]` above the layer that answers blood-rpc calls, in a `.clot` file, such as `pub layer Api: rpc.App`" } }
+    j.p = skip_blank(b, j.p)
+    let e = word_end(b, j.p)
+    while at(b, e) == '.' && is_word_start(at(b, e + 1)) { e = word_end(b, e + 1) }
+    let proc = text_of(b, j.p, e)
+    let k = skip_blank(b, e)
+    if proc.is_empty() || (at(b, k) != ',' && at(b, k) != ')') { fail Bad { at: j.p, message: "`rpc.call` starts with the constant that names the call, such as `rpc.call(ADD, ...)`" } }
+    if !j.rpc.contains(proc) { j.rpc.push(proc.clone()) }
+    js_put(mut j, "(cx.hydrate({\"t\":\"Procedure\",\"path\":\"${rpc_url(j.known.space, proc)}\"})).call(")
+    j.blood.push_str("clotrpc.call($proc, ")
+    j.p = skip_blank(b, if at(b, k) == ',' { k + 1 } else { k })
+    if at(b, j.p) == ')' { js_put(mut j, "cx.record({})"); j.blood.push_str("rpc.Empty {}") }
+    else {
+        let blood_at = j.blood.len()
+        value_of_type(mut j, b, "")?
+        own(mut j, blood_at)
+        j.p = skip_blank(b, j.p)
+        if at(b, j.p) == ',' { j.p = skip_blank(b, j.p + 1) }
+        if at(b, j.p) != ')' { fail Bad { at: j.p, message: "`rpc.call` takes the constant and one input" } }
+    }
+    j.p += 1
+    js_put(mut j, ")")
+    j.blood.push_byte(')')
+    if !is_the_word(b, skip_blank(b, j.p) + 1, "await") { fail Bad { at: j.p, message: "add `.await`: without it, `$proc` isn't called" } }
+}
+priv fn rpc_url(space: str, proc: str) -> str { "/_clot/rpc/${hash_text("$space:$proc")}" }
+
+/// An expression whose value must have type `ty`, as Blood spells it.
+priv fn value_of_type(mut j: Js, b: [u8], ty: str) fails { Bad } {
+    let was = std.mem.replace(mut j.owned, true)
+    let like = like_type(ty)
+    let wanted = std.mem.replace(mut j.want, like.clone())
+    expr(mut j, b, 0)?
+    settle(mut j, like)
+    j.owned = was
+    j.want = wanted
+}
+
+/// Makes the Blood from `from` on a value of its own, as a field needs. The browser copies nothing.
+priv fn own(mut j: Js, from: u64) {
+    let text = blood_text(j, from)
+    let c = text.byte(0)
+    if !is_word_start(c) || (c >= 'A' && c <= 'Z') { return }
+    j.blood.truncate(from)
+    j.blood.push_str("clotweb.own($text)")
+}
+
+/// `Todo { title: text.get(), done }`, from after its `{`.
+priv fn record(mut j: Js, b: [u8], path: str) fails { Bad } {
+    let fields: Vec<(str, str)> = []
+    for s in j.known.records { if s.full == path || s.full.ends_with(".$path") { fields = s.fields.clone() } }
+    js_put(mut j, "cx.record({")
+    j.blood.push_str("$path { ")
+    let first = true
+    j.p = skip_blank(b, j.p)
+    while at(b, j.p) != '}' {
+        if has(b, j.p, "..") { fail Bad { at: j.p, message: "write every field: `..` doesn't work inside `$$(...)`" } }
+        let e = word_end(b, j.p)
+        if e == j.p { fail Bad { at: j.p, message: "I expected a field's name here" } }
+        let name = text_of(b, j.p, e)
+        let ty = for (field, t) in fields { if field == name { break t.clone() } } else { "" }
+        if !first { js_put(mut j, ", "); j.blood.push_str(", ") }
+        first = false
+        js_put(mut j, "$name: ")
+        j.blood.push_str("$name: ")
+        // `title` alone is `title: title`.
+        let k = skip_blank(b, e)
+        if at(b, k) == ':' { j.p = k + 1 }
+        let blood_at = j.blood.len()
+        value_of_type(mut j, b, ty)?
+        own(mut j, blood_at)
+        j.p = skip_blank(b, j.p)
+        if at(b, j.p) == ',' { j.p = skip_blank(b, j.p + 1) }
+    }
+    j.p += 1
+    js_put(mut j, "})")
+    j.blood.push_str(" }")
+}
+
+/// A name from the code around the expression. Its value goes into the page as it is now.
+priv fn capture(mut j: Js, b: [u8], word: str) {
+    let kind = Kind.Plain
+    for n in j.names { if n.name == word { kind = n.kind } }
+    let path = word.clone()
+    // A signal out of a list, say: nothing named it as one, but only signals have a bare `get()`.
+    if kind == .Plain && has(b, j.p, ".get()") { kind = .Signal }
+    if kind == .Plain {
+        // `user.name`: only the field is needed in the browser, not the whole value.
+        while at(b, j.p) == '.' && is_word_start(at(b, j.p + 1)) {
+            let e = word_end(b, j.p + 1)
+            if at(b, e) == '(' { break }
+            path.push(text_of(b, j.p, e))
+            j.p = e
+        }
+    }
+    cut(mut j)
+    j.bits.push(.Capture(path.clone()))
+    match kind {
+        .Signal => { j.live = true; j.blood.push_str(path) }
+        .Expr => { j.maybe.push(path.clone()); j.blood.push_str("$path.value") }
+        _ => j.blood.push_str(path)
+    }
+}
+
+/// `Some(x)`, `None`, `Ok(x)` or `Err(x)`, with or without Blood's leading dot.
+priv fn constructor(mut j: Js, b: [u8], from: u64) fails { Bad } {
+    let e = word_end(b, from)
+    let word = text_of(b, from, e)
+    j.p = e
+    if word == "None" { js_put(mut j, "cx.none()"); j.blood.push_str(".None"); return }
+    if word != "Some" && word != "Ok" && word != "Err" { fail Bad { at: from, message: "`.$word` can't be used in the browser; only `Some`, `None`, `Ok` and `Err` can" } }
+    j.p = expect(b, e, '(')?
+    js_put(mut j, match word { "Some" => "cx.some(", "Ok" => "cx.ok(", _ => "cx.err(" })
+    j.blood.push_str(if word == "Some" { "Option.Some(" } else { "Result.$word(" })
+    let blood_at = j.blood.len()
+    expr(mut j, b, 0)?
+    settle(mut j, .None)
+    own(mut j, blood_at)
+    j.p = expect(b, j.p, ')')?
+    js_put(mut j, ")")
+    j.blood.push_byte(')')
+}
+
+priv fn is_tuple(b: [u8], i: u64) -> bool fails { Bad } {
+    let end = skip_group(b, i)? - 1
+    let k = i + 1
+    while k < end {
+        if b[k] == ',' { return true }
+        k = if b[k] == '(' || b[k] == '[' || b[k] == '{' { skip_group(b, k)? } else { skip_token(b, k)? }
+    }
+    false
+}
+
+/// `if c { a } else { b }`, as Topcoat's `{ if (c.dehydrate()) { ... } else { ... } }`.
+priv fn condition(mut j: Js, b: [u8]) fails { Bad } {
+    j.p += 2
+    js_put(mut j, "{ if (")
+    j.blood.push_str("if ")
+    let wanted = std.mem.replace(mut j.want, .None)
+    let around = std.mem.replace(mut j.body, block_after(b, j.p)?)
+    let sink = std.mem.replace(mut j.sink, "")
+    expr(mut j, b, 0)?
+    settle(mut j, .None)
+    j.sink = sink
+    j.body = around
+    j.want = wanted
+    js_put(mut j, ".dehydrate()) ")
+    j.blood.push_byte(' ')
+    block(mut j, b)?
+    let k = skip_blank(b, j.p)
+    if is_the_word(b, k, "else") {
+        js_put(mut j, " else ")
+        j.blood.push_str(" else ")
+        j.p = skip_blank(b, k + 4)
+        if is_the_word(b, j.p, "if") { condition(mut j, b)? } else { block(mut j, b)? }
+    }
+    js_put(mut j, " }")
+}
+
+/// Where the block starts that follows the condition at `from`: at the first `{` outside brackets.
+priv fn block_after(b: [u8], from: u64) -> u64 fails { Bad } {
+    let k = from
+    while k < b.len() && b[k] != '{' { k = if b[k] == '(' || b[k] == '[' { skip_group(b, k)? } else { skip_token(b, k)? } }
+    k
+}
+
+/// `{ let a = ...; b }`: the last expression is the block's value unless a `;` follows it.
+priv fn block(mut j: Js, b: [u8]) fails { Bad } {
+    j.p = expect(b, j.p, '{')?
+    js_put(mut j, "{ ")
+    j.blood.push_str("{ ")
+    let depth = j.scope.len()
+    statements(mut j, b)?
+    j.scope.truncate(depth)
+    js_put(mut j, " }")
+    j.blood.push_str(" }")
+}
+
+/// Statements up to a `}`, which is consumed.
+priv fn statements(mut j: Js, b: [u8]) fails { Bad } {
+    j.p = skip_blank(b, j.p)
+    while at(b, j.p) != '}' {
+        if is_the_word(b, j.p, "let") {
+            j.p = skip_blank(b, j.p + 3)
+            if is_the_word(b, j.p, "mut") { j.p = skip_blank(b, j.p + 3) }
+            let e = word_end(b, j.p)
+            if e == j.p { fail Bad { at: j.p, message: "only a plain name works after `let` inside `$$(...)`" } }
+            let name = text_of(b, j.p, e)
+            j.p = expect(b, e, '=')?
+            let js = fresh(mut j)
+            js_put(mut j, "let $js = ")
+            j.blood.push_str("let $name = ")
+            let wanted = std.mem.replace(mut j.want, .None)
+            let sink = std.mem.replace(mut j.sink, "")
+            let blood_at = j.blood.len()
+            expr(mut j, b, 0)?
+            settle(mut j, .None)
+            j.sink = sink
+            let like = on_server(j, blood_text(j, blood_at))
+            j.want = wanted
+            js_put(mut j, "; ")
+            j.blood.push_str("; ")
+            j.scope.push(Local { name, js, like })
+            j.p = end_statement(b, j.p)
+            continue
+        }
+        // Whether this is the value to return shows only after it, so note where it starts.
+        cut(mut j)
+        let bit = j.bits.len()
+        j.bits.push(.Text(""))
+        let sink = std.mem.replace(mut j.sink, "")
+        let blood_at = j.blood.len()
+        let whole = !sink.is_empty() && is_apart(b, j.p, is_text(sink))?
+        if whole { j.sink = sink.clone(); parts(mut j, b)? } else { expr(mut j, b, 0)? }
+        let k = skip_blank(b, j.p)
+        let like: Option<str> = if at(b, k) == '}' { j.want.clone() } else { .None }
+        settle(mut j, like)
+        if !sink.is_empty() && !whole && at(b, k) == '}' { insert(mut j.blood, blood_at, sink); j.blood.push_byte(')') }
+        j.sink = sink
+        if at(b, k) == '}' {
+            j.bits[bit] = .Text("return ")
+            js_put(mut j, ";")
+            j.p = k
+        } else {
+            js_put(mut j, "; ")
+            j.blood.push_str("; ")
+            j.p = end_statement(b, j.p)
+            if at(b, j.p) == '}' && at(b, k) != ';' { fail Bad { at: k, message: "I expected the end of this statement" } }
+        }
+    }
+    j.p += 1
+}
+
+priv fn end_statement(b: [u8], from: u64) -> u64 {
+    let k = skip_blank(b, from)
+    if at(b, k) == ';' { skip_blank(b, k + 1) } else { k }
+}
+
+priv fn fresh(mut j: Js) -> str {
+    let n = j.locals
+    j.locals += 1
+    "__local$n"
+}
+
+/// A closure, usually an event handler. Its body runs in the browser; the Blood is only checked.
+priv fn closure(mut j: Js, b: [u8]) fails { Bad } {
+    let waits = is_the_word(b, j.p, "async")
+    if waits { js_put(mut j, "async "); j.p = skip_blank(b, j.p + 5) }
+    let around = std.mem.replace(mut j.waits, waits)
+    let awaited = j.awaited
+    let braced = at(b, j.p) == '{'
+    let i = if braced { skip_blank(b, j.p + 1) } else { j.p }
+    let from = i
+    let to = i
+    if at(b, i) == '|' {
+        from = i + 1
+        to = from
+        while to < b.len() && b[to] != '|' { to += 1 }
+        i = to + 1
+    } else {
+        while to < b.len() && !has(b, to, "=>") { to += 1 }
+        i = to + 2
+        let (f, t) = trimmed(b, from, to)
+        from = if at(b, f) == '(' { f + 1 } else { f }
+        to = if at(b, f) == '(' { t - 1 } else { t }
+    }
+    let depth = j.scope.len()
+    js_put(mut j, "(")
+    j.blood.push_str("{ ")
+    let k = skip_blank(b, from)
+    let first = true
+    while k < to {
+        let e = word_end(b, k)
+        if e == k { fail Bad { at: k, message: "a closure's parameter must be a plain name" } }
+        let name = text_of(b, k, e)
+        let js = fresh(mut j)
+        if !first { js_put(mut j, ", "); j.blood.push_str(", ") }
+        js_put(mut j, js)
+        // An unused event must start with `_` in Blood, and naming one `e` is common.
+        j.blood.push_str(name)
+        j.scope.push(Local { name, js, like: .None })
+        first = false
+        // A type (`e: Event`) is allowed and not needed.
+        while e < to && b[e] != ',' { e += 1 }
+        k = skip_blank(b, e + 1)
+    }
+    js_put(mut j, ") => ")
+    j.blood.push_str(if first { "=> " } else { " => " })
+    j.p = skip_blank(b, i)
+    if braced {
+        js_put(mut j, "{ ")
+        statements(mut j, b)?
+        js_put(mut j, " }")
+    } else if at(b, j.p) == '{' {
+        j.p += 1
+        js_put(mut j, "{ ")
+        statements(mut j, b)?
+        js_put(mut j, " }")
+    } else {
+        expr(mut j, b, 0)?
+        settle(mut j, .None)
+    }
+    j.blood.push_str(" }")
+    j.scope.truncate(depth)
+    j.waits = around
+    j.awaited = awaited
+}
+
+/// `raw!("js with ${name}", blood)`.
+priv fn raw_js(mut j: Js, b: [u8], from: u64) fails { Bad } {
+    let i = skip_blank(b, expect(b, from, '(')?)
+    if at(b, i) != '"' && !is_raw_string(b, i) { fail Bad { at: i, message: "`raw!` starts with JavaScript in quotes" } }
+    let (js, end) = literal(b, i)?
+    let s: [u8] = js
+    let k: u64 = 0
+    let text_from: u64 = 0
+    let before = j.blood.len()
+    while k < s.len() {
+        if !has(s, k, "$${") { k += 1; continue }
+        js_put(mut j, text_of(s, text_from, k))
+        let e = word_end(s, k + 2)
+        if e == k + 2 || at(s, e) != '}' { fail Bad { at: i, message: "write a name inside `$${...}` in `raw!`" } }
+        let word = text_of(s, k + 2, e)
+        // The last one declared, as a second `let` with the same name hides the first.
+        let local = false
+        for i in 0..j.scope.len() {
+            let l = j.scope[j.scope.len() - 1 - i].clone()
+            if l.name == word { js_put(mut j, l.js); local = true; break }
+        }
+        if !local { let p = j.p; j.p = b.len(); capture(mut j, b, word); j.p = p }
+        k = e + 1
+        text_from = k
+    }
+    js_put(mut j, text_of(s, text_from, s.len()))
+    j.blood.truncate(before)
+    let n = skip_blank(b, end)
+    if at(b, n) == ',' && at(b, skip_blank(b, n + 1)) != ')' {
+        let f = skip_blank(b, n + 1)
+        let t = f
+        while t < b.len() && b[t] != ')' && b[t] != ',' {
+            t = if b[t] == '(' || b[t] == '[' || b[t] == '{' { skip_group(b, t)? } else { skip_token(b, t)? }
+        }
+        j.blood.push_str(text_of(b, f, t))
+        n = if at(b, t) == ',' { skip_blank(b, t + 1) } else { t }
+    } else {
+        j.browser_only = true
+        if at(b, n) == ',' { n = skip_blank(b, n + 1) }
+    }
+    j.p = expect(b, n, ')')?
+}
+
+/// `s` as a JSON string.
+priv fn json_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let raw: [u8] = s
+    for c in raw {
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c < 32 { out.push_str("\\u00"); out.push_hex(c.to_u64(), 2, .Lower) }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}

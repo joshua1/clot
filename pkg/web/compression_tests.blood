@@ -1,0 +1,33 @@
+namespace clotweb
+
+test "a browser says whether it takes gzip" {
+    for yes in ["gzip", "gzip, deflate, br, zstd", "br;q=1.0, GZIP;q=0.5", "*", "x-gzip"] { assert takes_gzip(yes) }
+    for no in ["", "br", "gzip;q=0", "identity", "*;q=0", "gzip;q=0, *"] { assert !takes_gzip(no) }
+}
+
+priv fn answer_of(content_type: str, size: u64) -> http.Response { http.Response.text(200, std.text.repeat("ab ", size / 3)).with_content_type(content_type) }
+priv fn encoding(r: http.Response) -> str { r.header("Content-Encoding") ?? "" }
+
+test "an answer is compressed when it's worth it" {
+    let small = packed(answer_of("text/html; charset=utf-8", 3000), true, Compression {})
+    assert encoding(small) == "gzip" && (small.header("Vary") ?? "") == "Accept-Encoding"
+    assert std.compress.gzip.decompress(small.body.as_bytes(), 10000)? == std.bytes.of_str(std.text.repeat("ab ", 1000))
+    // The others go as they are, and only the ones it depends on say so.
+    let plain = packed(answer_of("text/html", 3000), false, Compression {})
+    assert encoding(plain) == "" && plain.header("Vary").is_some() && plain.body.as_bytes().len() == 3000
+    for r in [answer_of("text/html", 30), answer_of("image/png", 3000), answer_of("text/event-stream", 3000), answer_of("application/zip", 3000)] {
+        assert packed(r.clone(), true, Compression {}).headers.is_empty()
+    }
+    assert encoding(packed(answer_of("image/svg+xml", 3000), true, Compression {})) == "gzip"
+    assert encoding(packed(answer_of("text/html", 3000).with_header("Content-Encoding", "br"), true, Compression {})) == "br"
+    assert packed(answer_of("text/html", 3000), true, Compression.disable()).headers.is_empty()
+}
+test "a file is compressed once" {
+    with_lines() { l =>
+        let first = packed_file(l, "app.css", answer_of("text/css", 3000), true, Compression {})
+        // What is kept is sent again, whatever the file holds now: its address would be another one.
+        let again = packed_file(l, "app.css", answer_of("text/css", 6000), true, Compression {})
+        assert encoding(first) == "gzip" && first.body.as_bytes().len() < 100 && again.body == first.body
+        assert encoding(packed_file(l, "app.css", answer_of("text/css", 3000), false, Compression {})) == ""
+    }
+}

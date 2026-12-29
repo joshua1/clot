@@ -1,0 +1,15 @@
+namespace sqltodo
+
+/// The database's tables, one change after another. A change that has run is never edited: the next one goes
+/// below it.
+pub fn migrations() -> Vec<sql.Migration> { [
+    sql.Migration { version: 1, name: "todos", up: "CREATE TABLE todos(id INTEGER PRIMARY KEY, title TEXT NOT NULL, done BOOLEAN NOT NULL)" },
+] }
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    // A database in memory keeps the example self-contained. To keep todos across restarts, use a file:
+    // provide `sql.sqlite.Open("todos.db", readers: 4)`, and run `sql.migrate(migrations())?` before `start`.
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.MemoryWith(migrations: migrations()), sqltodo.clotapp.Live } {
+        clotweb.start(4820)?
+    }
+}

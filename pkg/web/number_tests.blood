@@ -1,0 +1,17 @@
+namespace clotweb
+
+test "decimals read the same as in the browser" {
+    let (one, none) = (1.0f64, 0.0f64)
+    for (v, want) in [
+        (1.5f64, "1.5"), (100.0, "100"), (-2.25, "-2.25"), (0.0, "0"), (-0.0, "-0"), (0.1, "0.1"), (0.0001, "0.0001"),
+        (0.0000015, "0.0000015"), (123456789012345680.0, "123456789012345680"), (1.0e21, "1000000000000000000000"),
+        (1.2345e20, "123450000000000000000"), (-1.0e16, "-10000000000000000"), (1234.5678, "1234.5678"),
+        (one / none, "inf"), (-one / none, "-inf"), (none / none, "NaN"),
+    ] { assert number_text(v) == want }
+}
+test "white space is what the browser says it is" {
+    assert trim(" \u{a0}\t a\u{a0}b \u{3000}\n") == "a\u{a0}b" && trim("\u{85}") == "" && trim("") == ""
+    assert trim_start("\u{2003}é ") == "é " && trim_end(" é\u{2003}") == " é"
+    // JavaScript's own `trim` takes this one away, and Rust doesn't.
+    assert trim("\u{feff}") == "\u{feff}"
+}

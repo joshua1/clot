@@ -1,0 +1,8 @@
+/// Helpers for apps that use [htmx](https://htmx.org): what a request from htmx says, and what an answer tells it.
+Package {
+    name: "htmx"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,179 @@
+namespace clotc
+
+/// The Blood and the JavaScript of `$(src)`, with captures as `[name]` and typed numbers as `[1 like x]`.
+priv fn shown(src: str) -> (str, str) fails { Bad } {
+    let names: Vec<Name> = [
+        Name { name: "count", kind: .Signal }, Name { name: "show", kind: .Signal }, Name { name: "name", kind: .Signal },
+        Name { name: "open", kind: .Expr },
+    ]
+    let u64_param = Param { name: "value", ty: "u64", kind: .Value, default: .None, mutable: false, at: 0 }
+    let known = Known {
+        procedures: [
+            Sig { name: "double", full: "shop.double", role: .Procedure("/p/1"), params: [u64_param], needs: "", fails: "", stateful: false, calls: [] },
+            Sig { name: "save", full: "shop.cart.save", role: .Procedure("/p/2"), params: [], needs: "", fails: "", stateful: false, calls: [] },
+        ]
+        records: [Shape { full: "shop.Order", fields: [("item", "str"), ("quantity", "u32")] }]
+    }
+    let r = runtime("$src)", 0, names, known)?
+    let js = ""
+    for bit in r.bits {
+        match bit {
+            .Text(t) => js.push(t)
+            .Capture(c) => js.push("[$c]")
+            .Like { like, digits } => js.push("[$digits like $like]")
+        }
+    }
+    (r.blood, js)
+}
+
+test "handlers lower to Topcoat's JavaScript" {
+    let (blood, js) = shown("|_e| count.increment()")?
+    assert blood == "{ _e => count.increment() }"
+    assert js == "(__local0) => [count].increment()"
+    let (blood2, js2) = shown("e => count.increment()")?
+    assert blood2 == "{ e => count.increment() }"
+    assert js2 == js
+}
+test "a number takes its type from the other side" {
+    let (blood, js) = shown("count.get() + 1")?
+    assert blood == "clotweb.Calc.add(count.get(), 1, mut clot_f)"
+    assert js == "[count].get().add([1 like count.get()])"
+    let (_b, set) = shown("|_e| count.set(count.get() * 2 + step)")?
+    assert set == "(__local0) => [count].set([count].get().mul([2 like count.get()]).add([step]))"
+    let (_c, flipped) = shown("1 + count.get()")?
+    assert flipped == "[1 like count.get()].add([count].get())"
+}
+test "what may have no result says so instead of ending the program" {
+    // A visitor can send any number that fits its type.
+    let (blood, js) = shown("-(1 + count.get()) * 2 - step % 3")?
+    assert blood == "clotweb.Calc.sub(clotweb.Calc.mul(clotweb.Signed.neg((clotweb.Calc.add(1, count.get(), mut clot_f)), mut clot_f), 2, mut clot_f), clotweb.Remains.rem(step, 3, mut clot_f), mut clot_f)"
+    assert js.starts_with("([1 like count.get()].add([count].get())).neg().mul([2 like (")
+    // Only the type counts there, so nothing is noted.
+    assert !js.contains("clot_f") && js.contains("clotweb.Calc.like(1, count.get())")
+    let (item, _js) = shown("names.get()[count.get() + 1].len() > 3")?
+    assert item == "clotweb.at(names.get(), clotweb.Calc.add(count.get(), 1, mut clot_f), mut clot_f).len() > 3"
+    // A handler never runs on the server.
+    let (handler, _k) = shown("|_e| count.set(-names.get()[0] / 2)")?
+    assert !handler.contains("clot_f") && handler.contains("clotweb.pick(names.get(), 0")
+    let (page, _app) = both("#[page(\"/\")]\nfn home() -> View {\n    let n = signal(0)\n    view! { <p :title=$(n.get() + 1)>$(n.get() - 1)</p> }\n}\n")
+    assert page.contains("{ let clot_f = false; clotweb.node(mut clot_o, clotweb.Calc.sub(n.get(), 1, mut clot_f)); if clot_f { clot_o.broke(clotweb.beyond()) } }; ")
+}
+test "only what the browser script has works in an expression" {
+    let (blood, js) = shown("name.get().trim().len() > 0")?
+    assert blood == "clotweb.trim(name.get()).len() > 0" && js.starts_with("[name].get().trim().len().gt(")
+    for (src, want) in [
+        ("maybe.get().unwrap_or(\"x\")", "`unwrap_or` doesn't work inside"), ("name.get().replace(\"a\", \"b\")", "`replace` doesn't work"),
+        ("maybe.get() == Some(\"m\")", "can't compare an `Option`"), ("|_e| count.get_untracked()", "`get_untracked` doesn't work"),
+    ] {
+        assert (shown(src) catch { Bad { message, .. } => (message, "") }).0.contains(want)
+    }
+}
+test "if and not match the captured Topcoat page" {
+    let (blood, js) = shown("if show.get() { \"hide\" } else { \"reveal\" }")?
+    assert blood == "if show.get() { \"hide\" } else { \"reveal\" }"
+    assert js == "(() => { if ([show].get().dehydrate()) { return cx.hydrate({\"t\":\"str\",\"v\":\"hide\"}); } else { return cx.hydrate({\"t\":\"str\",\"v\":\"reveal\"}); } })()"
+    let (_n, not) = shown("!show.get()")?
+    assert not == "[show].get().not()"
+}
+test "blocks, lets and fields" {
+    let (blood, js) = shown("|e| { let v = e.target.value; name.set(v.trim()); }")?
+    assert blood == "{ e => let v = e.target.value; name.set(clotweb.trim(v));  }"
+    assert js == "(__local0) => { let __local1 = __local0.target.value; [name].set(__local1.trim());  }"
+}
+test "an Expr is its value on the server and its code in the browser" {
+    let (blood, js) = shown("open.then_some(\"page\")")?
+    assert blood == "clotweb.then_some(open.value, \"page\")"
+    assert js == "[open].then_some(cx.hydrate({\"t\":\"str\",\"v\":\"page\"}))"
+}
+test "raw JavaScript with a Blood value for the server" {
+    let (blood, js) = shown("{ let n = name.get(); raw!(\"$${n}.toUpperCase()\", n.to_upper()) }")?
+    assert blood == "{ let n = name.get(); n.to_upper() }"
+    assert js == "(() => { let __local0 = [name].get(); return __local0.toUpperCase(); })()"
+}
+test "what the browser can't do is refused with a reason" {
+    for (src, want) in [("a && b", "&&"), ("sell(1)", "#[procedure]"), ("|e| e.x + 1", "type")] {
+        let r = try shown(src)
+        assert r is .Err(e) && e.message.contains(want)
+    }
+}
+test "a number takes its type from where it ends up" {
+    let (_b, js) = shown("|_e| { let next = count.get() + 10; count.set(if next > 100 { 100 } else { next }) }")?
+    assert js.contains("[10 like count.get()]")
+    assert js.contains("[100 like count.get()]")
+}
+test "a procedure is called and waited for" {
+    let (blood, js) = shown("async |_e| { let more = double(count.get()).await; count.set(more); }")?
+    assert blood == "{ _e => let more = shop.clot_ask_double(count.get()); count.set(more);  }"
+    assert js == "async (__local0) => { let __local1 = (await (cx.hydrate({\"t\":\"Procedure\",\"path\":\"/p/1\"})).call([count].get())); [count].set(__local1);  }"
+    // Its parameter gives a bare number its type.
+    let (typed, five) = shown("async e => count.set(double(5).await)")?
+    assert typed == "{ e => count.set(shop.clot_ask_double(5u64)) }"
+    assert five.contains(".call((cx.hydrate({\"t\":\"usize\",\"bits\":64,\"v\":\"5\"})))")
+    assert shown("async e => cart.save().await")?.1 == "async (__local0) => (await (cx.hydrate({\"t\":\"Procedure\",\"path\":\"/p/2\"})).call())"
+}
+test "a block that waits is an async function that is waited for" {
+    let (_b, js) = shown("async |_e| { if show.get() { save().await; } }")?
+    assert js.contains("return (await (async () => { if ([show].get().dehydrate()) { (await ")
+    assert js.ends_with(".call());  } })()); }")
+    let (_c, plain) = shown("async |_e| { save().await; if show.get() { count.increment(); } }")?
+    assert plain.contains("return (() => { if (")
+    let (_d, inner) = shown("async |_e| { { let f = double(2).await; count.set(f); } }")?
+    assert inner.contains("return (await (async () => { let __local1 = (await ")
+}
+test "calls that couldn't work are refused with a reason" {
+    for (src, want) in [
+        ("double(2)", "`async` closure"), ("|_e| double(2).await", "`async` closure"), ("|_e| count.get().await", "`async` closure"),
+        ("async |_e| double(2)", "add `.await`"), ("async |_e| double().await", "takes 1 value"), ("async |_e| save(1).await", "takes 0 values"),
+        ("async |_e| { show.set(|x| double(x).await) }", "`async` closure"),
+    ] {
+        let r = try shown(src)
+        assert r is .Err(e) && e.message.contains(want)
+    }
+}
+test "records" {
+    let (blood, js) = shown("|e| { let now = order.get(); order.set(Order { item: e.target.value, quantity: now.quantity + 1u32 }); }")?
+    assert blood == "{ e => let now = order.get(); order.set(Order { item: clotweb.own(e.target.value), quantity: clotweb.own(clotweb.Calc.like(now.quantity, 1u32)) });  }"
+    assert js.contains("[order].set(cx.record({item: __local0.target.value, quantity: __local1.quantity.add((cx.hydrate({\"t\":\"u32\",\"bits\":32,\"v\":\"1\"})))}))")
+    // A field gives its number a type and its text the owned kind, and a name alone is enough.
+    let (short, made) = shown("|_e| { let item = \"tea\"; order.set(Order { item, quantity: 2 }) }")?
+    assert short.contains("Order { item: clotweb.own(item), quantity: 2u32 }")
+    assert made.contains("cx.record({item: __local1, quantity: (cx.hydrate({\"t\":\"u32\",\"bits\":32,\"v\":\"2\"}))})")
+    assert shown("order.read().item.to_owned()")?.0 == "order.read().item.clone()"
+    let more = try shown("|_e| order.set(Order { item: \"x\", ..order.get() })")
+    assert more is .Err(e) && e.message.contains("every field")
+}
+test "a constant can end the condition of an `if`" {
+    let (blood, _js) = shown("if count.get() > MOST { MOST } else { count.get() }")?
+    assert blood == "if count.get() > MOST { MOST } else { count.get() }"
+    // In brackets, a struct's fields may follow a name with a capital.
+    let (nested, _js2) = shown("if (Order { item: \"a\", quantity: 1 }).quantity == 1 { 1u32 } else { 2u32 }")?
+    assert nested.contains("Order {")
+}
+/// The Blood of `$(src)` when it's shown as text, or as an attribute.
+priv fn written(src: str, sink: str) -> str fails { Bad } {
+    let names: Vec<Name> = [Name { name: "count", kind: .Signal }]
+    let r = runtime("$src)", 0, names, Known {}, sink)?
+    "${r.placed} ${r.blood}"
+}
+test "each branch writes its own text when one shows nothing" {
+    let node = "clotweb.node(mut o, "
+    assert written("if count.get() > 0u32 { Some((\"Added \", count.get(), \".\")) } else { None }", node)? == "true if count.get() > 0u32 { clotweb.node(mut o, \"Added \"); clotweb.node(mut o, count.get()); clotweb.node(mut o, \".\") } else {  }"
+    assert written("{ let n = if count.get() > 1u32 { 1u32 } else { 2u32 }; if n > 1u32 { (Some(\"99+\"), None) } else { (None, Some(n)) } }", node)? == "true { let n = if count.get() > 1u32 { 1u32 } else { 2u32 }; if n > 1u32 { clotweb.node(mut o, \"99+\") } else { clotweb.node(mut o, n) } }"
+    // Nothing changes for one that always shows something, and a value inside a call isn't the result.
+    assert written("if count.get() > 0u32 { \"a\" } else { \"b\" }", node)? == "false if count.get() > 0u32 { \"a\" } else { \"b\" }"
+    // An attribute is one value, so its tuple stays together.
+    assert written("if count.get() > 0u32 { Some((\"a\", \"b\")) } else { None }", "clotweb.attr(mut o, \" title=\", ")? == "true if count.get() > 0u32 { clotweb.attr(mut o, \" title=\", Option.Some((\"a\", \"b\"))) } else {  }"
+    let refused = try written("if count.get() > 0u32 { None }", node)
+    assert refused is .Err(why) && why.message.contains("else { None }")
+}
+test "a tuple in a `$$(...)` shows its parts one after another" {
+    let (_blood, js) = shown("(\"a\", count.get()).1")?
+    assert js == "cx.tuple([cx.hydrate({\"t\":\"str\",\"v\":\"a\"}), [count].get()])[1]"
+    let (_unit, nothing) = shown("()")?
+    assert nothing == "undefined"
+    assert written("(\"a\", count.get())", "clotweb.node(mut o, ")? == "true clotweb.node(mut o, \"a\"); clotweb.node(mut o, count.get())"
+}
+test "`raw!` uses the last of two variables with the same name" {
+    let (_blood, js) = shown("|_e| { let n = count.get(); let n = 5u32; raw!(\"show($${n})\") }")?
+    assert js.contains("let __local2 = ") && js.contains("show(__local2)")
+}

@@ -1,0 +1,18 @@
+namespace l10ndemo
+
+priv fn page_at(path: str) -> str needs { clotweb.Pages, std.sys.Stdio } { clotweb.ask(http.TestReq.get(path)).body_text() ?? "" }
+priv fn sent_to(languages: str) -> str needs { clotweb.Pages, std.sys.Stdio } { (clotweb.ask(http.TestReq.get("/").header("Accept-Language", languages)).header("Location") ?? "").to_owned() }
+
+test "visitors go to the language that fits them best" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, l10ndemo.clotapp.Live } {
+        for (languages, path) in [("de-AT,de;q=0.9,en;q=0.1", "/de"), ("fr,ja;q=0.5", "/ja"), ("fr", "/en"), ("", "/en")] { assert sent_to(languages) == path }
+    }
+}
+test "each page is in its own language" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, l10ndemo.clotapp.Live } {
+        let german = page_at("/de")
+        for part in ["<html lang=\"de\" dir=\"ltr\">", "<h1>Lokalisierung</h1>", "<li>Ein Artikel</li>", "\u{2068}1.234\u{2069} Artikel", "placeholder=\"Suchbegriff eingeben\"", "<a href=\"/de\" lang=\"de\" aria-current=\"page\">Deutsch</a>"] { assert german.contains(part) }
+        assert page_at("/en").contains("\u{2068}1,234\u{2069} items") && page_at("/ja").contains("\u{2068}1\u{2069} 個のアイテム")
+        for nothing in ["/fr", "/de-DE", "/favicon.ico"] { assert clotweb.ask(http.TestReq.get(nothing)).status.to_u64() == 404 }
+    }
+}

@@ -1,0 +1,307 @@
+// The `_dashboard` group puts this page at `/`, inside the layout of `_admin`.
+namespace admin.shell.dashboard
+
+messages!("{mod}/l10n/{locale}.ftl")
+
+const TICK_SECONDS: i64 = 1
+
+#[page(with(admin.shell.Section.Dashboard))]
+pub fn page() -> View needs { l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let user = admin.require_user()?
+    let first_name = user.name.split(" ")[0]
+
+    view! {
+        <header class="flex flex-col gap-1">
+            <h1 class="text-2xl font-semibold tracking-tight">
+                (t!(welcome, name: first_name))
+            </h1>
+            <p class="text-muted-foreground">(t!(welcome.description))</p>
+        </header>
+
+        todays_stats()
+
+        <section class="flex flex-col gap-3">
+            <h2 class="font-semibold">(t!(needs_attention))</h2>
+            card(
+                card_header(
+                    card_title((t!(open_orders)))
+                    card_description((t!(open_orders.description)))
+                )
+                suspense(fallback: view! { open_orders_skeleton() }, open_orders())
+            )
+        </section>
+    }
+}
+
+#[shard]
+fn todays_stats() -> View needs { l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let _ = admin.require_user()?
+
+    view! {
+        <section class="flex flex-col gap-3">
+            <div class="flex items-center gap-2">
+                <h2 class="font-semibold">(t!(today))</h2>
+                <span class="relative flex size-2" aria-hidden="true">
+                    <span
+                        class="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500 opacity-75"
+                    ></span>
+                    <span
+                        class="relative inline-flex size-2 rounded-full bg-emerald-500"
+                    ></span>
+                </span>
+                <span class="text-sm text-muted-foreground">(t!(live))</span>
+            </div>
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                stat_card(
+                    label: t!(revenue),
+                    accent: class!("text-emerald-500"),
+                    figure: .Revenue
+                )
+                stat_card(
+                    label: t!(orders),
+                    accent: class!("text-violet-500"),
+                    figure: .Orders
+                )
+                stat_card(
+                    label: t!(average_order),
+                    accent: class!("text-amber-500"),
+                    figure: .AverageOrder
+                )
+                stat_card(
+                    label: t!(visitors),
+                    accent: class!("text-sky-500"),
+                    figure: .Visitors
+                )
+            </div>
+        </section>
+    }
+}
+
+/// What a card shows.
+@derive(Copy, Eq, std.Json)
+enum Kind { Revenue, Orders, AverageOrder, Visitors }
+
+@derive(Eq)
+struct Figure {
+    value: Value,
+    /// The change since the same time yesterday, in tenths of a percent.
+    change: Option<i64>,
+    chart: Chart,
+}
+
+@derive(Copy, Eq)
+enum Value {
+    Money(admin.Money),
+    Count(i64),
+}
+
+/// What the chart shows, from oldest to newest.
+@derive(Eq)
+enum Chart {
+    Bars(Vec<i64>),
+    Line(Vec<i64>),
+}
+
+fn Kind.now(kind: Kind) -> Figure needs { std.sys.Clock } {
+    if kind == .Visitors {
+        let visitors = admin.VisitorStats.now()
+        return Figure { value: .Count(visitors.current), change: change(visitors.current, visitors.yesterday), chart: .Line(visitors.by_second) }
+    }
+    let sales = admin.SalesStats.now()
+    let history: Vec<i64> = []
+    match kind {
+        .Revenue => {
+            for minute in sales.by_minute { history.push(minute.revenue.cents) }
+            Figure { value: .Money(sales.today.revenue), change: change(sales.today.revenue.cents, sales.yesterday.revenue.cents), chart: .Bars(history) }
+        },
+        .Orders => {
+            for minute in sales.by_minute { history.push(minute.orders) }
+            Figure { value: .Count(sales.today.orders), change: change(sales.today.orders, sales.yesterday.orders), chart: .Bars(history) }
+        },
+        _ => {
+            for minute in sales.by_minute { if minute.orders > 0 { history.push(minute.average_order().cents) } }
+            let today = sales.today.average_order()
+            Figure { value: .Money(today), change: change(today.cents, sales.yesterday.average_order().cents), chart: .Line(history) }
+        },
+    }
+}
+
+/// A figure of today with its chart, which uses `accent` as its color.
+#[component]
+fn stat_card(label: str, accent: str, figure: Kind) -> View needs { l10n.Here, std.sys.Clock } fails { Error } {
+    view! {
+        card(
+            attrs: attributes! { class="gap-0 overflow-hidden pb-0" },
+            <p class="px-6 text-sm text-muted-foreground">(label)</p>
+            live_figure(figure: figure, accent: accent)
+        )
+    }
+}
+
+/// Looks at `figure` every second, and shows it again when it's another one.
+#[component]
+fn live_figure(figure: Kind, accent: str) -> View needs { l10n.Here, std.sys.Clock } fails { Error } {
+    live! {
+        let shown: Option<Figure> = .None
+        while true {
+            let current = figure.now()
+            if shown != .Some(current.clone()) {
+                emit! { figure_details(figure: current.clone(), accent: accent) }?
+                shown = .Some(current)
+            }
+            if !connected() { break }
+            pause(std.time.seconds(TICK_SECONDS))
+        }
+    }
+}
+
+#[component]
+fn figure_details(figure: Figure, accent: str) -> View needs { l10n.Here } {
+    view! {
+        <p class="mt-1 px-6 text-3xl font-semibold tracking-tight tabular-nums">
+            match figure.value {
+                .Money(amount) => (admin.common.money(amount)),
+                .Count(count) => (t!(count, count: count)),
+            }
+        </p>
+        if figure.change is .Some(change) {
+            <p
+                class="mt-2 flex items-center gap-1.5 px-6 text-xs text-muted-foreground"
+            >
+                if change >= 0 {
+                    <span class="font-medium text-emerald-600">
+                        (t!(increase, percent: percent(change)))
+                    </span>
+                } else {
+                    <span class="font-medium text-rose-600">
+                        (t!(decrease, percent: percent(change)))
+                    </span>
+                }
+                (t!(compared_to_yesterday))
+            </p>
+        }
+        <div class=(class!("mt-4 h-16", accent))>
+            match figure.chart {
+                .Bars(values) => bar_chart(values: values),
+                .Line(values) => line_chart(values: values),
+            }
+        </div>
+    }
+}
+
+const OPEN_ORDERS: u64 = 6
+
+#[component]
+fn open_orders() -> View needs { l10n.Here, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let orders = admin.Order.awaiting_action(OPEN_ORDERS)?
+
+    view! {
+        if orders.is_empty() {
+            <p class="px-6 text-sm text-muted-foreground">(t!(no_open_orders))</p>
+        } else {
+            table(
+                open_order_columns()
+                table_body(
+                    for order in orders {
+                        table_row(
+                            attrs: attributes! { class="relative" },
+                            table_cell(
+                                attrs: attributes! { class="font-medium tabular-nums" },
+                                link(
+                                    href: href!(orders.id.page, order_id: order.id),
+                                    attrs: attributes! { class="after:absolute after:inset-0" },
+                                    "#"
+                                    (order.id)
+                                )
+                            )
+                            table_cell(
+                                <div class="flex items-center gap-3">
+                                    avatar(
+                                        size: admin.ui.AvatarSize.Sm,
+                                        avatar_fallback((admin.initials(order.customer_name)))
+                                    )
+                                    <span class="max-w-64 truncate font-medium">
+                                        (order.customer_name)
+                                    </span>
+                                </div>
+                            )
+                            table_cell(orders.status_badge(status: order.status))
+                            table_cell(
+                                attrs: attributes! { class="text-muted-foreground" },
+                                <time
+                                    datetime=(order.placed_at)
+                                    title=(admin.common.timestamp(order.placed_at))
+                                >
+                                    orders.time_ago(timestamp: order.placed_at)
+                                </time>
+                            )
+                            table_cell(
+                                attrs: attributes! {
+                                    class="text-right font-medium tabular-nums"
+                                },
+                                (admin.common.money(order.total))
+                            )
+                        )
+                    }
+                )
+            )
+        }
+    }
+}
+
+#[component]
+fn open_orders_skeleton() -> View needs { l10n.Here } {
+    view! {
+        table(
+            attrs: attributes! { aria-busy="true" },
+            open_order_columns()
+            table_body(
+                for _ in 0..OPEN_ORDERS {
+                    table_row(
+                        table_cell(skeleton(attrs: attributes! { class="h-4 w-10" }))
+                        table_cell(
+                            <div class="flex items-center gap-3">
+                                avatar(
+                                    size: admin.ui.AvatarSize.Sm,
+                                    skeleton(attrs: attributes! { class="size-full" })
+                                )
+                                skeleton(
+                                    attrs: attributes! { class="h-3.5 w-28 max-w-full" }
+                                )
+                            </div>
+                        )
+                        table_cell(skeleton(attrs: attributes! { class="h-5.5 w-20" }))
+                        table_cell(skeleton(attrs: attributes! { class="h-4 w-20" }))
+                        table_cell(
+                            skeleton(attrs: attributes! { class="ml-auto h-4 w-16" })
+                        )
+                    )
+                }
+            )
+        )
+    }
+}
+
+#[component]
+fn open_order_columns() -> View needs { l10n.Here } {
+    view! {
+        table_header(
+            table_row(
+                table_head((t!(column_order)))
+                table_head(attrs: attributes! { class="w-full" }, (t!(column_customer)))
+                table_head((t!(column_status)))
+                table_head((t!(column_placed)))
+                table_head(
+                    attrs: attributes! { class="text-right" },
+                    (t!(column_total))
+                )
+            )
+        )
+    }
+}
+
+/// How much `now` differs from `before`, in tenths of a percent. `None` when there was nothing before.
+fn change(now: i64, before: i64) -> Option<i64> { if before != 0 { .Some((now - before) * 1_000 / before) } else { .None } }
+
+/// Tenths of a percent as a percentage without a sign, so `-42` becomes `4.2`.
+fn percent(change: i64) -> f64 { change.abs().to_f64() / 10.0 }

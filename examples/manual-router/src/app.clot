@@ -1,0 +1,85 @@
+namespace manual
+
+// Without `module_router!()`, every layout, page and route has its address
+// written out. clot finds them wherever they are, so there is no list of them.
+
+// --- Layouts ----------------------------------------------------------------
+
+// Wraps every page, because every page's address starts with `/`.
+#[layout("/")]
+fn root_layout(slot: Slot) -> View {
+    view! {
+        <html>
+            <head>dev.script()</head>
+            <body>
+                <nav>
+                    // A link to a page resolves to the address the page has, so
+                    // a moved page updates every link to it.
+                    <a href=(href!(home))>"home"</a>
+                    " | "
+                    <a href=(href!(about))>"about"</a>
+                    " | "
+                    <a href=(href!(docs))>"docs"</a>
+                    " | "
+                    <a href=(href!(install))>"install"</a>
+                </nav>
+
+                <hr>
+
+                // The page, or the nested layout around it.
+                (slot)
+            </body>
+        </html>
+    }
+}
+
+// Wraps `/docs` and every page below it.
+#[layout("/docs")]
+fn docs_layout(slot: Slot) -> View {
+    view! {
+        <section>
+            <p>"docs layout"</p>
+            (slot)
+        </section>
+    }
+}
+
+// --- Pages ------------------------------------------------------------------
+
+#[page("/")]
+fn home() -> View {
+    view! {
+        <h1>"home"</h1>
+        <p>"#[page(\"/\")]"</p>
+    }
+}
+
+#[page("/about")]
+fn about() -> View {
+    view! {
+        <h1>"about"</h1>
+        <p>"#[page(\"/about\")]"</p>
+    }
+}
+
+#[page("/docs")]
+fn docs() -> View {
+    view! {
+        <h1>"docs"</h1>
+        <p>"wrapped by #[layout(\"/docs\")]"</p>
+    }
+}
+
+#[page("/docs/install")]
+fn install() -> View {
+    view! {
+        <h1>"install"</h1>
+        <p>"also wrapped by #[layout(\"/docs\")]"</p>
+    }
+}
+
+// --- Routes -----------------------------------------------------------------
+
+// Routes return answers other than pages, and skip the layouts.
+#[route(GET "/api/health")]
+fn health() -> str { "ok" }

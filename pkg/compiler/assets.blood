@@ -1,0 +1,407 @@
+namespace clotc
+
+// What the macros `asset!`, `include_bytes!`, `include_str!`, `iconify_icon!` and `iconify.include!` ask for. The compiler reads no files
+// and has no network: [[wanted]] says what an app's views name, and whoever calls the compiler brings it.
+
+/// A file that `asset!` names. `path` is relative to the app's folder, absolute, or an `http(s)` address.
+@derive(Eq, Show)
+pub struct AssetAsk {
+    pub path: str
+    /// Replaces the name before the hash. Empty leaves the hash alone.
+    pub rename: Option<str> = .None
+    /// Replaces the ending, without its dot.
+    pub extension: Option<str> = .None
+    /// `sha256:` and 64 hex digits, which the file has to match.
+    pub checksum: Option<str> = .None
+    pub content_type: Option<str> = .None
+}
+
+/// Finds an ask among what was brought, and in [[Extras.missing]].
+pub fn AssetAsk.key(a: AssetAsk) -> str {
+    let k = "asset ${a.path}"
+    for (name, value) in [("rename", a.rename.clone()), ("extension", a.extension.clone()), ("checksum", a.checksum.clone()), ("content_type", a.content_type.clone())] {
+        if value is .Some(v) { k.push("\n$name $v") }
+    }
+    k
+}
+/// The same for an icon, such as `lucide:check`, and for a whole set.
+pub fn icon_key(name: str) -> str { "icon $name" }
+pub fn set_key(prefix: str) -> str { "set $prefix" }
+/// And for a file that goes into the program.
+pub fn inside_key(path: str) -> str { "inside $path" }
+
+/// What the files of an app name.
+pub struct Wanted {
+    pub icons: Vec<str> = []
+    pub assets: Vec<AssetAsk> = []
+    /// The paths of the files that `include_bytes!` and `include_str!` name, which nobody is served.
+    pub inside: Vec<str> = []
+    /// The paths of the Fluent files that `messages!` names, with `{locale}` in them. [[path_parts]] takes one apart.
+    pub messages: Vec<str> = []
+    /// The icon sets that are included, with the constants used from each, such as `TRASH_2`.
+    pub sets: Vec<(str, Vec<str>)> = []
+    /// The fonts of Fontsource, by their constants, such as `ROBOTO`.
+    pub families: Vec<str> = []
+    /// Is there a `stylesheet!()`?
+    pub stylesheet: bool = false
+}
+
+/// A file to build into the program. [[bring]] makes one.
+pub struct Asset {
+    /// What finds it: [[AssetAsk.key]].
+    pub key: str
+    /// The last part of its address, with a hash of its content.
+    pub name: str
+    pub content_type: str
+    pub data: Vec<u8>
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in bytes { b.push_hex(x.to_u64(), 2, .Lower) }
+    b.to_str() ?? ""
+}
+
+/// This isn't the file that was asked for, with why.
+@derive(Eq, Show)
+pub struct Unlike { pub why: str }
+
+/// Names a file by its content: `ferris-1a2b3c4d5e6f7a8b.png`.
+pub fn bring(ask: AssetAsk, move data: Vec<u8>) -> Asset fails { Unlike } {
+    let hash = hex(std.crypto.sha256(data))
+    if ask.checksum is .Some(sum) && sum != "sha256:$hash" { fail Unlike { why: "`${ask.path}` isn't the file that `checksum` describes: its own is `sha256:$hash`" } }
+    let (stem, end) = named(ask.path)
+    let name = file_name(ask.rename.clone() ?? stem, ask.extension.clone() ?? end, hash[0..16].clone())
+    let content_type = ask.content_type.clone() ?? content_type_of(name)
+    Asset { key: ask.key(), name, content_type, data }
+}
+priv fn file_name(stem: str, end: str, hash: str) -> str {
+    if stem.is_empty() { if end.is_empty() { hash.clone() } else { "$hash.$end" } }
+    else if end.is_empty() { "$stem.$hash" } else { "$stem-$hash.$end" }
+}
+/// The name of the file at `path`, without the query of an address, and its ending.
+priv fn named(path: str) -> (str, str) {
+    let whole = path.clone()
+    if is_address(path) { for mark in ["#", "?"] { whole = whole[0..whole.find(mark) ?? whole.len()].clone() } }
+    let parts = whole.split("/")
+    let file = parts[parts.len() - 1].clone()
+    if file.is_empty() { file = "asset" }
+    // The dot a hidden file starts with doesn't start an ending.
+    let dot = file.rfind(".") ?? return (file, "")
+    if dot == 0 { return (file, "") }
+    (file[0..dot].clone(), file[dot + 1..file.len()].clone())
+}
+priv fn content_type_of(name: str) -> str {
+    let ty = std.mime.from_path(name) ?? "application/octet-stream"
+    if ty.starts_with("text/") { "$ty; charset=utf-8" } else { ty }
+}
+priv fn is_address(path: str) -> bool { path.starts_with("http://") || path.starts_with("https://") }
+
+/// The path `asset!("...")` names in the file `source`, relative to the app's folder. `./` and `../` start at
+/// the file, `{mod}/` in the folder beside it with its name, and anything else in the app's folder.
+priv fn resolved(source: str, path: str, place: u64) -> str fails { Bad } {
+    if path.is_empty() { fail Bad { at: place, message: "I expected a path or an address here" } }
+    if is_address(path) { return path.clone() }
+    let slash = path.find("/") ?? path.len()
+    let first = path[0..slash]
+    let rest = if slash < path.len() { path[slash + 1..path.len()].clone() } else { "" }
+    for word in ["{mod}", "{out_dir}"] {
+        if rest.contains(word) || (first != word && first.contains(word)) { fail Bad { at: place, message: "`$word` must be the whole first part of the path" } }
+    }
+    let file = "src/$source"
+    let folder = std.path.parent(file) ?? "src"
+    if first == "{out_dir}" { fail Bad { at: place, message: "clot has no build script, so there is no `{out_dir}`. Write the path from the app's folder, like `assets/style.css`" } }
+    if first == "{mod}" { return std.path.normalize("${file[0..file.len() - ".clot".len()]}/$rest") }
+    if first == "." || first == ".." { return std.path.normalize("$folder/$path") }
+    std.path.normalize(path)
+}
+
+/// Reads what is in the brackets of an `asset!` in the file `source`: a path, and options such as
+/// `rename: "logo"`.
+priv fn asset_ask(b: [u8], open: u64, source: str) -> AssetAsk fails { Bad } {
+    let end = skip_group(b, open)? - 1
+    let i = skip_blank(b, open + 1)
+    if at(b, i) != '"' && !is_raw_string(b, i) { fail Bad { at: i, message: "write the path or address as text, like `asset!(\"./logo.png\")`" } }
+    let (path, after) = literal(b, i)?
+    let ask = AssetAsk { path: resolved(source, path, i)? }
+    let k = skip_blank(b, after)
+    while k < end {
+        if at(b, k) != ',' { fail Bad { at: k, message: "I expected a comma here" } }
+        k = skip_blank(b, k + 1)
+        if k >= end { break }
+        let e = word_end(b, k)
+        let name = text_of(b, k, e)
+        let v = skip_blank(b, skip_blank(b, e) + 1)
+        if !one_of(["rename", "extension", "checksum", "content_type"], name) { fail Bad { at: k, message: "`asset!` has no option `$name`. There are `rename`, `extension`, `checksum` and `content_type`" } }
+        if at(b, skip_blank(b, e)) != ':' || (at(b, v) != '"' && !is_raw_string(b, v)) { fail Bad { at: k, message: "write this as `$name: \"...\"`" } }
+        let (value, next) = literal(b, v)?
+        let slot = match name { "rename" => ask.rename.clone(), "extension" => ask.extension.clone(), "checksum" => ask.checksum.clone(), _ => ask.content_type.clone() }
+        if slot.is_some() { fail Bad { at: k, message: "`$name` is here twice" } }
+        match name {
+            "rename" => ask.rename = .Some(value)
+            "extension" => ask.extension = .Some(value)
+            "checksum" => {
+                if !is_checksum(value) { fail Bad { at: v, message: "write the checksum as `\"sha256:<64 lowercase hex digits>\"`" } }
+                ask.checksum = .Some(value)
+            }
+            _ => ask.content_type = .Some(value)
+        }
+        k = skip_blank(b, next)
+    }
+    ask
+}
+priv fn is_checksum(s: str) -> bool {
+    if s.len() != 71 || !s.starts_with("sha256:") { return false }
+    let b: [u8] = s
+    for c in b[7..71] { if !is_digit(c) && !(c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+/// A macro may be written with where it comes from, as in Topcoat: `iconify.iconify_icon!(...)`.
+priv const HOMES: [str; 9] = ["iconify", "icon", "asset", "tailwind", "font", "fontsource", "view", "l10n", "fluent"]
+/// The macro at `i`, after any such names, or nothing: its name, where that starts and the offset of its `!`.
+priv fn macro_at(b: [u8], i: u64) -> Option<(str, u64, u64)> {
+    let from = i
+    for _ in 0..4 {
+        let e = word_end(b, from)
+        if e == from { return .None }
+        let word = text_of(b, from, e)
+        if at(b, e) == '!' && at(b, e + 1) != '=' { return .Some((word, from, e)) }
+        if word != "topcoat" && !one_of(HOMES, word) { return .None }
+        from = if has(b, e, "::") { e + 2 } else if at(b, e) == '.' { e + 1 } else { return .None }
+    }
+    .None
+}
+
+/// The macros that [[outside_value]] writes.
+priv const OUTSIDE: [str; 10] = ["include_bytes", "include_str", "asset", "stylesheet", "iconify_icon", "include", "font", "font_face", "fontsource_font", "fontsource_font_face"]
+/// Where the app serves its files.
+priv const FILES: str = "/_clot/files/"
+
+/// Which icons `iconify.include!` brings in: a set as `feather.TRASH_2`, all of its constants, or just one.
+@derive(Eq)
+priv enum Picked { Module, All, One(str) }
+/// Reads `("feather")`, `("feather:*")` or `(pub "feather:trash-2")`: the set, what of it, and whether it's
+/// public.
+priv fn included(b: [u8], open: u64) -> (str, Picked, bool) fails { Bad } {
+    let i = skip_blank(b, open + 1)
+    let public = is_the_word(b, i, "pub")
+    if public { i = skip_blank(b, i + 3); if at(b, i) == '(' { i = skip_blank(b, skip_group(b, i)?) } }
+    if at(b, i) != '"' { fail Bad { at: i, message: "name an icon set, like `iconify.include!(\"feather\")`" } }
+    let (text, _e) = literal(b, i)?
+    let colon = text.find(":") ?? text.len()
+    let set = text[0..colon].clone()
+    if !is_set_name(set) { fail Bad { at: i, message: "`$set` isn't an icon set's name" } }
+    let icon = if colon < text.len() { text[colon + 1..text.len()].clone() } else { "" }
+    (set, if colon == text.len() { .Module } else if icon == "*" { .All } else { .One(icon) }, public)
+}
+pub fn is_set_name(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !(is_digit(c) || (c >= 'a' && c <= 'z') || c == '-') { return false } }
+    !s.is_empty()
+}
+/// The constant for an icon: `TRASH_2` for `trash-2`, and `_2FA` for `2fa`.
+pub fn icon_constant(name: str) -> str {
+    let s = std.text.ascii_upper_str(name).replace("-", "_")
+    if !s.is_empty() && is_digit(s.byte(0)) { "_$s" } else { s }
+}
+/// The name a set goes by in code: `simple_icons` for `simple-icons`.
+priv fn set_module(prefix: str) -> str { prefix.replace("-", "_") }
+
+/// Is the word at `from` one a constant could have?
+priv fn is_constant(b: [u8], from: u64, to: u64) -> bool {
+    let letters = false
+    for c in b[from..to] { if c >= 'a' && c <= 'z' { return false }; if c >= 'A' && c <= 'Z' { letters = true } }
+    letters && to - from > 1
+}
+/// Is `i` in a line that is a comment from its start?
+priv fn in_comment(b: [u8], i: u64) -> bool {
+    let from = i
+    while from > 0 && b[from - 1] != '\n' { from -= 1 }
+    while from < i && is_space(b[from]) { from += 1 }
+    has(b, from, "//")
+}
+
+/// The sets that `files` include as a whole, each once, with whether as a module.
+priv fn sets_in(files: Vec<Source>) -> Vec<(str, bool)> {
+    let sets: Vec<(str, bool)> = []
+    for f in files {
+        let b: [u8] = f.text
+        let i: u64 = 0
+        while i < b.len() {
+            let e = word_end(b, i)
+            if e == i { i += 1; continue }
+            if at(b, e) == '!' && text_of(b, i, e) == "include" && !in_comment(b, i) {
+                let (set, picked, _p) = included(b, skip_blank(b, e + 1)) catch { Bad { .. } => { i = e; continue } }
+                let one = match picked { .One(_) => { i = e; continue }, .Module => (set, true), .All => (set, false) }
+                if !sets.contains(one) { sets.push(one) }
+            }
+            i = e
+        }
+    }
+    sets
+}
+
+/// The icons, files and fonts the views name, each once. The files of a font with `host: Asset` are only among
+/// them when `families` holds that font.
+pub fn wanted(files: Vec<Source>, families: Vec<Family> = []) -> Wanted {
+    let w = Wanted {}
+    let sets = sets_in(files)
+    let used: Vec<Vec<str>> = sets.map { _s => [] }
+    let own: Vec<str> = []
+    for f in files {
+        let b: [u8] = f.text
+        let i: u64 = 0
+        while i < b.len() {
+            let e = word_end(b, i)
+            if e == i { i += 1; continue }
+            if at(b, e) == '!' && at(b, e + 1) != '=' && !in_comment(b, i) {
+                let word = text_of(b, i, e)
+                let open = skip_blank(b, e + 1)
+                // Whatever is wrong in here is reported when the file is compiled.
+                let _ = try { wants_of(b, open, word, f.path, families, mut w)? }
+            } else if !sets.is_empty() && is_constant(b, i, e) && !in_comment(b, i) {
+                let name = text_of(b, i, e)
+                let first = i
+                while first > 0 && is_space(b[first - 1]) { first -= 1 }
+                if is_the_word(b, std.num.max(first, 5) - 5, "const") { own.push(name) }
+                else { for s in 0..sets.len() { if picks(b, i, sets[s]) && !used[s].contains(name) { used[s].push(name.clone()) } } }
+            }
+            i = e
+        }
+    }
+    for s in 0..sets.len() { w.sets.push((sets[s].0.clone(), used[s].filter { n => !own.contains(n) })) }
+    w
+}
+/// Could the constant at `i` be from `set`? It's `feather.TRASH_2` with a module, and a word in code without.
+priv fn picks(b: [u8], i: u64, set: (str, bool)) -> bool {
+    let module = set_module(set.0)
+    let n = module.len()
+    if set.1 {
+        return (i > n && b[i - 1] == '.' && has(b, i - n - 1, module)) || (i > n + 1 && has(b, i - 2, "::") && has(b, i - n - 2, module))
+    }
+    let k = i
+    while k > 0 && is_space(b[k - 1]) { k -= 1 }
+    let c = if k > 0 { b[k - 1] } else { 0 }
+    c == ':' || c == '=' || c == '(' || c == ',' || c == '['
+}
+priv fn wants_of(b: [u8], open: u64, word: str, source: str, families: Vec<Family>, mut w: Wanted) fails { Bad } {
+    match word {
+        "stylesheet" => w.stylesheet = true
+        "messages" => { let (_public, path, _written, _at) = messages_ask(b, open, source)?; if !w.messages.contains(path) { w.messages.push(path) } }
+        "include_bytes" | "include_str" => { let (path, _p) = inside_path(b, open, source)?; if !w.inside.contains(path) { w.inside.push(path) } }
+        "asset" => { let ask = asset_ask(b, open, source)?; if !w.assets.contains(ask) { w.assets.push(ask) } }
+        "fontsource_font" | "fontsource_font_face" => {
+            let ask = family_ask(b, open, word == "fontsource_font_face")?
+            if !w.families.contains(ask.constant) { w.families.push(ask.constant.clone()) }
+            for one in hosted_files(families, ask)? { if !w.assets.contains(one) { w.assets.push(one.clone()) } }
+        }
+        "iconify_icon" => { let (name, _e) = literal(b, skip_blank(b, open + 1))?; if !w.icons.contains(name) { w.icons.push(name) } }
+        "include" => { let (set, picked, _p) = included(b, open)?; if picked is .One(icon) { let name = "$set:$icon"; if !w.icons.contains(name) { w.icons.push(name) } } }
+        _ => {}
+    }
+}
+
+/// Why something the views name isn't there.
+priv fn why_missing(app: App, key: str, otherwise: str) -> str {
+    for (k, why) in app.extras.missing { if k == key { return why.clone() } }
+    otherwise.clone()
+}
+/// An icon as a value.
+priv fn icon_value(i: IconData) -> str { "clotweb.IconData { view_box: ${quoted(i.view_box)}, body: ${quoted(i.body)} }" }
+priv fn find_icon(app: App, name: str) -> Option<IconData> {
+    for i in app.extras.icons { if i.name == name { return .Some(i.clone()) } }
+    .None
+}
+/// The icon of `set` with the constant `name`.
+priv fn find_constant(app: App, set: str, name: str) -> Option<IconData> {
+    for i in app.extras.icons { if i.name.starts_with("$set:") && icon_constant(i.name[set.len() + 1..i.name.len()].clone()) == name { return .Some(i.clone()) } }
+    .None
+}
+/// The set that goes by `name` in code.
+priv fn set_called(app: App, name: str) -> Option<str> {
+    for set in app.modules { if set_module(set) == name { return .Some(set.clone()) } }
+    .None
+}
+/// The address of the file `ask` names.
+priv fn file_address(app: App, ask: AssetAsk, place: u64) -> str fails { Bad } {
+    for a in app.extras.assets { if a.key == ask.key() { return asset_address(app, a.name) } }
+    fail Bad { at: place, message: why_missing(app, ask.key(), "I don't have the file `${ask.path}`") }
+}
+priv fn asset_address(app: App, name: str) -> str { address_of_file(app.extras.host, name) }
+/// The address of the file called `name`: the app's own, or one below `host`.
+pub fn address_of_file(host: Option<str>, name: str) -> str {
+    let shown = ""
+    std.url.encode_component(mut shown, name)
+    if host is .Some(h) { "${if h.ends_with("/") { h[0..h.len() - 1] } else { h[..] }}/$shown" } else { "$FILES$shown" }
+}
+
+/// The path in the brackets of an `include_bytes!` or `include_str!`, relative to the app's folder, and where it is.
+/// As in Rust, it starts at the file that names it.
+priv fn inside_path(b: [u8], open: u64, source: str) -> (str, u64) fails { Bad } {
+    let i = skip_blank(b, open + 1)
+    if at(b, i) != '"' && !is_raw_string(b, i) { fail Bad { at: i, message: "write the path as text, like `include_bytes!(\"logo.png\")`" } }
+    let (path, after) = literal(b, i)?
+    if skip_blank(b, after) != skip_group(b, open)? - 1 { fail Bad { at: after, message: "this takes a path and nothing else" } }
+    if is_address(path) { fail Bad { at: i, message: "this takes a file on this machine" } }
+    (if path.starts_with("/") || path.is_empty() || path.starts_with("{mod}/") { resolved(source, path, i)? } else { resolved(source, "./$path", i)? }, i)
+}
+/// `b"..."`
+priv fn bytes_literal(data: [u8]) -> str {
+    let o = std.bytes.Bytes.with_capacity(data.len() * 3 + 3)
+    o.push_str("b\"")
+    for c in data {
+        if c == '"' || c == '\\' { o.push_byte('\\'); o.push_byte(c) }
+        else if c >= 32 && c < 127 { o.push_byte(c) }
+        else { o.push_str("\\x"); o.push_hex(c.to_u64(), 2, .Lower) }
+    }
+    o.push_str("\"")
+    o.to_str() ?? ""
+}
+
+/// The macros in [[OUTSIDE]] in code, with their brackets from `open` to `end`.
+priv fn outside_value(mut g: Gen, b: [u8], app: App, word: str, open: u64, end: u64) fails { Bad } {
+    match word {
+        "asset" => say(mut g, quoted(file_address(app, asset_ask(b, open, g.path)?, skip_blank(b, open + 1))?))
+        "include_bytes" | "include_str" => {
+            let (path, place) = inside_path(b, open, g.path)?
+            let found: Option<Vec<u8>> = .None
+            for (p, data) in app.extras.inside { if p == path { found = .Some(data.clone()) } }
+            let data = found ?? fail Bad { at: place, message: why_missing(app, inside_key(path), "I don't have the file `$path`") }
+            if word == "include_bytes" { say(mut g, bytes_literal(data)) }
+            else { say(mut g, quoted(std.text.from_utf8_slice(data) catch { _ => fail Bad { at: place, message: "`$path` isn't text. `include_bytes!` takes any file" } })) }
+        }
+        "stylesheet" => say(mut g, quoted(file_address(app, AssetAsk { path: STYLES.clone() }, g.p)?))
+        "iconify_icon" => {
+            let from = skip_blank(b, open + 1)
+            if at(b, from) != '"' { fail Bad { at: from, message: "write the name as text, like `iconify_icon!(\"lucide:check\")`" } }
+            let (name, _e) = literal(b, from)?
+            let icon = find_icon(app, name) ?? fail Bad { at: from, message: why_missing(app, icon_key(name), "I don't have the icon `$name`") }
+            say(mut g, icon_value(icon))
+        }
+        "font" | "font_face" | "fontsource_font" | "fontsource_font_face" => font_value(mut g, b, app, word, open, end)?
+        _ => {
+            let (set, picked, public) = included(b, open)?
+            let from = skip_blank(b, open + 1)
+            if g.has_out || !g.func.is_empty() { fail Bad { at: g.p, message: "`iconify.include!` goes outside functions, as it makes constants" } }
+            let head = if public { "pub const" } else { "priv const" }
+            match picked {
+                .Module => {
+                    let why = why_missing(app, set_key(set), "")
+                    if !why.is_empty() { fail Bad { at: from, message: why } }
+                }
+                .One(name) => {
+                    let icon = find_icon(app, "$set:$name") ?? fail Bad { at: from, message: why_missing(app, icon_key("$set:$name"), "I don't have the icon `$set:$name`") }
+                    say(mut g, "$head ${icon_constant(name)}: clotweb.IconData = ${icon_value(icon)}")
+                }
+                .All => {
+                    let why = why_missing(app, set_key(set), "")
+                    if !why.is_empty() { fail Bad { at: from, message: why } }
+                    // Only those the app uses.
+                    for i in app.extras.icons { if i.name.starts_with("$set:") { say(mut g, "$head ${icon_constant(i.name[set.len() + 1..i.name.len()].clone())}: clotweb.IconData = ${icon_value(i)}; ") } }
+                }
+            }
+        }
+    }
+    sync(mut g, end)
+}

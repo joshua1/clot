@@ -1,0 +1,44 @@
+namespace clotweb
+
+// Answering for a host that isn't clot's own server, such as a Cloudflare Worker: see pkg/worker.
+
+/// The answer for a host: its status, a line for each header, and the body.
+pub struct Handled { pub status: u32, pub headers: str = "content-type: text/plain", pub body: Vec<u8> }
+
+/// These belong to a connection, which is the host's.
+priv const OF_CONNECTION: Vec<str> = ["connection", "transfer-encoding", "content-length", "date", "keep-alive"]
+
+/// The request that `head` describes.
+priv fn described(head: str, body: [u8]) -> Option<http.TestReq> {
+    let lines = head.split("\n")
+    let first = lines[0].split(" ")
+    if first.len() != 2 { return .None }
+    let found: Option<http.Method> = .None
+    for m in std.Variants.values<http.Method>() { if std.Name.name(m) == first[0] { found = .Some(m) } }
+    let .Some(method) = found else { return .None }
+    let req = http.TestReq.new(method, first[1])
+    for line in lines[1..] {
+        let at = line.find(":") ?? continue
+        let name = std.text.ascii_lower_str(line[..at].clone())
+        let value = line[at + 1..].trim().clone()
+        // Compressing is up to the host.
+        if name == "accept-encoding" || OF_CONNECTION.contains(name) { continue }
+        req = if name == "host" { req.host(value) } else { req.header(name, value) }
+    }
+    .Some(if body.len() == 0 { req } else { req.body_bytes(body) })
+}
+
+/// Answers one request without a server or another thread. `head` is `POST /greet?a=1`, and then a line like
+/// `host: example.com` for each header. What is in a `suspense` comes with the page, and a `live!` or an event
+/// stream ends with the first it sends.
+pub fn handle(head: [u8], body: [u8]) -> Handled needs { Pages, std.sys.Stdio } {
+    let .Some(req) = described(std.text.from_utf8_slice(head) ?? "", body) else { return Handled { status: 501, body: std.bytes.of_str("this method isn't supported") } }
+    let res = ask(req)
+    if res.error is .Some(why) {
+        std.sys.Stdio.eprintln("clot: a request couldn't be answered: $why")
+        return Handled { status: 400, body: std.bytes.of_str("bad request") }
+    }
+    let headers = ""
+    for (name, value) in res.headers { if !OF_CONNECTION.contains(std.text.ascii_lower_str(name)) { headers.push("$name: $value\n") } }
+    Handled { status: res.status.to_u32(), headers, body: res.body.clone() }
+}

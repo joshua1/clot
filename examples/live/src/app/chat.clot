@@ -1,0 +1,50 @@
+namespace livedemo.chat
+
+#[page]
+pub fn page() -> View needs { livedemo.Chat, Topics } {
+    view! {
+        <h1>"Chat"</h1>
+
+        chat_box()
+
+        let draft = signal("")
+        <input :value=$(draft.get()) @input=$(|e: Event| draft.set(e.target.value))>
+        <button
+            @click=$(async |_e| {
+                send(draft.get()).await;
+                draft.set("".to_owned());
+            })
+        >
+            "Send"
+        </button>
+
+        <p>"Hint: open this example in two tabs."</p>
+    }
+}
+
+// The HTTP response shows the current messages and finishes. Calling
+// connected() makes the browser open a connection and render the shard again.
+// That render waits for new messages and updates the list in each open tab.
+#[shard]
+fn chat_box() -> View needs { livedemo.Chat, Topics } {
+    live! {
+        let changed = livedemo.Chat.subscribe()
+        while true {
+            emit! {
+                <ul>
+                    for message in livedemo.Chat.messages() {
+                        <li>(message)</li>
+                    }
+                </ul>
+            }
+            if !connected() { break }
+            wait_for(mut changed)
+        }
+    }
+}
+
+#[procedure]
+pub fn send(message: str) -> bool needs { livedemo.Chat } {
+    livedemo.Chat.send(message)
+    true
+}

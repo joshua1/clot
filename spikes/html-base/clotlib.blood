@@ -1,0 +1,87 @@
+namespace clot
+
+pub struct Signal { pub id: str, pub value: i64 }
+
+/// What a hole may hold: markup outside `$( .. )`, a captured value inside it.
+pub trait Fragment { fn put(v: Self, mut b: ViewBuilder) }
+
+/// clot's syntax on top of Blood's own HTML builder, which keeps doing the escaping.
+pub struct ViewBuilder {
+    priv inner: html.Interpolator
+    priv depth: u64
+    priv js: str
+    priv shown: i64
+    priv in_attr: bool
+}
+
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> ViewBuilder {
+    ViewBuilder { inner: html.begin(holes, static_bytes), depth: 0, js: "", shown: 0, in_attr: false }
+}
+
+pub fn ViewBuilder.lit(mut b: ViewBuilder, chunk: str) {
+    let run: str = ""
+    for i in 0..chunk.len() {
+        let c = chunk.byte(i)
+        if b.depth == 0 {
+            if c == '(' && run.ends_with("$") {
+                run = run[..run.len() - 1].clone()
+                b.in_attr = run.ends_with("=")
+                if b.in_attr {
+                    let at = (try run.find_from("@", 0)).ok() ?? 0
+                    let name = run[at + 1..run.len() - 1].clone()
+                    b.inner.lit(run[..at])
+                    b.inner.lit("data-topcoat-on:$name=\"")
+                } else {
+                    b.inner.lit(run)
+                }
+                run = ""
+                b.depth = 1
+                continue
+            }
+            run.push(chunk[i..i + 1])
+            continue
+        }
+        if c == '(' { b.depth += 1 }
+        if c == ')' {
+            b.depth -= 1
+            if b.depth == 0 {
+                b.js.push(run)
+                run = ""
+                close_expr(mut b)
+                continue
+            }
+        }
+        run.push(chunk[i..i + 1])
+    }
+    if b.depth > 0 { b.js.push(run) } else { b.inner.lit(run) }
+}
+
+pub fn ViewBuilder.val<T: Fragment>(mut b: ViewBuilder, value: T) { T.put(value, mut b) }
+pub fn ViewBuilder.finish(move b: ViewBuilder) -> html.Html {
+    let ViewBuilder { inner, .. } = b
+    inner.finish()
+}
+
+priv fn close_expr(mut b: ViewBuilder) {
+    if b.in_attr {
+        b.inner.text(b.js)
+        b.inner.lit("\"")
+    } else {
+        let code = b.js.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        b.inner.html(html.Html.raw_trusted("<!--::topcoat::expr::start(\"$code\")-->${b.shown}<!--::topcoat::expr::end-->"))
+    }
+    b.js = ""
+    b.shown = 0
+}
+
+impl Fragment for str { fn put(v: Self, mut b: ViewBuilder) { b.inner.val(v) } }
+impl Fragment for html.Html { fn put(v: Self, mut b: ViewBuilder) { b.inner.val(v) } }
+impl Fragment for i64 {
+    fn put(v: Self, mut b: ViewBuilder) {
+        if b.depth > 0 { b.js.push("$v"); b.shown += v } else { b.inner.val(v) }
+    }
+}
+impl Fragment for Signal {
+    fn put(v: Self, mut b: ViewBuilder) { b.js.push("cx.signal(\"${v.id}\")"); b.shown += v.value }
+}

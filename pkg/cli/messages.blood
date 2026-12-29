@@ -1,0 +1,124 @@
+namespace clotcli
+
+// Translations: the files that a `messages!` names, and `clot l10n check`.
+
+/// The files that `path` of a `messages!` finds, in the order of their locales and then of their paths.
+priv fn messages_for(folder: str, path: str) -> clotc.Messages needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let found: Vec<(str, str)> = []
+    walk(folder, if path.starts_with("/") { "/" } else { "" }, clotc.path_parts(path), 0, "", mut found)
+    // Two `**` can find one file in more than one way.
+    let order: Vec<(str, str)> = []
+    for f in found { if !order.contains(f) { order.push(f.clone()) } }
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let files: Vec<clotc.MessageFile> = []
+    for (locale, file) in order {
+        let text = std.sys.Fs.read_text(from(folder, file)) catch { std.Malformed { .. } => fail Trouble { message: "$file isn't valid UTF-8 text" }, _ => ? }
+        files.push(clotc.MessageFile { path: file.clone(), locale: locale.clone(), text })
+    }
+    clotc.Messages { path: path.clone(), files }
+}
+/// A path of the app's, from where clot runs.
+priv fn from(folder: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { std.path.join(folder, path) } }
+priv fn below(dir: str, name: str) -> str { if dir.is_empty() || dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+
+/// Follows the parts of a path from part `i`, for which it has come to `dir`.
+priv fn walk(folder: str, dir: str, parts: Vec<clotc.PathPart>, i: u64, locale: str, mut found: Vec<(str, str)>) needs { std.sys.Fs } {
+    if i >= parts.len() { return }
+    let last = i + 1 == parts.len()
+    if parts[i] is .Name(name) {
+        if name.is_empty() || name == "." { walk(folder, dir, parts, i + 1, locale, mut found); return }
+        arrive(folder, below(dir, name), parts, i, last, locale, mut found)
+        return
+    }
+    if parts[i] is .Folders { walk(folder, dir, parts, i + 1, locale, mut found) }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(from(folder, if dir.is_empty() { "." } else { dir }))
+    for e in entries ?? [] {
+        match parts[i] {
+            .Folders => {
+                if e.name.starts_with(".") { continue }
+                // A link to a folder isn't followed here: it could lead back.
+                if e.kind == .Dir { walk(folder, below(dir, e.name), parts, i, locale, mut found) } else if last { arrive(folder, below(dir, e.name), parts, i, last, locale, mut found) }
+            }
+            .Wild(like) => if fits(e.name, like) { arrive(folder, below(dir, e.name), parts, i, last, locale, mut found) }
+            .Locale { before, after } => {
+                if e.name.starts_with(".") && !before.starts_with(".") { continue }
+                if e.name.len() <= before.len() + after.len() || !e.name.starts_with(before) || !e.name.ends_with(after) { continue }
+                arrive(folder, below(dir, e.name), parts, i, last, e.name[before.len()..e.name.len() - after.len()].clone(), mut found)
+            }
+            .Name(_) => {}
+        }
+    }
+}
+/// Keeps a file that the last part fits, or goes on from a folder.
+priv fn arrive(folder: str, path: str, parts: Vec<clotc.PathPart>, i: u64, last: bool, locale: str, mut found: Vec<(str, str)>) needs { std.sys.Fs } {
+    if !last { walk(folder, path, parts, i + 1, locale, mut found); return }
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(from(folder, path))
+    if s is .Some(st) && st.kind == .File { found.push((locale.clone(), path.clone())) }
+}
+/// Does `name` look like `like`, where `*` stands for any letters?
+priv fn fits(name: str, like: str) -> bool {
+    if name.starts_with(".") && !like.starts_with(".") { return false }
+    let parts = like.split("*")
+    if parts.len() == 1 { return name == like }
+    let (first, end) = (parts[0].clone(), parts[parts.len() - 1].clone())
+    if name.len() < first.len() + end.len() || !name.starts_with(first) || !name.ends_with(end) { return false }
+    let (at, to) = (first.len(), name.len() - end.len())
+    for i in 1..parts.len() - 1 {
+        let next: Option<u64> = try name.find_from(parts[i], at)
+        let n = next ?? return false
+        at = n + parts[i].len()
+        if at > to { return false }
+    }
+    true
+}
+
+/// `clot l10n check`: 1 if a text is wrong or missing in one of the app's languages.
+priv fn check_l10n(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let sources = views_of(folder)?
+    match clotc.compile_checked(sources, gather(folder, sources, .None)?) {
+        .Err(problems) => { report(folder, sources, problems); 1 }
+        .Ok(made) => {
+            say(checked_text(made.translations, folder, Screen { colors: std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty(), moves: false }))
+            if made.translations.any({ s => s.found.any { f => f.serious } }) { 1 } else { 0 }
+        }
+    }
+}
+/// What there is to say about the translations.
+priv fn checked_text(sets: Vec<clotc.SetCheck>, folder: str, screen: Screen) -> str {
+    if sets.is_empty() { return "the app has no `messages!`\n" }
+    let out = ""
+    let (errors, warnings) = (0u64, 0u64)
+    for s in sets {
+        out.push("${screen.paint("1", "messages!(${std.json.encode(s.path)})")} ${screen.paint("2", "at ${place(folder, s.at)}")}\n")
+        let width: u64 = 0
+        for c in s.coverage { width = std.num.max(width, c.locale.len()) }
+        for c in s.coverage {
+            let name = c.locale.clone()
+            while name.len() < width { name.push(" ") }
+            out.push("  $name  ${screen.paint(if c.missing.is_empty() { "32" } else { "31" }, "${c.keys - c.missing.len()}/${c.keys}")}")
+            if !c.missing.is_empty() { out.push("  missing: ${std.text.join(c.missing, ", ")}") }
+            out.push("\n")
+        }
+        out.push("\n")
+        for f in s.found {
+            if f.serious { errors += 1 } else { warnings += 1 }
+            out.push("${if f.serious { screen.paint("1;31", "error") } else { screen.paint("1;33", "warning") }}: ${f.message}\n  ${screen.paint("34", "-->")} ${place(folder, f.at)}\n")
+        }
+        if !s.found.is_empty() { out.push("\n") }
+    }
+    out.push("${counted(errors, "error")}, ${counted(warnings, "warning")}\n")
+    out
+}
+priv fn place(folder: str, at: clotc.Spot) -> str { "${std.path.normalize(from(folder, at.path))}:${at.line}:${at.column}" }
+
+priv const WARNING: str = "clot: warning: "
+/// What a build says about translations, a line for each `messages!` that has something wrong. The app works all the
+/// same: a missing text shows its key.
+priv fn translation_warnings(sets: Vec<clotc.SetCheck>, folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sets {
+        let what = if s.coverage.any({ c => !c.missing.is_empty() }) { "has missing translation keys" } else if !s.found.is_empty() { "has translation problems" } else { continue }
+        out.push("$WARNING${place(folder, s.at)} $what; run `clot l10n check` for details")
+    }
+    out
+}

@@ -1,0 +1,150 @@
+namespace NAME.todos
+
+TODOS_PAGE
+fn page() -> ViewNEEDS {
+    view! {
+        <mainMAIN>
+            //? ui
+            <h1 class="text-3xl font-semibold tracking-tight">"Todos"</h1>
+            //? else
+            <h1HEADING>"Todos"</h1>
+            //? end
+            // htmx posts the form and swaps the returned list into #todos.
+            //? ui
+            <form
+                class="mt-4 flex gap-2"
+                hx-post=(href!(create))
+                hx-target="#todos"
+                hx-swap="outerHTML"
+                hx-on:htmx:after-request="if (event.detail.successful) this.reset()"
+            >
+                input(
+                    attrs: attributes! {
+                        type="text"
+                        name="title"
+                        placeholder="What needs doing?"
+                        required=""
+                    }
+                )
+                button(attrs: attributes! { type="submit" }, "Add")
+            </form>
+            //? else
+            <form
+                //? tailwind
+                class="mt-4"
+                //? end
+                hx-post=(href!(create))
+                hx-target="#todos"
+                hx-swap="outerHTML"
+                hx-on:htmx:after-request="if (event.detail.successful) this.reset()"
+            >
+                <input
+                    //? tailwind
+                    class="rounded border px-2 py-1"
+                    //? end
+                    type="text"
+                    name="title"
+                    placeholder="What needs doing?"
+                    required=""
+                >
+                " "
+                <buttonBUTTON type="submit">"Add"</button>
+            </form>
+            //? end
+            todo_list()
+        </main>
+    }
+}
+
+/// The todo list. Each route returns it so htmx can replace the list on the page.
+#[component]
+fn todo_list() -> ViewNEEDS {
+    let todos = LIST.list()FAIL
+
+    view! {
+        <div id="todos">
+            if todos.is_empty() {
+                <pMT4>"Nothing to do."</p>
+            } else {
+                <ulSPACED>
+                    for todo in todos {
+                        <liROW>
+                            //? ui
+                            button(
+                                variant: NAME.ui.ButtonVariant.Outline,
+                                size: NAME.ui.ButtonSize.Sm,
+                                attrs: attributes! {
+                                    hx-patch=(href!(TODO_AT.toggle, todo_id: todo.id))
+                                    hx-target="#todos"
+                                    hx-swap="outerHTML"
+                                },
+                                if todo.done {
+                                    "Undo"
+                                } else {
+                                    "Done"
+                                }
+                            )
+                            //? else
+                            <button
+                                //? tailwind
+                                class="rounded border px-3 py-1"
+                                //? end
+                                hx-patch=(href!(TODO_AT.toggle, todo_id: todo.id))
+                                hx-target="#todos"
+                                hx-swap="outerHTML"
+                            >
+                                if todo.done {
+                                    "Undo"
+                                } else {
+                                    "Done"
+                                }
+                            </button>
+                            //? end
+                            if todo.done {
+                                <s>(todo.title)</s>
+                            } else {
+                                <span>(todo.title)</span>
+                            }
+                            //? ui
+                            button(
+                                variant: NAME.ui.ButtonVariant.Ghost,
+                                size: NAME.ui.ButtonSize.Sm,
+                                attrs: attributes! {
+                                    hx-delete=(href!(TODO_AT.delete, todo_id: todo.id))
+                                    hx-target="#todos"
+                                    hx-swap="outerHTML"
+                                },
+                                "Delete"
+                            )
+                            //? else
+                            <button
+                                //? tailwind
+                                class="rounded border px-3 py-1"
+                                //? end
+                                hx-delete=(href!(TODO_AT.delete, todo_id: todo.id))
+                                hx-target="#todos"
+                                hx-swap="outerHTML"
+                            >
+                                "Delete"
+                            </button>
+                            //? end
+                        </li>
+                    }
+                </ul>
+            }
+        </div>
+    }
+}
+
+/// The fields of the form that adds a todo.
+@derive(http.Query)
+struct NewTodo {
+    title: str
+}
+
+CREATE_ROUTE
+fn create(Form(new_todo): Form<NewTodo>) -> ViewNEEDS {
+    let title = new_todo.title.trim()
+    if !title.is_empty() { LIST.add(title)FAIL }
+    view! { todo_list() }
+}

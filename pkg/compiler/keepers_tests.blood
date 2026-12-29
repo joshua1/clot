@@ -1,0 +1,43 @@
+namespace clotc
+
+priv const CART: str = "namespace app.cart\n/// How many things are in it.\npub fn cart_signal() -> Signal<u32> needs { Cookies } { signal(count()) }\nfn count() -> u32 needs { Cookies } { 0 }\npub fn pair(start: i64) -> (Signal<i64>, str) {\n    let one = signal(start)\n    (one, element_id())\n}\n"
+/// The compiled `page.clot` beside a `cart.clot`, or the first problem.
+priv fn beside_cart(src: str) -> str {
+    match compile([Source { path: "cart.clot", text: CART.clone() }, Source { path: "page.clot", text: "namespace app\n$src" }]) {
+        .Ok(files) => for f in files { if f.path == "page.blood" { break f.text.clone() } } else { "" }
+        .Err(problems) => "${problems[0].line}:${problems[0].column} ${problems[0].message}"
+    }
+}
+
+test "a function can declare a signal, and gets the page to put it in" {
+    let .Ok(files) = compile([Source { path: "cart.clot", text: CART.clone() }]) else { assert false; return }
+    let text = files[0].text.clone()
+    assert text.contains("\npub fn cart_signal(mut clot_o: clotweb.Out) -> clotweb.Signal<u32> needs { clotweb.Cookies } { clotweb.signal(mut clot_o, ")
+    // This one doesn't, so nothing changes.
+    assert text.contains("\nfn count() -> u32 needs { clotweb.Cookies } { 0 }")
+    assert text.contains("\npub fn pair(mut clot_o: clotweb.Out, start: i64) -> ")
+}
+test "a layout and a page that call it have the same signal" {
+    let text = beside_cart("#[layout(\"/\")]\nfn root(slot: Slot) -> View needs { Cookies } { let cart = cart.cart_signal(); view! { <b>$$(cart.get())</b> (slot) } }\n#[page(\"/\")]\nfn home() -> View needs { Cookies } { let cart = app::cart::cart_signal(); view! { (cart.get()) } }\n")
+    assert text.contains("let cart = cart.cart_signal(mut clot_o); ")
+    // The page reads it on the server, so it follows it.
+    assert text.contains("let cart = app.cart.cart_signal(mut clot_o); clotweb.depends(mut clot_o, cart); ")
+    // Its id comes from the function alone, whoever calls it.
+    assert text.split("clotweb.signal(").len() == 1
+}
+test "functions that call one get the page too, and so do the components around them" {
+    let text = beside_cart("fn both(more: u32) -> Signal<u32> needs { Cookies } { let _x = more; cart.cart_signal() }\n#[component]\nfn badge() -> View needs { Cookies } { let c = both(1); view! { $$(c.get()) } }\n#[page(\"/\")]\nfn home() -> View needs { Cookies } { view! { badge() } }\n")
+    assert text.contains("fn both(mut clot_o: clotweb.Out, more: u32) -> ") && text.contains("cart.cart_signal(mut clot_o) }")
+    assert text.contains("let c = both(mut clot_o, 1); ") && text.contains("let clot_s = clot_o.enter(")
+}
+test "a function that declares a signal needs a page" {
+    for (src, want) in [
+        ("#[page(\"/\")]\nfn home() -> View needs { Cookies } { view! { for _x in [1, 2] { let c = cart.cart_signal(); $$(c.get()) } } }\n", "needs a key"),
+        ("#[procedure]\nfn more() -> u32 needs { Cookies } { cart.cart_signal().get_untracked() }\n", "`cart.cart_signal(...)` declares a signal or an id in the page"),
+        ("fn read() -> u32 needs { Cookies } { let c = cart.cart_signal(); c.get_untracked() }\n#[route(GET \"/n\")]\nfn n() -> str needs { Cookies } { let n = read(); \"$$n\" }\n", "`read(...)` declares a signal"),
+    ] {
+        let got = beside_cart(src)
+        if !got.contains(want) { dbg(got.clone()) }
+        assert got.contains(want)
+    }
+}

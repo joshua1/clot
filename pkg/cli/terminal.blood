@@ -1,0 +1,56 @@
+namespace clotcli
+
+// What `clot dev` writes to the terminal, and the keys it listens to.
+
+priv const TURNS: Vec<str> = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+priv const TURN_NS: u64 = 80_000_000
+
+/// The terminal. Without one, or with `NO_COLOR`, it's plain text.
+pub struct Screen {
+    priv colors: bool, priv moves: bool
+    /// What spins now, and how far it has turned.
+    priv busy: str = "", priv turn: u64 = 0, priv turned_at: u64 = 0
+}
+pub fn Screen.open() -> Screen needs { std.sys.Stdio, std.sys.Env } {
+    let moves = std.sys.Stdio.is_tty(2)
+    Screen { colors: moves && (std.sys.Env.var("NO_COLOR") ?? "").is_empty(), moves }
+}
+/// `text` in the colors `codes` name: `1` is bold, `2` is dim, `31` red, `32` green, `33` yellow, `36` cyan.
+pub fn Screen.paint(s: Screen, codes: str, text: str) -> str { if s.colors { "\x1b[${codes}m$text\x1b[0m" } else { text.clone() } }
+/// Writes a line, and takes away what spins until its next turn.
+pub fn Screen.line(mut s: Screen, text: str) needs { std.sys.Stdio } {
+    s.wipe()
+    std.sys.Stdio.eprintln(text)
+}
+pub fn Screen.wipe(mut s: Screen) needs { std.sys.Stdio } {
+    if s.turned_at > 0 { std.sys.Stdio.write_err_bytes("\r\x1b[2K") ?? () }
+    s.turned_at = 0
+}
+/// Shows that something is under way.
+pub fn Screen.spin(mut s: Screen, now: u64) needs { std.sys.Stdio } {
+    if !s.moves || s.busy.is_empty() || now < s.turned_at + TURN_NS { return }
+    s.turned_at = now
+    s.turn += 1
+    let line = "\r\x1b[2K  ${s.paint("36", TURNS[s.turn % TURNS.len()])} ${s.busy}"
+    std.sys.Stdio.write_err_bytes(line) ?? ()
+}
+pub fn Screen.done(mut s: Screen) needs { std.sys.Stdio } { s.wipe(); s.busy = "" }
+
+/// Lets single keys through without Enter, and returns how the terminal was. `None` without a terminal.
+/// Unlike raw mode this leaves Ctrl-C and the app's own output as they are.
+priv fn take_keys() -> Option<str> needs { std.sys.Stdio, std.sys.Process } {
+    if !std.sys.Stdio.is_tty(0) { return .None }
+    let .Some(before) = stty(["-g"]) else { return .None }
+    if stty(["-icanon", "-echo", "min", "1"]).is_none() { return .None }
+    .Some(before.trim().clone())
+}
+priv fn give_back_keys(before: Option<str>) needs { std.sys.Process } { if before is .Some(b) { let _ = stty([b.clone()]) } }
+/// Runs `stty` for the terminal this program has.
+priv fn stty(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("stty")
+    cmd.args = args.clone()
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let child = match try std.sys.spawn_io(cmd, options) { .Ok(c) => c, .Err(_) => return .None }
+    let out = match try child.close() { .Ok(o) => o, .Err(_) => return .None }
+    if out.status is .Code(0) { .Some(std.bytes.to_str(out.stdout) ?? "") } else { .None }
+}

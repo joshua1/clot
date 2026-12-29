@@ -1,0 +1,11 @@
+/// `worker`: runs a clot app where JavaScript asks for its pages, as in a Cloudflare Worker.
+Package {
+    name: "worker"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // The functions are in worker.mjs. The linker has to be told not to look for them: see build.sh in clot's
+    // cloudflare-worker example. A flag here would be for every build of an app, also for its own server.
+    ffi: Ffi { symbols: ["clot_*"] }
+}

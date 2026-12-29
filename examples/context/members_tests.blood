@@ -1,0 +1,23 @@
+namespace contextdemo
+
+priv fn status_for(path: str, token: str) -> u16 { asked(path, token).status }
+priv fn asked(path: str, token: str) -> http.TestRes {
+    provide { std.sys.Stdio.Capture, PageViews.Counted, Greeting.Casual, Members.Known, Orders.Few, contextdemo.clotapp.Live } {
+        clotweb.ask(http.TestReq.get(path).header("Authorization", "Bearer $token"))
+    }
+}
+
+test "only members see what is under /members" {
+    for path in ["/members", "/members/name"] {
+        assert status_for(path, "ada-1815") == 200
+        for token in ["", "ada", "ada-18155"] { assert status_for(path, token) == 401 }
+    }
+    let page = asked("/members", "ada-1815")
+    assert (page.body_text() ?? "") == "<h1>Welcome back, Ada</h1>"
+    assert (page.header("Cache-Control") ?? "") == "private, no-store"
+    assert status_for("/", "") == 200
+}
+test "a layer greets the pages under its own address in its own way" {
+    assert (asked("/", "").body_text() ?? "").contains("<h1>Hi</h1>")
+    assert (asked("/formal", "").body_text() ?? "").contains("<h1>Good day</h1>")
+}

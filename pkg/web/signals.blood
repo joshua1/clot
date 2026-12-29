@@ -1,0 +1,354 @@
+namespace clotweb
+
+// Signals and the values the browser script reads. The format is Topcoat's, because its script
+// is what reads it. All of it is written escaped for a comment, which is also valid in a
+// double-quoted attribute.
+
+/// A value the browser can receive and send back. Put `#[record]` on a struct in a `.clot` file, or
+/// `@derive(clotweb.Js)` in a `.blood` file. Every field goes to the browser, `priv` ones too.
+@deriver(
+    clotweb.derive_js,
+    uses: [clotweb.Unfit, std.json.Cursor, clotweb.internal.text, clotweb.internal.record, clotweb.internal.field],
+)
+pub trait Js {
+    /// The value in Topcoat's JSON.
+    fn json(v: Self, mut b: std.bytes.Bytes)
+    /// Reads it back from the JSON the browser sends.
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit }
+    /// An empty value, such as `0`, for where there should have been one.
+    fn blank() -> Self fails { Unfit }
+    /// JavaScript that evaluates to it.
+    fn js(v: Self, mut b: std.bytes.Bytes) { b.push_str("(cx.hydrate("); Js.json(v, mut b); b.push_str("))") }
+}
+@inline
+pub fn js<T: Js>(mut o: Out, v: T) { T.js(v, mut o.buf) }
+/// `v` as JavaScript. `_like` only gives a bare number its type, and isn't run.
+@inline
+pub fn js_like<T: Js>(mut o: Out, _like: () -> T, v: T) { T.js(v, mut o.buf) }
+
+priv fn wire_int(mut b: std.bytes.Bytes, name: str, bits: u64) {
+    b.push_str("{&quot;t&quot;:&quot;")
+    b.push_str(name)
+    b.push_str("&quot;,&quot;bits&quot;:")
+    b.push_u64(bits)
+    b.push_str(",&quot;v&quot;:&quot;")
+}
+priv const WIRE_END: str = "&quot;}"
+
+impl Js for i64 {
+    fn json(v: Self, mut b: std.bytes.Bytes) { wire_int(mut b, "i64", 64); b.push_i64(v); b.push_str(WIRE_END) }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { read_signed(c, "i64", 64, std.i64.MIN, std.i64.MAX)? }
+    fn blank() -> Self fails { Unfit } { 0 }
+}
+impl Js for i32 {
+    fn json(v: Self, mut b: std.bytes.Bytes) { wire_int(mut b, "i32", 32); b.push_i64(v.to_i64()); b.push_str(WIRE_END) }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { read_signed(c, "i32", 32, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32() }
+    fn blank() -> Self fails { Unfit } { 0 }
+}
+impl Js for u32 {
+    fn json(v: Self, mut b: std.bytes.Bytes) { wire_int(mut b, "u32", 32); b.push_u64(v.to_u64()); b.push_str(WIRE_END) }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { read_unsigned(c, "u32", 32, std.u32.MAX.to_u64())?.to_u32() }
+    fn blank() -> Self fails { Unfit } { 0 }
+}
+impl Js for u8 {
+    fn json(v: Self, mut b: std.bytes.Bytes) { wire_int(mut b, "u8", 8); b.push_u64(v.to_u64()); b.push_str(WIRE_END) }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { read_unsigned(c, "u8", 8, 255)?.to_u8() }
+    fn blank() -> Self fails { Unfit } { 0 }
+}
+impl Js for i16 {
+    fn json(v: Self, mut b: std.bytes.Bytes) { wire_int(mut b, "i16", 16); b.push_i64(v.to_i64()); b.push_str(WIRE_END) }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { read_signed(c, "i16", 16, -32768, 32767)?.to_i16() }
+    fn blank() -> Self fails { Unfit } { 0 }
+}
+impl Js for i8 {
+    fn json(v: Self, mut b: std.bytes.Bytes) { wire_int(mut b, "i8", 8); b.push_i64(v.to_i64()); b.push_str(WIRE_END) }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { read_signed(c, "i8", 8, -128, 127)?.to_i8() }
+    fn blank() -> Self fails { Unfit } { 0 }
+}
+impl Js for u16 {
+    fn json(v: Self, mut b: std.bytes.Bytes) { wire_int(mut b, "u16", 16); b.push_u64(v.to_u64()); b.push_str(WIRE_END) }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { read_unsigned(c, "u16", 16, 65535)?.to_u16() }
+    fn blank() -> Self fails { Unfit } { 0 }
+}
+// Lengths are `u64` in Blood and `usize` in Topcoat, and the browser only combines equal types.
+impl Js for u64 {
+    fn json(v: Self, mut b: std.bytes.Bytes) { wire_int(mut b, "usize", 64); b.push_u64(v); b.push_str(WIRE_END) }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { read_unsigned(c, "usize", 64, std.u64.MAX)? }
+    fn blank() -> Self fails { Unfit } { 0 }
+}
+impl Js for f64 {
+    fn json(v: Self, mut b: std.bytes.Bytes) { b.push_str("$v") }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { c.as_f64() catch { std.json.Bad { .. } => fail Unfit {} } }
+    fn blank() -> Self fails { Unfit } { 0.0 }
+}
+impl Js for bool {
+    fn json(v: Self, mut b: std.bytes.Bytes) { b.push_str(if v { "true" } else { "false" }) }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { c.as_bool() catch { std.json.Bad { .. } => fail Unfit {} } }
+    fn blank() -> Self fails { Unfit } { false }
+}
+impl Js for str {
+    fn json(v: Self, mut b: std.bytes.Bytes) { escape_marker(std.json.encode(v), mut b) }
+    // A text literal in `$$(...)` is a `str` of its own in Topcoat, with a tag.
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { c.as_str() catch { std.json.Bad { .. } => read_text(tagged(c, "str")?)? } }
+    fn blank() -> Self fails { Unfit } { "" }
+}
+impl<T: Js> Js for Option<T> {
+    fn json(v: Self, mut b: std.bytes.Bytes) {
+        b.push_str("{&quot;t&quot;:&quot;Option&quot;,&quot;v&quot;:")
+        if v is .Some(x) { T.json(x, mut b) } else { b.push_str("null") }
+        b.push_str("}")
+    }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } {
+        let v = tagged(c, "Option")?
+        if (try v.as_null()).is_ok() { .None } else { .Some(T.from_js(v)?) }
+    }
+    fn blank() -> Self fails { Unfit } { .None }
+}
+impl<T: Js, E: Js> Js for Result<T, E> {
+    fn json(v: Self, mut b: std.bytes.Bytes) {
+        b.push_str("{&quot;t&quot;:&quot;Result&quot;,&quot;")
+        match v {
+            .Ok(x) => { b.push_str("ok&quot;:"); T.json(x, mut b) }
+            .Err(e) => { b.push_str("err&quot;:"); E.json(e, mut b) }
+        }
+        b.push_str("}")
+    }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } {
+        if read_text(part(c, "t")?)? != "Result" { fail Unfit {} }
+        let ok = c.get_field("ok") catch { std.json.Bad { .. } => fail Unfit {} }
+        if ok is .Some(x) { .Ok(T.from_js(x)?) } else { .Err(E.from_js(part(c, "err")?)?) }
+    }
+    fn blank() -> Self fails { Unfit } { .Ok(T.blank()?) }
+}
+impl Js for () {
+    fn json(_v: Self, mut b: std.bytes.Bytes) { b.push_str("null") }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { c.as_null() catch { std.json.Bad { .. } => fail Unfit {} } }
+    fn blank() -> Self fails { Unfit } { () }
+}
+impl<T: Js> Js for Vec<T> {
+    fn json(v: Self, mut b: std.bytes.Bytes) {
+        b.push_str("{&quot;t&quot;:&quot;Vec&quot;,&quot;bits&quot;:64,&quot;v&quot;:[")
+        for i in 0..v.len() { if i > 0 { b.push_byte(',') }; T.json(v[i], mut b) }
+        b.push_str("]}")
+    }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } {
+        let each = tagged(c, "Vec")?
+        let out: Vec<T> = []
+        while (each.next_elem() catch { std.json.Bad { .. } => fail Unfit {} }) is .Some(x) { out.push(T.from_js(x)?) }
+        out
+    }
+    fn blank() -> Self fails { Unfit } { [] }
+}
+
+/// A value that lives in the browser. On the server it holds what it starts as, or what the browser
+/// sent when it asked for this part of the page again.
+@derive(std.Json)
+pub struct Signal<T> { priv id: u64, priv value: T }
+
+impl<T: Js> Js for Signal<T> {
+    fn json(v: Self, mut b: std.bytes.Bytes) {
+        b.push_str("{&quot;t&quot;:&quot;Signal&quot;,&quot;id&quot;:&quot;")
+        b.push_hex(v.id, 16, .Lower)
+        b.push_str(WIRE_END)
+    }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } {
+        let value = T.from_js(tagged(c, "Signal")?)?
+        Signal { id: read_id(read_text(part(c, "id")?)?)?, value }
+    }
+    fn blank() -> Self fails { Unfit } { Signal { id: 0, value: T.blank()? } }
+}
+
+/// Declares a signal. The compiler adds `o` and `site` to `signal(0)`.
+pub fn signal<T: Js>(mut o: Out, site: u64, move first: T) -> Signal<T> {
+    let id = mixed(o.identity, site)
+    let start = if o.given.is_empty() { first } else { given_value<T>(o.given, id) ?? first }
+    o.raw("<!--::topcoat::signal({&quot;t&quot;:&quot;signal&quot;,&quot;id&quot;:&quot;")
+    o.buf.push_hex(id, 16, .Lower)
+    o.raw("&quot;,&quot;v&quot;:")
+    T.json(start, mut o.buf)
+    o.raw("})-->")
+    Signal { id, value: start }
+}
+
+/// An id for an element that stays the same each time this component instance renders.
+pub fn element_id(mut o: Out, site: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('c')
+    b.push_hex(mixed(o.identity, site), 16, .Lower)
+    b.into_str_lossy()
+}
+
+/// The value now. In a component's own code the compiler also makes the page follow the signal: see
+/// [[depends]].
+pub fn Signal.get<T: std.Clone>(s: Signal<T>) -> T { s.value.clone() }
+/// Same as [[Signal.get]]. In the browser it reads a field without copying the rest.
+pub fn Signal.read<T: std.Clone>(s: Signal<T>) -> T { s.value.clone() }
+/// The value now, without rendering again when it changes.
+pub fn Signal.get_untracked<T: std.Clone>(s: Signal<T>) -> T { s.value.clone() }
+
+/// Notes that what is being rendered was made from the value of `s`. When that changes in the
+/// browser, the shard around this place is rendered again, or the page if there is none.
+pub fn depends<T>(mut o: Out, s: Signal<T>) { depends_on(mut o, s.id) }
+priv fn depends_on(mut o: Out, id: u64) {
+    if o.deps.contains(id) { return }
+    o.deps.push(id)
+    o.raw("<!--::topcoat::dep(\"")
+    o.buf.push_hex(id, 16, .Lower)
+    o.raw("\")-->")
+}
+
+/// Starts a shard. The JavaScript of its arguments follows, then `])-->`. Returns what the content
+/// around it depends on, for [[close_shard]].
+pub fn open_shard(mut o: Out, url: str) -> Vec<u64> {
+    o.raw("<!--::topcoat::shard::start(\"")
+    o.raw(url)
+    o.raw("\", \"")
+    o.buf.push_hex(o.identity, 16, .Lower)
+    o.raw("\", [")
+    std.mem.replace(mut o.deps, [])
+}
+pub fn close_shard(mut o: Out, move around: Vec<u64>) {
+    o.raw("<!--::topcoat::shard::end(\"")
+    o.buf.push_hex(o.identity, 16, .Lower)
+    o.raw("\")-->")
+    o.deps = around
+}
+// Writing happens in the browser. These exist so Blood can check a handler's names and types.
+pub fn Signal.set<T>(_s: Signal<T>, _v: T) {}
+pub fn Signal.toggle(_s: Signal<bool>) {}
+pub fn Signal.increment<T>(_s: Signal<T>) {}
+pub fn Signal.decrement<T>(_s: Signal<T>) {}
+pub fn Signal.push_str(_s: Signal<str>, _more: str) {}
+
+/// A browser event, as a handler sees it.
+pub struct Event {
+    pub alt_key: bool, pub bubbles: bool, pub button: f64, pub buttons: f64, pub cancelable: bool, pub client_x: f64, pub client_y: f64
+    pub code: str, pub ctrl_key: bool, pub current_target: EventTarget, pub data: str, pub default_prevented: bool
+    pub delta_x: f64, pub delta_y: f64, pub delta_z: f64, pub event_type: str, pub input_type: str, pub is_composing: bool
+    pub key: str, pub meta_key: bool, pub movement_x: f64, pub movement_y: f64, pub offset_x: f64, pub offset_y: f64
+    pub page_x: f64, pub page_y: f64, pub pointer_id: f64, pub pointer_type: str, pub repeat: bool, pub screen_x: f64, pub screen_y: f64
+    pub shift_key: bool, pub target: EventTarget, pub time_stamp: f64
+}
+pub struct EventTarget { pub checked: bool, pub id: str, pub name: str, pub text_content: str, pub value: str }
+pub fn Event.prevent_default(_e: Event) {}
+pub fn Event.stop_propagation(_e: Event) {}
+pub fn Event.stop_immediate_propagation(_e: Event) {}
+
+/// Checks a handler's Blood without running it.
+@inline
+pub fn check<R>(_handler: Event -> R) {}
+@inline
+pub fn check0<R>(_handler: () -> R) {}
+
+/// Stands for what a procedure returns where a browser's call is only checked. Never run.
+pub fn unanswered<T>() -> T {
+    let nothing: Option<T> = .None
+    match nothing { .Some(x) => x, .None => unanswered() }
+}
+/// A copy of `v`, for a field of a record made in `$$(...)`.
+pub fn own<T: std.Clone>(v: T) -> T { v.clone() }
+
+/// `v` when `yes`. In `$(...)` it's written `yes.then_some(v)`.
+pub fn then_some<T: std.Clone>(yes: bool, v: T) -> Option<T> { if yes { .Some(v.clone()) } else { .None } }
+pub fn then<T>(yes: bool, f: () -> T) -> Option<T> { if yes { .Some(f()) } else { .None } }
+/// `trim`, `trim_start` and `trim_end` in `$(...)`: Blood's only take ASCII's white space away, and the browser script
+/// what Unicode calls so, like Rust.
+pub fn trim(s: str) -> str { let from = blanks_from(s, 0); s[from..blanks_to(s, from)].clone() }
+pub fn trim_start(s: str) -> str { s[blanks_from(s, 0)..s.len()].clone() }
+pub fn trim_end(s: str) -> str { s[0..blanks_to(s, 0)].clone() }
+priv fn is_white(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+/// Where the first character starts that isn't white space.
+priv fn blanks_from(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        if !is_white(c.c) { break }
+        i += c.len
+    }
+    i
+}
+/// Where the white space at the end starts, after `from`.
+priv fn blanks_to(s: str, from: u64) -> u64 {
+    let (i, last) = (from, from)
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        i += c.len
+        if !is_white(c.c) { last = i }
+    }
+    last
+}
+
+/// A value with the JavaScript that gives it again in the browser: what `$(...)` makes.
+pub struct Expr<T> { pub value: T, priv js: str = "", pub live: bool = false, priv wrong: bool = false }
+pub fn Expr.of<T>(move value: T) -> Expr<T> { Expr { value } }
+pub fn Expr.reading<T>(move value: T, live: bool, move js: str) -> Expr<T> { Expr { value, js, live } }
+/// The same, which fails what shows it if there was no right answer: see [[Calc]].
+pub fn Expr.noted<T>(move e: Expr<T>, wrong: bool) -> Expr<T> { Expr { wrong, ..e } }
+
+impl<T: Js> Js for Expr<T> {
+    fn json(v: Self, mut b: std.bytes.Bytes) { T.json(v.value, mut b) }
+    fn js(v: Self, mut b: std.bytes.Bytes) {
+        if v.live { b.push_byte('('); b.push_str(v.js); b.push_byte(')') } else { T.js(v.value, mut b) }
+    }
+    fn from_js(c: std.json.Cursor) -> Self fails { Unfit } { Expr.of(T.from_js(c)?) }
+    fn blank() -> Self fails { Unfit } { Expr.of(T.blank()?) }
+}
+impl<T: Node> Node for Expr<T> {
+    fn put(v: Self, mut o: Out) {
+        if v.live { o.raw("<!--::topcoat::expr::start(\""); o.raw(v.js); o.raw("\")-->") }
+        T.put(v.value, mut o)
+        if v.live { o.raw("<!--::topcoat::expr::end-->") }
+        if v.wrong { o.broke(beyond()) }
+    }
+}
+
+/// `:name=(expr)`: the value now, and the code that keeps it up to date.
+pub fn bind<T: Attr>(mut o: Out, name: str, e: Expr<T>) {
+    attr_or_address(mut o, name, e.value)
+    if e.live { o.raw(" data-topcoat-bind:"); o.raw(name); o.raw("=\""); o.raw(e.js); o.raw("\"") }
+}
+
+/// `:class=(e)` in `attributes! { }`, where the class is kept apart.
+pub fn bind_class<T: ClassPart>(mut o: Out, mut class: Option<str>, e: Expr<T>) {
+    class = class_text(e.value)
+    if e.live { o.raw(" data-topcoat-bind:class=\""); o.raw(e.js); o.raw("\"") }
+}
+
+/// An event handler given to a component.
+pub struct Handler { pub js: str = "" }
+pub fn handler(mut o: Out, open: str, h: Handler) { if !h.js.is_empty() { o.raw(open); o.raw(h.js); o.raw("\"") } }
+
+/// When a `link` starts loading the page it leads to.
+@derive(Copy, Eq)
+pub enum PrefetchMode { Intent, Viewport, Never }
+
+/// A link that changes the page without reloading it. Without JavaScript it's a normal link.
+pub fn link<A: Address>(mut o: Out, href: A, prefetch: PrefetchMode, attrs: Attributes, child: (mut Out) -> () fails E) fails E {
+    o.raw("<a")
+    o.open_tag()
+    address(mut o, " href=\"", A.text(href))
+    o.raw(link_mark(prefetch))
+    spread(mut o, attrs)
+    o.raw(">")
+    child(mut o)?
+    o.raw("</a>")
+}
+
+priv fn link_mark(prefetch: PrefetchMode) -> str { match prefetch { .Intent => " data-topcoat-link=\"intent\"", .Viewport => " data-topcoat-link=\"viewport\"", .Never => " data-topcoat-link=\"never\"" } }
+/// What makes an `<a>` of your own, or a component that is one, work like a [[link]]: its address and the mark
+/// the browser script looks for. `attributes! { (link_attrs(href!(home), .Intent)) class="logo" }`.
+pub fn link_attrs<A: Address>(href: A, prefetch: PrefetchMode) -> Attributes {
+    let o = Out.value()
+    address(mut o, " href=\"", A.text(href))
+    o.raw(link_mark(prefetch))
+    Attributes.of(o, .None)
+}
+
+/// `runtime.script()`: loads the browser script. Put it in the page's `<head>`.
+pub fn runtime_script(mut o: Out) {
+    o.raw("<script type=\"module\" src=\"")
+    o.raw(RUNTIME_PATH)
+    o.raw("\" data-topcoat-usize-bits=\"64\"></script>")
+}

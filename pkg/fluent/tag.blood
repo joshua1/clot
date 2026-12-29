@@ -1,0 +1,273 @@
+namespace fluent
+
+/// The text isn't a language tag such as `de`, `de-CH` or `zh-Hant`.
+@derive(Eq)
+pub struct BadTag { pub tag: str, pub why: str }
+impl std.Show for BadTag { fn show(e: BadTag, mut out: str) { out.push("`${e.tag}` isn't a language tag: ${e.why}") } }
+
+/// A language tag, with each part written the usual way: `zh`, `Hant`, `TW`.
+@derive(Eq, Hash)
+pub struct Tag {
+    /// `und` when the tag doesn't say.
+    pub language: str
+    pub script: Option<str>
+    /// The country or a larger area: `CH`, or `419` for Latin America. (`region` is a word of Blood's own.)
+    pub country: Option<str>
+    /// In order, and each once.
+    pub variants: Vec<str>
+    /// What follows, as `u-hc-h12`, or nothing.
+    pub extensions: str
+}
+impl std.Show for Tag { fn show(t: Tag, mut out: str) { push_id(t, mut out); if !t.extensions.is_empty() { out.push("-"); out.push(t.extensions) } } }
+priv fn push_id(t: Tag, mut out: str) {
+    out.push(t.language)
+    if t.script is .Some(s) { out.push("-"); out.push(s) }
+    if t.country is .Some(r) { out.push("-"); out.push(r) }
+    for v in t.variants { out.push("-"); out.push(v) }
+}
+/// The tag without its extensions, as `de-CH`.
+pub fn Tag.id(t: Tag) -> str { let out = ""; push_id(t, mut out); out }
+pub fn Tag.of(language: str, script: Option<str>, country: Option<str>) -> Tag { Tag { language: language.clone(), script: script.clone(), country: country.clone(), variants: [], extensions: "" } }
+pub fn Tag.unknown() -> Tag { Tag { language: "und", script: .None, country: .None, variants: [], extensions: "" } }
+
+priv fn letters(b: [u8]) -> bool { for c in b { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false } }; true }
+priv fn numerals(b: [u8]) -> bool { for c in b { if c < '0' || c > '9' { return false } }; true }
+priv fn letters_or_numerals(b: [u8]) -> bool { for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false } }; true }
+priv fn is_language(s: str) -> bool { (s.len() == 2 || s.len() == 3) && letters(s) }
+priv fn is_script(s: str) -> bool { s.len() == 4 && letters(s) }
+priv fn is_region(s: str) -> bool { (s.len() == 2 && letters(s)) || (s.len() == 3 && numerals(s)) }
+priv fn is_variant(s: str) -> bool { let n = s.len(); letters_or_numerals(s) && ((n >= 5 && n <= 8) || (n == 4 && s.byte(0) >= '0' && s.byte(0) <= '9')) }
+priv fn upper(s: str) -> str { let out = std.bytes.Bytes.new(); let b: [u8] = s; for c in b { out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }; out.to_str() ?? "" }
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+priv fn titled(s: str) -> str { "${upper(s[0..1].clone())}${lower(s[1..].clone())}" }
+
+/// Reads a tag: `de-CH`, `sr-Latn-RS`, `ca-valencia`, `en-u-hc-h12`. Small and capital letters are the same.
+pub fn Tag.parse(text: str) -> Tag fails { BadTag } {
+    let parts = text.split("-")
+    if !is_language(parts[0]) { fail BadTag { tag: text.clone(), why: "it has to start with a language of two or three letters" } }
+    let tag = Tag { language: lower(parts[0]), script: .None, country: .None, variants: [], extensions: "" }
+    // What can still come: the script, then the region, then variants.
+    let stage: u64 = 0
+    let i: u64 = 1
+    while i < parts.len() && parts[i].len() != 1 {
+        let p = parts[i].clone()
+        if stage == 0 && is_script(p) { tag.script = .Some(titled(p)); stage = 1 } else if stage <= 1 && is_region(p) { tag.country = .Some(upper(p)); stage = 2 } else if is_variant(p) {
+            if tag.variants.contains(lower(p)) { fail BadTag { tag: text.clone(), why: "`$p` is there twice" } }
+            tag.variants.push(lower(p))
+            stage = 2
+        } else { fail BadTag { tag: text.clone(), why: if p.is_empty() { "it has an empty part" } else { "`$p` can't be there" } } }
+        i += 1
+    }
+    tag.variants.sort()
+    if i < parts.len() {
+        let .Some(e) = extensions_of(parts, i) else { fail BadTag { tag: text.clone(), why: "its extensions aren't written correctly" } }
+        tag.extensions = e
+    }
+    tag
+}
+/// Puts the extensions from part `from` on in order: `-u-` with its keywords by name, and `-x-` last.
+priv fn extensions_of(parts: Vec<str>, from: u64) -> Option<str> {
+    let found: Vec<(str, str)> = []
+    let i = from
+    while i < parts.len() {
+        let kind = lower(parts[i])
+        if kind.len() != 1 || !letters_or_numerals(kind) { return .None }
+        for f in found { if f.0 == kind { return .None } }
+        i += 1
+        let own: Vec<str> = []
+        while i < parts.len() && (kind == "x" || parts[i].len() != 1) {
+            let p = lower(parts[i])
+            if p.is_empty() || p.len() > 8 || !letters_or_numerals(p) { return .None }
+            own.push(p)
+            i += 1
+        }
+        if own.is_empty() { return .None }
+        if kind == "u" {
+            let .Some(sorted) = keywords_of(own) else { return .None }
+            own = sorted
+        }
+        found.push((kind, std.text.join(own, "-")))
+    }
+    // `x` goes last, whatever its letter.
+    found.sort_by { a, b => if (a.0 == "x") != (b.0 == "x") { if a.0 == "x" { .Greater } else { .Less } } else { a.0.cmp(b.0) } }
+    let out = ""
+    for f in found { if !out.is_empty() { out.push("-") }; out.push("${f.0}-${f.1}") }
+    .Some(out)
+}
+/// The parts of `-u-`: attributes, then keywords of two letters with their values.
+priv fn keywords_of(parts: Vec<str>) -> Option<Vec<str>> {
+    let attributes: Vec<str> = []
+    let keywords: Vec<(str, str)> = []
+    for p in parts {
+        if p.len() == 2 {
+            if !letters(p[1..2]) { return .None }
+            keywords.push((p.clone(), p.clone()))
+        } else if keywords.is_empty() { if !attributes.contains(p) { attributes.push(p.clone()) } } else if p != "true" { let last = keywords.len() - 1; keywords[last].1.push("-"); keywords[last].1.push(p) }
+    }
+    attributes.sort()
+    let known: Vec<str> = []
+    let kept: Vec<(str, str)> = []
+    for k in keywords { if !known.contains(k.0) { known.push(k.0.clone()); kept.push(k.clone()) } }
+    kept.sort_by { a, b => a.0.cmp(b.0) }
+    for k in kept { attributes.push(k.1.clone()) }
+    .Some(attributes)
+}
+
+/// Finds `key` in a table of sorted rows: `wide` letters for the key, filled up with spaces, and then the value. The
+/// answer is the value without the spaces after it.
+priv fn value_of(table: str, wide: u64, value: u64, key: str) -> Option<str> {
+    let row = wide + value
+    let low: u64 = 0
+    let high = table.len() / row
+    while low < high {
+        let middle = (low + high) / 2
+        let at = middle * row
+        let order: i64 = 0
+        let i: u64 = 0
+        while i < wide && order == 0 {
+            let want: u8 = if i < key.len() { key.byte(i) } else { ' ' }
+            order = want.to_i64() - table.byte(at + i).to_i64()
+            i += 1
+        }
+        if order == 0 { return if key.len() <= wide { .Some(table[at + wide..at + row].trim().clone()) } else { .None } }
+        if order < 0 { high = middle } else { low = middle + 1 }
+    }
+    .None
+}
+priv fn has(o: Option<str>, s: str) -> bool { if o is .Some(x) { x == s } else { false } }
+priv fn or_empty(o: Option<str>) -> str { if o is .Some(x) { x.clone() } else { "" } }
+
+/// The tag with old names replaced by the ones used now, as `iw` by `he` and `zh-CN` stays as it is.
+pub fn Tag.canonical(t: Tag) -> Tag {
+    let now = t.clone()
+    // One rule can make another one fit, so this goes on until nothing changes.
+    while replaced(mut now) {}
+    now
+}
+priv fn replaced(mut t: Tag) -> bool {
+    if !t.variants.is_empty() && variants_replaced(mut t) { return true }
+    if t.language != "und" {
+        if t.language == "sgn" && t.country is .Some(r) && value_of(SIGN_LANGUAGES, 2, 3, r) is .Some(l) { t.language = l; t.country = .None; return true }
+        if value_of(LANGUAGE_ALIASES, 3, 7, t.language) is .Some(to) {
+            let by = to.split("-")
+            t.language = by[0].clone()
+            for i in 1..by.len() { if is_script(by[i]) { if t.script is .None { t.script = .Some(by[i].clone()) } } else if t.country is .None { t.country = .Some(by[i].clone()) } }
+            return true
+        }
+    }
+    if has(t.script, "Qaai") { t.script = .Some("Zinh"); return true }
+    if t.country is .Some(r) {
+        if value_of(REGION_ALIASES, 3, 2, r) is .Some(to) { t.country = .Some(to); return true }
+        if split_country(t, r) is .Some(to) { t.country = .Some(to); return true }
+    }
+    let changed = false
+    for i in 0..t.variants.len() {
+        let to = match t.variants[i] { "heploc" => "alalc97", "polytoni" => "polyton", _ => "" }
+        if !to.is_empty() { t.variants[i] = to; changed = true }
+    }
+    if changed { t.variants = in_order(t.variants) }
+    changed
+}
+priv fn in_order(all: Vec<str>) -> Vec<str> { let out: Vec<str> = []; for v in all { if !out.contains(v) { out.push(v.clone()) } }; out.sort(); out }
+/// A country that became several, such as the Soviet Union: the one the language is most used in, or else the first.
+priv fn split_country(t: Tag, country: str) -> Option<str> {
+    for row in SPLIT_REGIONS.split(";") {
+        if row.len() < 4 || row[0..3].trim() != country { continue }
+        let now = row[4..].clone().split(",")
+        let guess = Tag.of(t.language, t.script, .None).likely()
+        if guess.country is .Some(g) && now.contains(g) { return .Some(g.clone()) }
+        return .Some(now[0].clone())
+    }
+    .None
+}
+/// Variants that became a language, as `zh-hakka` became `hak`.
+priv fn variants_replaced(mut t: Tag) -> bool {
+    for row in VARIANT_ALIASES.split(";") {
+        let parts = row.split(":")
+        if parts.len() != 3 || (parts[0] != "und" && parts[0] != t.language) { continue }
+        let old = parts[1].split("-")
+        let all = true
+        for v in old { if !t.variants.contains(v) { all = false } }
+        if !all { continue }
+        let kept: Vec<str> = []
+        for v in t.variants { if !old.contains(v) { kept.push(v.clone()) } }
+        let to = (try Tag.parse(parts[2])).ok() ?? Tag.unknown()
+        if parts[0] != "und" || (t.language == "und" && to.language != "und") { t.language = to.language.clone() }
+        if t.script is .None { t.script = to.script.clone() }
+        if t.country is .None { t.country = to.country.clone() }
+        for v in to.variants { kept.push(v.clone()) }
+        t.variants = in_order(kept)
+        return true
+    }
+    false
+}
+
+/// The tag with the script and country the language is most used with: `zh-TW` becomes `zh-Hant-TW`.
+pub fn Tag.likely(t: Tag) -> Tag {
+    let now = t.clone()
+    if has(now.script, "Zzzz") { now.script = .None }
+    if has(now.country, "ZZ") { now.country = .None }
+    let (l, s, r) = (now.language.clone(), now.script.clone(), now.country.clone())
+    if l != "und" {
+        if s is .Some(_) && r is .Some(_) { return now }
+        if r is .Some(country) && value_of(LIKELY_SCRIPT, 6, 4, pair(l, country)) is .Some(script) { return filled(now, "", script, "") }
+        if s is .Some(script) && value_of(LIKELY_REGION, 7, 2, pair(l, script)) is .Some(country) { return filled(now, "", "", country) }
+        if value_of(LIKELY, 3, 7, l) is .Some(both) { return filled(now, "", both[0..4].clone(), both[4..].clone()) }
+        return now
+    }
+    if s is .Some(script) {
+        if r is .Some(country) {
+            if value_of(LIKELY_IN_BOTH, 7, 3, "$script$country") is .Some(language) { return filled(now, language, "", "") }
+            if script == "Latn" && country == "US" { return filled(now, "en", "", "") }
+        }
+        if value_of(LIKELY_IN_SCRIPT, 4, 5, script) is .Some(both) { return filled(now, both[0..3].trim().clone(), "", both[3..].clone()) }
+        if script == "Latn" { return filled(now, "en", "", "US") }
+    }
+    if r is .Some(country) {
+        if value_of(LIKELY_IN_REGION, 3, 7, country) is .Some(both) { return filled(now, both[0..3].trim().clone(), both[3..].clone(), "") }
+        if country == "US" { return filled(now, "en", "Latn", "") }
+    }
+    // `und` alone stays as it is.
+    now
+}
+/// The key of a language with a script or a country: three letters for the language, then the other.
+priv fn pair(language: str, other: str) -> str { if language.len() == 2 { "$language $other" } else { "$language$other" } }
+/// Fills in what the tag doesn't say.
+priv fn filled(t: Tag, language: str, script: str, country: str) -> Tag {
+    let now = t.clone()
+    if now.language == "und" && !language.is_empty() { now.language = language.clone() }
+    if now.script is .None && !script.is_empty() { now.script = .Some(script.clone()) }
+    if now.country is .None && !country.is_empty() { now.country = .Some(country.clone()) }
+    now
+}
+/// Is the language written from right to left?
+pub fn Tag.right_to_left(t: Tag) -> bool {
+    let script = or_empty(if t.script is .Some(s) && s != "Zzzz" { t.script.clone() } else { t.likely().script })
+    script.len() == 4 && RIGHT_TO_LEFT.contains(script)
+}
+
+priv fn usual_script(language: str) -> str { if value_of(LIKELY, 3, 7, language) is .Some(both) { both[0..4].clone() } else { "" } }
+/// The tags to look for, one after the other: `de-CH`, then `de`. A script that goes without saying is left out, so
+/// `zh-Hans` starts with `zh`. The tag has to be `canonical`.
+pub fn Tag.chain(t: Tag) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = Tag { language: t.language.clone(), script: t.script.clone(), country: t.country.clone(), variants: [], extensions: "" }
+    let variant: Option<str> = if t.variants.is_empty() { .None } else { .Some(t.variants[0].clone()) }
+    // The script of the language in this country, which its parents have to keep.
+    let here = usual_script(now.language)
+    if now.country is .Some(r) && value_of(LIKELY_SCRIPT, 6, 4, pair(now.language, r)) is .Some(s) { here = s }
+    let script = if now.script is .Some(s) { s.clone() } else { here.clone() }
+    if now.script is .Some(s) && s == here { now.script = .None }
+    while now.language != "und" {
+        if variant is .Some(v) { now.variants = [v.clone()]; out.push(now.id()); now.variants = [] }
+        out.push(now.id())
+        if value_of(PARENTS, 11, 10, now.id()) is .Some(p) {
+            let parent = (try Tag.parse(p)).ok() ?? Tag.unknown()
+            now = parent
+        } else if now.country is .Some(_) {
+            now.country = .None
+            now.script = if script == usual_script(now.language) { .None } else { .Some(script.clone()) }
+        } else { now = Tag.unknown() }
+    }
+    out
+}

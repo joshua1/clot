@@ -1,0 +1,197 @@
+namespace l10n
+
+/// How much of a date or a time to show, like `dateStyle` and `timeStyle` of JavaScript's `Intl.DateTimeFormat`.
+@derive(Eq, Copy)
+pub enum DateTimeStyle {
+    /// `Monday, October 12, 2026`
+    Full
+    /// `October 12, 2026`
+    Long
+    /// `Oct 12, 2026`, and a time with its seconds.
+    Medium
+    /// `10/12/26`, and a time without its seconds.
+    Short
+}
+
+/// A date, a time of day or both, to show as a language writes it. Without styles, a date is `Medium` and a time is
+/// `Short`; with one style, only that part is shown. Dates are in the calendar of the locale's country.
+@derive(Copy)
+pub struct DateTime {
+    priv day: Option<std.time.Date> = .None
+    priv time: Option<std.time.TimeOfDay> = .None
+    priv date_as: Option<DateTimeStyle> = .None
+    priv time_as: Option<DateTimeStyle> = .None
+}
+/// What a [[DateTime]] can be made from. A `std.time.Timestamp` is shown in UTC; for the time where the server is,
+/// use `std.time.local(…)`, and for one somewhere else, `TimeZone.date_time_at(…)` of Blood's `time` package.
+pub trait ToDateTime { fn to_date_time(v: Self) -> DateTime }
+impl ToDateTime for DateTime { fn to_date_time(v: Self) -> DateTime { v } }
+impl ToDateTime for std.time.Date { fn to_date_time(v: Self) -> DateTime { DateTime { day: .Some(v) } } }
+impl ToDateTime for std.time.TimeOfDay { fn to_date_time(v: Self) -> DateTime { DateTime { time: .Some(v) } } }
+impl ToDateTime for std.time.DateTime { fn to_date_time(v: Self) -> DateTime { DateTime { day: .Some(v.date), time: .Some(v.time) } } }
+impl ToDateTime for std.time.Timestamp { fn to_date_time(v: Self) -> DateTime { ToDateTime.to_date_time(std.time.utc(v)) } }
+
+pub fn DateTime.new<T: ToDateTime>(value: T) -> DateTime { T.to_date_time(value) }
+/// `None` when there's no such day.
+pub fn DateTime.date(year: i32, month: u8, day: u8) -> Option<DateTime> {
+    if month < 1 || month > 12 || day < 1 || day > 31 || year < -9999 || year > 9999 { return .None }
+    let made: Option<std.time.Date> = (try std.time.date(year, month, day)).ok()
+    if made is .Some(d) { .Some(DateTime { day: .Some(d) }) } else { .None }
+}
+/// `None` when there's no such time.
+pub fn DateTime.time(hour: u8, minute: u8, second: u8) -> Option<DateTime> {
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some(DateTime { time: .Some(std.time.TimeOfDay { hour, minute, second, nano: 0 }) })
+}
+/// The same day at a time: `l10n.DateTime.date(2026, 10, 12)?.at(14, 5, 0)`.
+pub fn DateTime.at(d: DateTime, hour: u8, minute: u8, second: u8) -> Option<DateTime> {
+    let made = DateTime.time(hour, minute, second)
+    if made is .Some(t) { let out = d; out.time = t.time; .Some(out) } else { .None }
+}
+pub fn DateTime.date_style(d: DateTime, style: DateTimeStyle) -> DateTime { let out = d; out.date_as = .Some(style); out }
+pub fn DateTime.time_style(d: DateTime, style: DateTimeStyle) -> DateTime { let out = d; out.time_as = .Some(style); out }
+/// The date as the current locale writes it.
+pub fn DateTime.resolve(d: DateTime) -> str needs { Here } { d.resolve_in(locale()) }
+pub fn DateTime.resolve_in(d: DateTime, locale: Locale) -> str { date_text(d, locale.tag.canonical()) }
+
+@derive(Eq, Copy)
+priv enum Calendar { Gregorian, Buddhist, Persian }
+/// The calendar of the country, or of the one where the language is most used.
+priv fn calendar_of(tag: fluent.Tag) -> Calendar {
+    let country = if tag.country is .Some(c) { c.clone() } else { tag.likely().country ?? "" }
+    match country { "TH" => .Buddhist, "IR" => .Persian, "AF" => .Persian, _ => .Gregorian }
+}
+/// The name of the style among the four of a row.
+priv fn style_at(s: DateTimeStyle) -> u64 { match s { .Full => 0, .Long => 1, .Medium => 2, .Short => 3 } }
+
+/// What a pattern's fields show.
+priv struct Shown { calendar: Calendar, year: i64, month: u64, day: u64, weekday: u64, before_christ: bool, time: std.time.TimeOfDay }
+priv fn date_text(d: DateTime, tag: fluent.Tag) -> str {
+    let date_as: Option<DateTimeStyle> = if d.day is .Some(_) { d.date_as } else { .None }
+    let time_as: Option<DateTimeStyle> = if d.time is .Some(_) { d.time_as } else { .None }
+    if date_as is .None && time_as is .None {
+        if d.day is .Some(_) { date_as = .Some(DateTimeStyle.Medium) }
+        if d.time is .Some(_) { time_as = .Some(DateTimeStyle.Short) }
+    }
+    let steps = tag.chain()
+    let at = nearest(DATES, 20, steps)
+    let row = numbers_at(at)
+    let time = d.time ?? std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 }
+    let v = Shown { calendar: calendar_of(tag), year: 0, month: 1, day: 1, weekday: 0, before_christ: false, time }
+    let pattern = ""
+    let clocks = row_of(CLOCKS, CLOCKS_AT, row[3])
+    if date_as is .Some(style) && d.day is .Some(day) {
+        in_calendar(mut v, day)
+        let days = row_of(DAYS, DAYS_AT, row[match v.calendar { .Gregorian => 0, .Buddhist => 1, .Persian => 2 }])
+        // Years close to now may be shortened, and those long ago say whether they're before Christ.
+        let kind: u64 = if v.before_christ || v.year < 1000 { 2 } else if v.year >= 1950 && v.year < 2050 { 0 } else { 1 }
+        pattern = part_of(days, if v.calendar == .Gregorian { style_at(style) * 3 + kind } else { style_at(style) })
+    }
+    if time_as is .Some(style) {
+        let clock = part_of(clocks, if style == .Short { 0 } else { 1 })
+        pattern = if date_as is .Some(day_style) { part_of(clocks, match day_style { .Full => 2, .Long => 2, .Medium => 3, .Short => 4 }).replace("{#", pattern).replace("{@", clock) } else { clock }
+    }
+    filled(pattern, v, row, style_of(tag))
+}
+/// The ten numbers of a row of `DATES`.
+priv fn numbers_at(at: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..10 { out.push(fluent.number_at(DATES, at + i * 2, 2)) }; out }
+/// Part `i` of a row, whose parts have `|` between them.
+priv fn part_of(row: str, i: u64) -> str {
+    let left = i
+    let start: u64 = 0
+    for k in 0..row.len() {
+        if row.byte(k) != '|' { continue }
+        if left == 0 { return row[start..k].clone() }
+        left -= 1
+        start = k + 1
+    }
+    row[start..].clone()
+}
+priv fn two(n: u64, digits: Vec<str>, mut out: str) { out.push(digits[n / 10 % 10]); out.push(digits[n % 10]) }
+/// Writes the pattern with its fields filled in: `{` and a letter stand for a field.
+priv fn filled(pattern: str, v: Shown, row: Vec<u64>, s: Style) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < pattern.len() {
+        if pattern.byte(i) != '{' { i += 1; continue }
+        out.push(pattern[start..i])
+        let hour = v.time.hour.to_u64()
+        let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
+        match pattern.byte(i + 1) {
+            'y' => push_plain(v.year, s, mut out)
+            'Y' => { if v.year < 0 { out.push(s.before) }; two((if v.year < 0 { 0 - v.year } else { v.year }).to_u64() % 100, s.digits, mut out); if v.year < 0 { out.push(s.after) } }
+            '1' => push_plain(v.month.to_i64(), s, mut out)
+            '2' => two(v.month, s.digits, mut out)
+            'L' => out.push(month_name(v, row, 0))
+            'A' => out.push(month_name(v, row, 12))
+            'd' => push_plain(v.day.to_i64(), s, mut out)
+            'D' => two(v.day, s.digits, mut out)
+            'E' => out.push(part_of(row_of(WEEKDAYS, WEEKDAYS_AT, row[7]), v.weekday))
+            'C' => out.push(part_of(row_of(WEEKDAYS, WEEKDAYS_AT, row[7]), v.weekday + 7))
+            'G' => out.push(era_name(v, row, 0))
+            'W' => out.push(era_name(v, row, 1))
+            'N' => out.push(era_name(v, row, 2))
+            'h' => push_plain(hour.to_i64(), s, mut out)
+            'H' => two(hour, s.digits, mut out)
+            'k' => push_plain(twelve.to_i64(), s, mut out)
+            'K' => two(twelve, s.digits, mut out)
+            'm' => two(v.time.minute.to_u64(), s.digits, mut out)
+            's' => two(v.time.second.to_u64(), s.digits, mut out)
+            'a' => out.push(part_of(row_of(PERIODS, PERIODS_AT, row[9]), hour / 12))
+            'B' => out.push(part_of(row_of(PERIODS, PERIODS_AT, row[9]), hour))
+            _ => {}
+        }
+        i += 2
+        start = i
+    }
+    out.push(pattern[start..])
+    out
+}
+priv fn push_plain(n: i64, s: Style, mut out: str) {
+    if n < 0 { out.push(s.before) }
+    let text = "${if n < 0 { 0 - n } else { n }}"
+    for i in 0..text.len() { out.push(s.digits[(text.byte(i) - '0').to_u64()]) }
+    if n < 0 { out.push(s.after) }
+}
+priv fn month_name(v: Shown, row: Vec<u64>, from: u64) -> str {
+    let names: u64 = match v.calendar { .Gregorian => 4, .Buddhist => 5, .Persian => 6 }
+    part_of(row_of(MONTHS, MONTHS_AT, row[names]), from + v.month - 1)
+}
+/// The eras of a row are those before and after Christ, the Buddhist one and the Persian one, each in three lengths.
+priv fn era_name(v: Shown, row: Vec<u64>, length: u64) -> str {
+    part_of(row_of(ERAS, ERAS_AT, row[8]), match v.calendar { .Gregorian => length * 2 + (if v.before_christ { 0 } else { 1 }), .Buddhist => 6 + length, .Persian => 9 + length })
+}
+
+/// Puts the day into the calendar.
+priv fn in_calendar(mut v: Shown, d: std.time.Date) {
+    v.weekday = match std.time.weekday(d) { .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6 }
+    let year = d.year.to_i64()
+    v.month = d.month.to_u64()
+    v.day = d.day.to_u64()
+    match v.calendar {
+        // There's no year 0: the year before 1 is 1 BC.
+        .Gregorian => { v.before_christ = year < 1; v.year = if year < 1 { 1 - year } else { year } }
+        .Buddhist => { v.year = year + 543 }
+        .Persian => in_persian(mut v, std.time.days_from_civil(d))
+    }
+}
+/// The years in which the rule of 33 years would give Esfand a day too many.
+priv const NO_LEAP_DAY: str = " 1502 1601 1634 1667 1700 1733 1766 1799 1832 1865 1898 1931 1964 1997 2030 2059 2063 2096 2129 2158 2162 2191 2195 2224 2228 2257 2261 2290 2294 2323 2327 2356 2360 2389 2393 2422 2426 2455 2459 2488 2492 2521 2525 2554 2558 2587 2591 2620 2624 2653 2657 2686 2690 2719 2723 2748 2752 2756 2781 2785 2789 2818 2822 2847 2851 2855 2880 2884 2888 2913 2917 2921 2946 2950 2954 2979 2983 2987 "
+priv fn no_leap_day(year: i64) -> bool { year >= 1502 && year <= 2987 && NO_LEAP_DAY.contains(" $year ") }
+priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { 0 - (b - 1 - a) / b } }
+/// The day, counted from 1970, on which a Persian year starts.
+priv fn persian_new_year(year: i64) -> i64 {
+    // The first year started 492268 days before 1970.
+    let start = 0 - 492268 + 365 * (year - 1) + floor_div(8 * year + 21, 33)
+    if no_leap_day(year - 1) { start - 1 } else { start }
+}
+/// `day` counts from 1970.
+priv fn in_persian(mut v: Shown, day: i64) {
+    let year = 1 + floor_div(33 * (day + 492268) + 3, 12053)
+    let nth = day - persian_new_year(year)
+    if nth == 365 && no_leap_day(year) { year += 1; nth = 0 }
+    v.year = year
+    // Six months of 31 days, and then months of 30.
+    if nth < 186 { v.month = (nth / 31 + 1).to_u64(); v.day = (nth % 31 + 1).to_u64() } else { v.month = ((nth - 186) / 30 + 7).to_u64(); v.day = ((nth - 186) % 30 + 1).to_u64() }
+}

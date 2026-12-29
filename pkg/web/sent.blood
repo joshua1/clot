@@ -1,0 +1,209 @@
+namespace clotweb
+
+// What the browser sends back: the values of a page's signals, and the arguments of a shard or a
+// procedure. All of it is a visitor's input. A value that doesn't fit its type is refused here; whether
+// a value that fits makes sense is for the app to check.
+
+/// The browser sent something of another type than the one asked for.
+@derive(Copy)
+pub struct Unfit {}
+
+/// The arguments of one call, each still as Topcoat's JSON.
+pub struct Sent { priv args: Vec<str> = [] }
+
+/// The current value of a signal, still as JSON.
+priv struct Given { priv id: u64, priv json: str }
+
+/// How the app's part of an answer ended. `Refused` is for something from the browser script that
+/// doesn't fit, and `Reply` for an answer of its own, such as a 404.
+pub enum Answer { Done, Refused, Failed, Reply(http.Response) }
+
+/// Argument `i` of a call.
+pub fn argument<T: Js>(s: Sent, i: u64) -> T fails { Unfit } {
+    if i >= s.args.len() { fail Unfit {} }
+    T.from_js(std.json.Cursor.new(s.args[i]))?
+}
+
+/// Refuses a call with more or fewer arguments than `n`.
+pub fn Sent.expect(s: Sent, n: u64) fails { Unfit } { if s.args.len() != n { fail Unfit {} } }
+
+/// Argument `i` as ordinary JSON, without the types the browser script adds: `5` for
+/// `{"t":"i64","bits":64,"v":"5"}`.
+pub fn Sent.plain(s: Sent, i: u64) -> str fails { Unfit } {
+    if i >= s.args.len() { fail Unfit {} }
+    let out = std.bytes.Bytes.new()
+    try { untagged(std.json.Cursor.new(s.args[i]), mut out)? } catch {
+        std.json.Bad { .. } => fail Unfit {}
+        _ => ?
+    }
+    out.into_str_lossy()
+}
+
+/// Std refuses JSON nested deeper than 128 before this runs, so a visitor can't make it go deep.
+priv fn untagged(c: std.json.Cursor, mut out: std.bytes.Bytes) fails { Unfit, std.json.Bad } {
+    match c.kind()? {
+        .Array => list_untagged(c, mut out)?
+        .Object => {
+            let v = c.field("v") catch { std.json.Bad { .. } => fail Unfit {} }
+            match read_text(part(c, "t")?)? {
+                "str" => out.push_bytes(v.raw()?)
+                "Option" => untagged(v, mut out)?
+                "Vec" => list_untagged(v, mut out)?
+                "Record" => {
+                    let each = v
+                    let first = true
+                    out.push_byte('{')
+                    while each.next_field()? is .Some(f) {
+                        if !first { out.push_byte(',') }
+                        first = false
+                        std.json.push_str_bytes(mut out, f.key_str()?)
+                        out.push_byte(':')
+                        untagged(f.value, mut out)?
+                    }
+                    out.push_byte('}')
+                }
+                // A whole number, whose digits are text.
+                _ => {
+                    let digits = v.as_str()?
+                    let below: Option<i64> = try std.num.parse_i64(digits)
+                    let above: Option<u64> = try std.num.parse_u64(digits)
+                    if below is .Some(n) { out.push_i64(n) } else { out.push_u64(above ?? fail Unfit {}) }
+                }
+            }
+        }
+        _ => out.push_bytes(c.raw()?)
+    }
+}
+priv fn list_untagged(c: std.json.Cursor, mut out: std.bytes.Bytes) fails { Unfit, std.json.Bad } {
+    let each = c
+    let first = true
+    out.push_byte('[')
+    while each.next_elem()? is .Some(x) {
+        if !first { out.push_byte(',') }
+        first = false
+        untagged(x, mut out)?
+    }
+    out.push_byte(']')
+}
+
+/// Reads `{"args":[...],"signals":{"id":value}}`, the body of a request to render again.
+priv fn read_render(body: [u8]) -> (Sent, Vec<Given>) fails { Unfit } {
+    try {
+        let all = only_value(body)?
+        let signals: Vec<Given> = []
+        let args: Vec<str> = []
+        if all.get_field("args")? is .Some(list) {
+            let each = list
+            while each.next_elem()? is .Some(x) { args.push(json_text(x)?) }
+        }
+        if all.get_field("signals")? is .Some(object) {
+            let each = object
+            while each.next_field()? is .Some(f) { signals.push(Given { id: read_id(f.key_str()?)?, json: json_text(f.value)? }) }
+        }
+        signals.sort_by { (a: Given, b: Given) -> Ordering => a.id.cmp(b.id) }
+        (Sent { args }, signals)
+    } catch {
+        std.json.Bad { .. } => fail Unfit {}
+        _ => ?
+    }
+}
+
+/// The JSON in `body`, with nothing after it.
+priv fn only_value(body: [u8]) -> std.json.Cursor fails { Unfit, std.json.Bad } {
+    let end = std.json.Cursor.new(body)
+    end.skip_value()?
+    if !end.at_end() { fail Unfit {} }
+    std.json.Cursor.new(body)
+}
+
+/// Reads `[...]`, the body of a call to a procedure.
+priv fn read_call(body: [u8]) -> Sent fails { Unfit } {
+    try {
+        let each = only_value(body)?
+        let args: Vec<str> = []
+        while each.next_elem()? is .Some(x) { args.push(json_text(x)?) }
+        Sent { args }
+    } catch {
+        std.json.Bad { .. } => fail Unfit {}
+        _ => ?
+    }
+}
+
+/// Writes what a procedure returned.
+pub fn give<T: Js>(mut o: Out, v: T) { T.json(v, mut o.buf) }
+
+/// `Js.json` writes for a page, where quotes and brackets are escaped. This takes that off again.
+priv fn plain_json(escaped: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(escaped.len())
+    let i: u64 = 0
+    while i < escaped.len() {
+        if escaped[i] != '&' { out.push(escaped[i]); i += 1; continue }
+        // `&quot;`, `&amp;`, `&lt;` or `&gt;`, which their second and third letters tell apart.
+        let (c, len): (u8, u64) = match escaped[i + 1] { 'q' => ('"', 6u64), 'a' => ('&', 5u64), 'l' => ('<', 4u64), _ => ('>', 4u64) }
+        out.push(c)
+        i += len
+    }
+    out
+}
+
+priv fn json_text(c: std.json.Cursor) -> str fails { Unfit, std.json.Bad } {
+    let raw = c.raw()?
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail Unfit {} }
+}
+
+/// Reads 16 hexadecimal digits: a signal's id, or the identity of a component.
+priv fn read_id(s: str) -> u64 fails { Unfit } {
+    let raw: [u8] = s
+    if raw.len() != 16 { fail Unfit {} }
+    let id: u64 = 0
+    for c in raw {
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { fail Unfit {} }
+        id = id << 4 | digit.to_u64()
+    }
+    id
+}
+
+/// What the browser holds in signal `id`, when it sent that and it fits.
+priv fn given_value<T: Js>(all: Vec<Given>, id: u64) -> Option<T> {
+    let (lo, hi) = (0u64, all.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if all[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == all.len() || all[lo].id != id { return .None }
+    (try T.from_js(std.json.Cursor.new(all[lo].json))).ok()
+}
+
+/// A field of `{"t":"i64","bits":64,"v":"5"}` and its kin.
+priv fn part(c: std.json.Cursor, name: str) -> std.json.Cursor fails { Unfit } { c.field(name) catch { std.json.Bad { .. } => fail Unfit {} } }
+priv fn read_text(c: std.json.Cursor) -> str fails { Unfit } { c.as_str() catch { std.json.Bad { .. } => fail Unfit {} } }
+
+/// The `v` of a value whose `t` is `tag`.
+priv fn tagged(c: std.json.Cursor, tag: str) -> std.json.Cursor fails { Unfit } {
+    if read_text(part(c, "t")?)? != tag { fail Unfit {} }
+    part(c, "v")?
+}
+
+/// The digits of a whole number of type `tag`.
+priv fn digits(c: std.json.Cursor, tag: str, bits: u64) -> str fails { Unfit } {
+    let v = tagged(c, tag)?
+    let written = part(c, "bits")?
+    let size = written.as_u64() catch { std.json.Bad { .. } => fail Unfit {} }
+    if size != bits { fail Unfit {} }
+    read_text(v)?
+}
+
+priv fn read_signed(c: std.json.Cursor, tag: str, bits: u64, least: i64, most: i64) -> i64 fails { Unfit } {
+    let text = digits(c, tag, bits)?
+    let n = std.num.parse_i64(text) catch { _ => fail Unfit {} }
+    // `+5` and `05` are numbers, but never what the browser writes.
+    if n < least || n > most || "$n" != text { fail Unfit {} }
+    n
+}
+
+priv fn read_unsigned(c: std.json.Cursor, tag: str, bits: u64, most: u64) -> u64 fails { Unfit } {
+    let text = digits(c, tag, bits)?
+    let n = std.num.parse_u64(text) catch { _ => fail Unfit {} }
+    if n > most || "$n" != text { fail Unfit {} }
+    n
+}

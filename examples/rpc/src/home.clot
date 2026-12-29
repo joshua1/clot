@@ -1,0 +1,77 @@
+namespace tododemo
+
+#[page("/")]
+fn home() -> View needs { Todos } {
+    let title = signal("")
+    let answer: Signal<Option<Result<Todo, clotrpc.Failure>>> = signal(.None)
+
+    // Reading the last answer makes the page follow it, so each call shows the list as it is now.
+    let last = answer.get()
+    let todos = Todos.all()
+
+    view! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+                <title>Todos</title>
+                runtime.script()
+            </head>
+            <body>
+                <h1>Todos</h1>
+                <input
+                    aria-label="Title"
+                    :value=$(title.get())
+                    @input=$(|e: Event| title.set(e.target.value))
+                >
+                <button
+                    @click=$(async |_e| {
+                        let added = rpc.call(ADD, NewTodo { title: Title(title.get()) }).await;
+                        if added.is_ok() { title.set(""); }
+                        answer.set(Some(added));
+                    })
+                >
+                    "Add"
+                </button>
+                match last {
+                    .Some(.Err(failure)) => {
+                        <p role="alert">(failure.message)</p>
+                    }
+                    _ => {}
+                }
+                <ul>
+                    #[key(todo.id)]
+                    for todo in todos {
+                        todo_item(
+                            id: todo.id,
+                            title: todo.title,
+                            done: todo.done,
+                            answer: $(answer)
+                        )
+                    }
+                </ul>
+                if todos.is_empty() {
+                    <p>Nothing to do yet.</p>
+                }
+            </body>
+        </html>
+    }
+}
+
+#[component]
+fn todo_item(id: u64, title: str, done: bool, answer: Signal<Option<Result<Todo, clotrpc.Failure>>>) -> View {
+    view! {
+        <li>
+            if done {
+                <s>(title)</s>
+            } else {
+                (title)
+                " "
+                <button
+                    @click=$(async |_e| answer.set(Some(rpc.call(FINISH, ById { id }).await)))
+                >
+                    "Done"
+                </button>
+            }
+        </li>
+    }
+}

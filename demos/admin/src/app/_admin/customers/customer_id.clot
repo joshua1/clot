@@ -1,0 +1,216 @@
+namespace admin.shell.customers.id
+
+module_param!(customer_id)
+
+const SKELETON_ROWS: u64 = 5
+
+/// The customer of this page. The title, the breadcrumb and the page share it.
+#[memoize]
+fn customer(id: u64) -> admin.Customer needs { sql.Db, Memo } fails { Error, sql.Error } { admin.Customer.find(id)? ?? fail not_found() }
+
+#[page(with({
+    // Whoever isn't signed in doesn't learn which customers there are.
+    let _ = admin.require_user()?
+    admin.shell.Crumb { label: customer(customer_id)?.name }
+}))]
+pub fn page(#[path_param(error = not_found)] customer_id: u64) -> View needs { l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let _ = admin.require_user()?
+    let customer = customer(customer_id)?
+
+    view! {
+        <header class="flex items-center gap-4">
+            avatar(
+                size: admin.ui.AvatarSize.Lg,
+                avatar_fallback((admin.initials(customer.name)))
+            )
+            <div class="flex min-w-0 flex-col gap-1">
+                <h1 class="truncate text-2xl font-semibold tracking-tight">
+                    (customer.name)
+                </h1>
+                <div
+                    class="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground"
+                >
+                    detail(
+                        data: iconify_icon!("lucide:mail"),
+                        <a href=("mailto:${customer.email}") class="hover:underline">
+                            (customer.email)
+                        </a>
+                    )
+                    detail(data: iconify_icon!("lucide:map-pin"), (customer.city))
+                    detail(
+                        data: iconify_icon!("lucide:calendar"),
+                        <time datetime=(customer.joined_at)>
+                            (t!(customer_since, date: customer.joined_at))
+                        </time>
+                    )
+                </div>
+            </div>
+        </header>
+
+        suspense(
+            fallback: view! { customer_orders_skeleton() },
+            customer_orders(id: customer.id)
+        )
+    }
+}
+
+#[component]
+fn detail(data: IconData, child: Child) -> View {
+    view! {
+        <span class="flex items-center gap-1.5">
+            icon(data: data, attrs: attributes! { class="size-4" })
+            (child)
+        </span>
+    }
+}
+
+#[component]
+fn customer_orders(id: u64) -> View needs { l10n.Here, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let orders = admin.Order.of_customer(id)?
+    let spending = admin.Spending.of(orders)
+
+    view! {
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            stat(label: t!(orders), (spending.orders))
+            stat(label: t!(total_spent), (admin.common.money(spending.spent)))
+            stat(
+                label: t!(average_order),
+                match spending.average_order() {
+                    .Some(average) => (admin.common.money(average)),
+                    .None => "-",
+                }
+            )
+        </div>
+
+        card(
+            card_header(
+                card_title((t!(orders)))
+                card_description((t!(orders.description)))
+            )
+            if orders.is_empty() {
+                <p class="px-6 text-sm text-muted-foreground">(t!(no_orders))</p>
+            } else {
+                table(
+                    order_columns()
+                    table_body(
+                        for order in orders {
+                            table_row(
+                                attrs: attributes! { class="relative" },
+                                table_cell(
+                                    attrs: attributes! { class="font-medium tabular-nums" },
+                                    link(
+                                        href: href!(orders.id.page, order_id: order.id),
+                                        attrs: attributes! { class="after:absolute after:inset-0" },
+                                        "#"
+                                        (order.id)
+                                    )
+                                )
+                                table_cell(orders.status_badge(status: order.status))
+                                table_cell(
+                                    attrs: attributes! {
+                                        class="text-muted-foreground tabular-nums"
+                                    },
+                                    (admin.shell.orders.item_count(order.units))
+                                )
+                                table_cell(
+                                    attrs: attributes! { class="text-muted-foreground" },
+                                    <time
+                                        datetime=(order.placed_at)
+                                        title=(admin.common.timestamp(order.placed_at))
+                                    >
+                                        orders.time_ago(timestamp: order.placed_at)
+                                    </time>
+                                )
+                                table_cell(
+                                    attrs: attributes! {
+                                        class="text-right font-medium tabular-nums"
+                                    },
+                                    (admin.common.money(order.total))
+                                )
+                            )
+                        }
+                    )
+                )
+            }
+        )
+    }
+}
+
+#[component]
+fn customer_orders_skeleton() -> View needs { l10n.Here } {
+    view! {
+        <div aria-busy="true" class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            for label in [t!(orders), t!(total_spent), t!(average_order)] {
+                stat(
+                    label: label,
+                    <div class="flex h-8 items-center">
+                        skeleton(attrs: attributes! { class="h-6 w-20" })
+                    </div>
+                )
+            }
+        </div>
+
+        card(
+            card_header(
+                card_title((t!(orders)))
+                card_description((t!(orders.description)))
+            )
+            table(
+                attrs: attributes! { aria-busy="true" },
+                order_columns()
+                table_body(
+                    for _ in 0..SKELETON_ROWS {
+                        table_row(
+                            table_cell(
+                                skeleton(attrs: attributes! { class="h-4 w-10" })
+                            )
+                            table_cell(
+                                skeleton(attrs: attributes! { class="h-5.5 w-20" })
+                            )
+                            table_cell(
+                                skeleton(attrs: attributes! { class="h-4 w-14" })
+                            )
+                            table_cell(
+                                skeleton(attrs: attributes! { class="h-4 w-20" })
+                            )
+                            table_cell(
+                                skeleton(attrs: attributes! { class="ml-auto h-4 w-16" })
+                            )
+                        )
+                    }
+                )
+            )
+        )
+    }
+}
+
+#[component]
+fn stat(label: str, child: Child) -> View {
+    view! {
+        card(
+            attrs: attributes! { class="gap-1" },
+            <p class="px-6 text-sm text-muted-foreground">(label)</p>
+            <div class="px-6 text-2xl font-semibold tracking-tight tabular-nums">
+                (child)
+            </div>
+        )
+    }
+}
+
+#[component]
+fn order_columns() -> View needs { l10n.Here } {
+    view! {
+        table_header(
+            table_row(
+                table_head((t!(column_order)))
+                table_head((t!(column_status)))
+                table_head((t!(column_items)))
+                table_head(attrs: attributes! { class="w-full" }, (t!(column_placed)))
+                table_head(
+                    attrs: attributes! { class="text-right" },
+                    (t!(column_total))
+                )
+            )
+        )
+    }
+}

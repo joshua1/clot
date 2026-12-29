@@ -1,0 +1,18 @@
+# Made by scripts/dev.sh
+/.stage/
+/bin/
+/pkg/cli/library.blood
+/examples/*/gen/
+/demos/*/gen/
+/benchmarks/apps/*/gen/
+
+# Made by building, testing and running
+.blood/
+/benchmarks/apps/*/bin/
+/scripts/l10n-data/target/
+/examples/cloudflare-worker/build/
+/examples/mail/outbox/
+.wrangler/
+__pycache__/
+data.db*
+.DS_Store

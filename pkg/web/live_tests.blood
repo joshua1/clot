@@ -1,0 +1,261 @@
+namespace clotweb
+
+// What stays open, on real threads. The first half has the cases of Topcoat's own tests for `live!`.
+
+/// One emission.
+priv fn says(mut v: Live, mut o: Out, text: str) -> bool needs { Streams } {
+    let part = v.inside(o)
+    part.raw(text)
+    v.emit(mut o, move part)
+}
+/// A `live!` in a boundary with fallback 0.
+priv fn in_boundary(mut o: Out, kind: u64) needs { Streams } {
+    let held = o.hold(3, .Some(0))
+    if o.release(held, asked_for(mut o, kind)) is .Some(e) { o.raw("<b>caught ${e.message}</b>") }
+}
+priv fn asked_for(mut o: Out, kind: u64) -> Option<Error> needs { Streams } {
+    if !live(mut o, kind, "", .None) { let _ = body_of(kind, mut o) }
+    .None
+}
+priv fn body_of(kind: u64, mut o: Out) -> Option<Error> needs { Streams } {
+    o.raw("<main>")
+    let v = Live.here(mut o)
+    o.raw("</main>")
+    match kind {
+        1 => { let _ = says(mut v, mut o, "<p>loaded</p>") }
+        2 => { if !says(mut v, mut o, "<p>first</p>") { return .None }; let _ = says(mut v, mut o, "<p>second</p>") }
+        3 => { for i in 1..=4 { if !says(mut v, mut o, "<i>$i</i>") { return .None } } }
+        4 => return .Some(Error { ..not_found() })
+        5 => { let _ = says(mut v, mut o, "<p>first</p>"); return .Some(broken("too late")) }
+        6 => {}
+        // Until nobody is there any more.
+        7 => { while says(mut v, mut o, "<p>on</p>") { if !pause(std.time.millis(20_000)) { return .None } } }
+        // Something live in each emission: the second one ends what was in the first.
+        8 => {
+            for i in 0..2 {
+                let part = v.inside(o)
+                part.raw("<b>$i</b>")
+                part.identity = i
+                let _ = asked_for(mut part, if i == 0 { 7 } else { 2 })
+                if !v.emit(mut o, move part) || !pause(std.time.millis(20)) { return .None }
+            }
+        }
+        // A `suspense` in each.
+        9 => {
+            for i in 0..2 {
+                let part = v.inside(o)
+                suspense(mut part, i, 1, "$i", { mut o => o.raw("wait") })
+                if !v.emit(mut o, move part) || !pause(std.time.millis(20)) { return .None }
+            }
+        }
+        // Leaves the page.
+        _ => { let _ = says(mut v, mut o, "<p>first</p>"); return .Some(see_other("/elsewhere")) }
+    }
+    .None
+}
+priv layer Living: Pages needs { Stacks } {
+    fn routes() -> Vec<Route> { [Route { pattern: "/live/{kind}", id: 0 }, Route { pattern: "/guarded/{kind}", id: 1 }, Route { pattern: "/late/{kind}", id: 2 }, Route { pattern: "/twice/{kind}", id: 3 }] }
+    fn page(id: u64, req: http.Request, mut o: Out, l: view Lines) -> Answer {
+        let kind = path_value<u64>(req, 0) ?? 0
+        provide { Streams.Of(l, .None) } {
+            if id == 1 { in_boundary(mut o, kind) } else if id == 2 { suspense(mut o, 0, 0, "$kind", { mut o => o.raw("wait") }) } else {
+                let _ = asked_for(mut o, kind)
+                if id == 3 { o.identity = 5; let _ = asked_for(mut o, kind) }
+            }
+        }
+        .Done
+    }
+    fn part(kind: u64, args: str, mut o: Out, l: view Lines) -> Option<Error> {
+        if kind == 1 { o.raw("<u>part $args</u>"); return .None }
+        provide { Streams.Of(l, .None) } { asked_for(mut o, std.num.parse_u64(args) ?? 0) }
+    }
+    fn live(kind: u64, _args: str, _req: Option<http.Request>, mut o: Out, l: view Lines, run: RunId) -> Option<Error> { provide { Streams.Of(l, .Some(run)) } { body_of(kind, mut o) } }
+    fn has_live() -> bool { true }
+    fn is_many() -> bool { Stacks.is_many() }
+    fn on_stack(stack: u64, who: u64, job: () -> ()) -> u64 { Stacks.run(stack, who, job) }
+    fn nap(l: view Lines, id: RunId, until: Option<u64>) { l.nap(id, until) }
+    fn fallback(_kind: u64, move error: Error, mut o: Out, _l: view Lines) -> Option<Error> {
+        if error.status.code != 500 { return .Some(error) }
+        o.raw("<b>caught</b>")
+        .None
+    }
+    fn file(_name: str) -> Option<File> { .None }
+}
+
+/// Runs `body` with `n` live threads and one for what is in a `suspense`.
+@inline
+priv fn with_threads(n: u64, body: (view Lines) -> () fails E) needs { Pages, std.sys.Stdio, std.tasks.Tasks } fails E {
+    let l = new_lines(n, n, 1, false, .None)
+    defer release_lines(move l)
+    scope {
+        let open = fork { live_threads(l) }
+        let parts = fork { region_workers(l, 1) }
+        defer {
+            l.close()
+            std.tasks.Task.join_ok(move open)
+            std.tasks.Task.join_ok(move parts)
+        }
+        body(l)?
+    }
+}
+priv fn rest_a_little() { let bell = std.sync.Channel.new<()>(1); let _ = hear(bell, .Some(std.sync.wait_clock_ns() + 1_000_000)); std.sync.Channel.release(move bell) }
+/// Everything that is still sent of a response, or of its next `parts`.
+priv fn rest_of(l: Lines, flight: Reply, parts: u64 = 0) -> str {
+    let all = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    for _i in 0..3000 {
+        let was = all.len()
+        let step = l.pull(flight, mut all)
+        if all.len() > was { seen += 1 }
+        if !(step is .Wait) || (parts > 0 && seen == parts) { break }
+        rest_a_little()
+    }
+    all.to_str() ?? "?"
+}
+/// Asks for a page: its status, what it has at once, and the response it's sent in.
+priv fn visit_live(l: view Lines, path: str, frames: bool = false) -> (u16, str, Reply) needs { Pages, std.sys.Stdio } {
+    let t = table()
+    let flight = Reply { connection: 1, request: std.sync.next_unique_id() }
+    let headers = if frames { "Host: here\r\nAccept: application/x-ndjson\r\n" } else { "Host: here\r\n" }
+    let req = match request_for(t, headers, "GET", path, [], "") { .Ok(r) => r, .Err(status) => return (status, "", flight) }
+    match answer(http.RequestMeta { route_id: req.route_id, match_status: 200 }, req, t, l, Way { flight }) {
+        .Reply(r) => (r.status, std.text.from_utf8_slice(r.body.as_bytes()) ?? "?", flight)
+        .Pull { head, .. } => (head.status, rest_of(l, flight, 1), flight)
+        _ => (0, "", flight)
+    }
+}
+/// The page with the region's name taken out, as that is a number.
+priv fn unnamed_regions(html: str) -> str {
+    let out = html.clone()
+    for mark in ["region::start(", "region::end(", "data-topcoat-swap=\"", "topcoat.swap(\"", "\"region\":\""] {
+        let at: u64 = 0
+        while (try out.find_from(mark, at)) is .Ok(from) {
+            at = from + mark.len()
+            if out.len() >= at + 16 && !out[at..at + 1].starts_with("$") { out = "${out[0..at]}${out[at + 16..out.len()]}" }
+        }
+    }
+    out.replace(SWAP_SCRIPT, "SCRIPT")
+}
+priv fn swapped(html: str) -> str { "<template data-topcoat-swap=\"\">$html</template><script>topcoat.swap(\"\")</script>" }
+priv fn in_region(html: str) -> str { "<main><!--::topcoat::region::start()-->$html<!--::topcoat::region::end()--></main>" }
+/// Are all of `n` threads free again within a second or so?
+/// Has everything that was open ended?
+priv fn all_over(l: Lines) -> bool {
+    for _i in 0..1000 {
+        if l.board.with({ mut b => b.count == 0 && b.free.len() == b.runs.len() }) { return true }
+        rest_a_little()
+    }
+    false
+}
+
+test "a live region that shows one thing is plain content" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Stacks.Threads, Living } {
+        with_threads(2) { l =>
+            let (status, html, _f) = visit_live(l, "/live/1")
+            assert status == 200 && html == "<main><p>loaded</p></main>"
+            assert all_over(l)
+        }
+    }
+}
+test "a live region replaces what it shows, in order" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Stacks.Threads, Living } {
+        with_threads(2) { l =>
+            let (_s, html, flight) = visit_live(l, "/live/2")
+            assert unnamed_regions(html) == in_region("<p>first</p>")
+            assert unnamed_regions(rest_of(l, flight)) == "SCRIPT${swapped("<p>second</p>")}"
+            let (_t, _first, four) = visit_live(l, "/live/3")
+            assert unnamed_regions(rest_of(l, four)) == "SCRIPT${swapped("<i>2</i>")}${swapped("<i>3</i>")}${swapped("<i>4</i>")}"
+            let (_u, framed, to_script) = visit_live(l, "/live/2", true)
+            assert framed.starts_with("{\"t\":\"snapshot\",\"html\":\"<main>")
+            assert unnamed_regions(rest_of(l, to_script)) == "{\"t\":\"swap\",\"region\":\"\",\"html\":\"<p>second</p>\"}\n"
+            assert all_over(l)
+        }
+    }
+}
+test "a live region that fails first fails the page, and later keeps what it showed" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Stacks.Threads, Living } {
+        with_threads(2) { l =>
+            assert visit_live(l, "/live/4").0 == 404
+            assert visit_live(l, "/live/6").0 == 500
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("a `live!` ended without an `emit!`")
+            let (status, html, flight) = visit_live(l, "/live/5")
+            assert status == 200 && html.contains("<p>first</p>")
+            assert rest_of(l, flight) == ""
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("too late")
+            // Or its page leaves for elsewhere.
+            // It can go out together with the page itself.
+            let (_s, page, leaving) = visit_live(l, "/live/10")
+            assert "$page${rest_of(l, leaving)}".ends_with("</main><script>window.location.replace(\"/elsewhere\")</script>")
+            assert all_over(l)
+        }
+    }
+}
+test "a boundary around a live region shows its fallback, however late" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Stacks.Threads, Living } {
+        with_threads(2) { l =>
+            assert visit_live(l, "/guarded/4").1 == "<b>caught not found</b>"
+            let (_s, html, flight) = visit_live(l, "/guarded/5")
+            assert html.contains("<p>first</p>")
+            assert unnamed_regions("$html${rest_of(l, flight)}").ends_with("SCRIPT${swapped("<b>caught</b>")}")
+            assert all_over(l)
+        }
+    }
+}
+test "a live region ends with the emission or the visitor it was for" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Stacks.Threads, Living } {
+        with_threads(3) { l =>
+            let (_s, html, flight) = visit_live(l, "/live/7")
+            assert html.contains("<p>on</p>") && l.board.with({ mut b => b.count }) > 0
+            l.forget(flight)
+            assert all_over(l)
+            // The one in the first emission would go on for 20 seconds.
+            let (_t, _h, nested) = visit_live(l, "/live/8")
+            let more = unnamed_regions(rest_of(l, nested))
+            assert more.contains("<b>1</b>") && more.contains(swapped("<p>second</p>"))
+            assert all_over(l)
+        }
+    }
+}
+test "live regions and suspense go into each other" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Stacks.Threads, Living } {
+        with_threads(2) { l =>
+            let (_s, html, flight) = visit_live(l, "/late/2")
+            assert html.contains("wait")
+            let more = unnamed_regions(rest_of(l, flight))
+            assert more.contains("<p>first</p>") && more.ends_with(swapped("<p>second</p>"))
+            let (_t, _h, inside) = visit_live(l, "/live/9")
+            let parts = rest_of(l, inside)
+            assert parts.contains("<u>part 1</u>")
+            assert all_over(l)
+        }
+    }
+}
+test "when every live thread is taken the answer is 503" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, Stacks.Threads, Living } {
+        with_threads(1) { l =>
+            let (_s, _h, flight) = visit_live(l, "/live/7")
+            assert visit_live(l, "/live/1").0 == 503
+            l.forget(flight)
+            assert all_over(l)
+            assert visit_live(l, "/live/1").0 == 200
+            // A page that isn't sent after all lets go of what it had started.
+            assert visit_live(l, "/twice/7").0 == 503
+            assert all_over(l)
+        }
+    }
+}
+test "without live threads a page has the first emission" {
+    provide { std.sys.Stdio.Capture, Stacks.Threads, Living } {
+        let res = ask(http.TestReq.get("/live/3"))
+        assert res.status == 200 && res.body_text()? == "<main><i>1</i></main>"
+    }
+}
+
+test "a live thread ends with the server, also when what it did last used up the bell" {
+    let l = new_lines(1, 1, 1, false, .None)
+    defer release_lines(move l)
+    l.close()
+    let _ = hear(l.calls[0], .None)
+    provide { std.sys.Stdio.Capture, Stacks.Threads, Living } { live_thread(l, 0) }
+    assert l.is_closed()
+}

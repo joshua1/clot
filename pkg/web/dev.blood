@@ -1,0 +1,57 @@
+namespace clotweb
+
+// What an app does when `clot dev` runs it: its pages load a script that brings them up to date after a
+// rebuild, and it says when it's ready. `CLOT_DEV_URL` is where the dev server listens.
+
+/// `dev.script()`: brings the page up to date when `clot dev` has rebuilt the app. What is typed in and the
+/// signals keep their values, as far as the page still has them. A small label shows a rebuild and what went
+/// wrong; `dev.script(status_indicator: false)` hides it. Without `clot dev` this writes nothing.
+pub fn dev_script(mut o: Out, status_indicator: bool) {
+    if o.dev.is_empty() { return }
+    let src = "${o.dev}/dev.js"
+    o.raw("<script")
+    o.open_tag()
+    Attr.attr(src, mut o, " src=\"")
+    o.raw(if status_indicator { "></script>" } else { " data-status-indicator=\"false\"></script>" })
+}
+
+/// Where to listen. `HOST` and `PORT` go before what the app says, so a program that is built can run anywhere.
+priv fn listen_at(options: Options) -> (u32, u16) needs { std.sys.Env, std.sys.Stdio } {
+    let (addr, port) = (if options.public { http.ANY_ADDR } else { http.LOOPBACK }, options.port)
+    if std.sys.Env.var("HOST") is .Some(host) {
+        if host_named(host) is .Some(a) { addr = a } else { std.sys.Stdio.eprintln("clot: HOST is $host, which isn't an IPv4 address, so I leave it out") }
+    }
+    if std.sys.Env.var("PORT") is .Some(said) {
+        if port_named(said) is .Some(p) { port = p } else { std.sys.Stdio.eprintln("clot: PORT is $said, which isn't a port, so I leave it out") }
+    }
+    (addr, port)
+}
+priv fn host_named(host: str) -> Option<u32> {
+    if host == "localhost" || host == "::1" { return .Some(http.LOOPBACK) }
+    if host == "::" { return .Some(http.ANY_ADDR) }
+    match try std.sys.Ipv4Addr.parse(host) { .Ok(a) => .Some(a.bits()), .Err(_) => .None }
+}
+priv fn port_named(said: str) -> Option<u16> {
+    let n: Option<u64> = try std.num.parse_u64(said)
+    if n is .Some(p) && p <= 65_535 { .Some(p.to_u16()) } else { .None }
+}
+
+/// Tells the dev server that the app takes requests now.
+priv fn tell_ready(dev: str, addr: u32, port: u16) needs { std.sys.Net, std.sys.Stdio } {
+    let parts = dev.split(":")
+    if port_named(parts[parts.len() - 1]) is .Some(at) {
+        let here = "${std.sys.Ipv4Addr.from_bits(addr).text()}:$port"
+        let told = try say_ready(at, here)
+        if told.is_ok() { return }
+    }
+    std.sys.Stdio.eprintln("clot: I can't reach the dev server at $dev")
+}
+priv fn say_ready(at: u16, here: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.sys.Net.connect(std.sys.SocketAddr.localhost(at), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move wire)
+    std.sys.Net.send(wire, "GET /ready/$here HTTP/1.1\r\nHost: clot\r\nConnection: close\r\n\r\n")?
+    // Closing with something unread in the way could cost the other side what was sent.
+    std.sys.Net.shutdown_write(wire)?
+    let rest = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(wire, mut rest, 1024)? > 0 {}
+}

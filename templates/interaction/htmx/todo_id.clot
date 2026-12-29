@@ -1,0 +1,18 @@
+namespace NAME.todos.one
+
+//? module
+// The address of one todo: `/todos/{todo_id}`.
+module_param!(todo_id)
+
+//? end
+PATCH_TODO
+fn toggle(todo_id: i64) -> ViewNEEDS {
+    LIST.toggle(todo_id)FAIL
+    view! { NAME.todos.todo_list() }
+}
+
+DELETE_TODO
+fn delete(todo_id: i64) -> ViewNEEDS {
+    LIST.remove(todo_id)FAIL
+    view! { NAME.todos.todo_list() }
+}

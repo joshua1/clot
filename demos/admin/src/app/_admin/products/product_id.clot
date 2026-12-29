@@ -1,0 +1,200 @@
+namespace admin.shell.products.id
+
+module_param!(product_id)
+
+/// A form that wasn't saved, to show again.
+@derive(std.Json)
+struct Rejected {
+    form: admin.ProductForm,
+    errors: admin.ProductErrors,
+}
+
+/// The product of this page. The title, the breadcrumb and the page share it.
+#[memoize]
+fn product(id: u64) -> admin.Product needs { sql.Db, Memo } fails { Error, sql.Error } { admin.Product.find(id)? ?? fail not_found() }
+
+#[page(with({
+    // Whoever isn't signed in doesn't learn which products there are.
+    let _ = admin.require_user()?
+    admin.shell.Crumb { label: product(product_id)?.name }
+}))]
+pub fn page(#[path_param(error = not_found)] product_id: u64) -> View needs { Context<Option<Rejected>>, l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let user = admin.require_user()?
+    let product = product(product_id)?
+    let can_edit = user.role.can_edit()
+
+    let rejected = try_context<Rejected>()
+    let form = admin.ProductForm.of(product)
+    form.price = admin.common.money_input(product.price).resolve()
+    let errors = admin.ProductErrors {}
+    if rejected is .Some(r) {
+        form = r.form.clone()
+        errors = r.errors
+    }
+    let form_id = element_id()
+
+    view! {
+        if rejected.is_some() {
+            (StatusCode.UNPROCESSABLE_ENTITY)
+        }
+
+        <header class="flex flex-col gap-1">
+            <div class="flex items-center gap-3">
+                <h1 class="text-2xl font-semibold tracking-tight">(product.name)</h1>
+                products.stock_badge(level: product.stock_level())
+            </div>
+            <p class="font-mono text-sm text-muted-foreground">(product.sku)</p>
+        </header>
+
+        <div class="grid grid-cols-1 gap-6 lg:grid-cols-3 lg:items-start">
+            card(
+                attrs: attributes! { class="lg:col-span-2" },
+                card_header(
+                    card_title((t!(details)))
+                    card_description((t!(details.description)))
+                )
+                card_content(
+                    <form
+                        id=(form_id)
+                        method="post"
+                        action=(href!(save, product_id: product.id))
+                    >
+                        field_set(
+                            attrs: attributes! { disabled=(!can_edit) },
+                            field_group(
+                                product_field(
+                                    label: t!(field_name),
+                                    name: "name",
+                                    value: form.name,
+                                    error: error_message(errors.name)
+                                )
+                                product_field(
+                                    label: t!(field_sku),
+                                    name: "sku",
+                                    value: form.sku,
+                                    error: error_message(errors.sku),
+                                    attrs: attributes! { class="font-mono uppercase" }
+                                )
+                                <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
+                                    product_field(
+                                        label: t!(field_price),
+                                        name: "price",
+                                        value: form.price,
+                                        error: error_message(errors.price),
+                                        attrs: attributes! { inputmode="decimal" }
+                                    )
+                                    product_field(
+                                        label: t!(field_stock),
+                                        name: "stock",
+                                        value: form.stock,
+                                        error: error_message(errors.stock),
+                                        attrs: attributes! { inputmode="numeric" }
+                                    )
+                                </div>
+                            )
+                        )
+                    </form>
+                )
+            )
+
+            card(
+                card_header(
+                    if can_edit {
+                        card_title((t!(save)))
+                        card_description((t!(save.description)))
+                    } else {
+                        card_title((t!(view_only)))
+                        card_description((t!(view_only.description)))
+                    }
+                )
+                if can_edit {
+                    card_footer(
+                        attrs: attributes! { class="flex-col gap-3" },
+                        button(
+                            attrs: attributes! {
+                                type="submit"
+                                form=(form_id)
+                                class="w-full"
+                            },
+                            (t!(save))
+                        )
+                        link(
+                            href: href!(products.page),
+                            attrs: attributes! {
+                                class=(class!(
+                                    admin.ui.button_variants(admin.ui.ButtonVariant.Outline, admin.ui.ButtonSize.Md),
+                                    "w-full",
+                                ))
+                            },
+                            (t!(cancel))
+                        )
+                    )
+                }
+            )
+        </div>
+    }
+}
+
+/// Renders a labeled field with an optional error. Extra `attrs` go on the input.
+#[component]
+fn product_field(
+    label: str,
+    name: str,
+    value: str,
+    error: Option<str>,
+    #[default] attrs: Attributes,
+) -> View {
+    let input_id = element_id()
+    let error_id = element_id()
+    let invalid = error.is_some()
+
+    view! {
+        field(
+            field_label(attrs: attributes! { for=(input_id) }, (label))
+            input(
+                attrs: attributes! {
+                    id=(input_id)
+                    name=(name)
+                    value=(value)
+                    autocomplete="off"
+                    aria-invalid=(then_some(invalid, "true"))
+                    aria-describedby=(then_some(invalid, error_id))
+                    (attrs)
+                }
+            )
+            if error is .Some(error) {
+                field_error(attrs: attributes! { id=(error_id) }, (error))
+            }
+        )
+    }
+}
+
+fn error_message(error: Option<admin.ProductError>) -> Option<str> needs { l10n.Here } {
+    let error = error ?? return .None
+    .Some(match error {
+        .NameMissing => t!(error_name_missing),
+        .NameTooLong { max } => t!(error_name_too_long, max: max),
+        .SkuMissing => t!(error_sku_missing),
+        .SkuInvalid => t!(error_sku_invalid),
+        .SkuTooLong { max } => t!(error_sku_too_long, max: max),
+        .SkuTaken => t!(error_sku_taken),
+        .PriceMissing => t!(error_price_missing),
+        .PriceNotPositive => t!(error_price_not_positive),
+        .PriceInvalid => t!(error_price_invalid),
+        .StockMissing => t!(error_stock_missing),
+        .StockInvalid => t!(error_stock_invalid),
+    })
+}
+
+#[route(POST)]
+pub fn save(#[path_param(error = not_found)] product_id: u64, Form(form): Form<admin.ProductForm>) needs { Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let _ = admin.require_editor()?
+
+    let product = admin.Product.find(product_id)? ?? fail not_found()
+    if product.edit(form)? is .Some(errors) {
+        // Show the page again, as if it was asked for, with what was typed and what is wrong with it.
+        fail rewrite(href!(page, product_id: product_id)).method(.Get).with(Rejected { form, errors })
+    }
+
+    fail see_other(href!(products.page))
+}

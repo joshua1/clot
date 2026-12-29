@@ -1,0 +1,46 @@
+namespace htmxdemo
+
+module_router!()
+
+#[layout]
+fn root(req: Request, slot: Slot) -> View {
+    view! {
+        if htmx.hx_request(req) {
+            // htmx requests only need the page fragment, not the document.
+            (slot)
+        } else {
+            <!DOCTYPE html>
+            <html>
+                <head>
+                    <script
+                        src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.10/dist/htmx.min.js"
+                    ></script>
+
+                    dev.script()
+                </head>
+
+                // Boost links and forms so htmx can handle navigation.
+                <body hx-boost="true">(slot)</body>
+            </html>
+        }
+    }
+}
+
+#[page]
+fn home() -> View {
+    view! {
+        <h1>
+            "Count: "
+            <span id="count">"0"</span>
+        </h1>
+
+        // Swaps the returned fragment into #count.
+        <button
+            hx-post=(href!(increment.increment))
+            hx-target="#count"
+            hx-swap="innerHTML"
+        >
+            "Increment"
+        </button>
+    }
+}

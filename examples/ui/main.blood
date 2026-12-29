@@ -1,0 +1,5 @@
+namespace uidemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, uidemo.clotapp.Live } { clotweb.start(4720)? }
+}

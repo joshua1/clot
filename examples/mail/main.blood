@@ -1,0 +1,8 @@
+namespace maildemo
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    // The file transport writes every mail as an `.eml` file instead of
+    // delivering it, so the example needs no mail server. A real application
+    // would use a `mail.SmtpTransport` here.
+    provide { std.sys.Host, std.tasks.PoolTasks, mail.FileTransport(maildemo.OUTBOX), maildemo.clotapp.Live } { clotweb.start(4940)? }
+}

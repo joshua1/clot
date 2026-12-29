@@ -1,0 +1,10 @@
+namespace modulesdemo.about
+
+// The file `about` adds `/about`.
+#[page]
+fn page() -> View {
+    view! {
+        <h1>"about"</h1>
+        <p>"src/app.rs (mod about) -> /about"</p>
+    }
+}

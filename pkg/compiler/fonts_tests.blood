@@ -1,0 +1,69 @@
+namespace clotc
+
+priv fn roboto() -> Family { Family { constant: "ROBOTO", id: "roboto", name: "Roboto", subsets: ["cyrillic", "latin", "latin-ext"], weights: [400, 700], styles: ["italic", "normal"], usual_subset: "latin", ranges: [("latin", "U+0000-FF,U+131"), ("latin-ext", "U+30??")] } }
+/// The page that `const X: Font = {font}` is in, and the stylesheet.
+priv fn font_of(font: str, extras: Extras) -> (str, str) {
+    match compile([Source { path: "app.clot", text: "namespace app\nconst X: Font = $font\n#[page(\"/\")]\nfn home() -> View { view! { font.link(font: X) (X.family()) } }\n" }], extras.clone()) {
+        .Ok(files) => {
+            let css = files[2].text
+            let from = css.find("str = \"") ?? 0
+            (files[0].text.clone(), css[from + 7..css.len() - 2].clone().replace("\\\"", "\""))
+        }
+        .Err(problems) => (problems[0].message.clone(), "")
+    }
+}
+
+test "a font by hand becomes a stylesheet" {
+    let (page, css) = font_of("font! {\n    \"Orbitron\",\n    @font-face {\n        src: url(\n            \"https://x.org/o.woff2\"\n        ) format(\"woff2\") tech(\"variations\"), local(\"Orbitron\");\n        font-weight: 100 900;\n        font-display: swap;\n    }\n    @font-face { src: local(\"O\\\"x\"); font-style: oblique 0deg 20deg; unicode-range: U+41-5a, U+30?? }\n}", Extras {})
+    // As Topcoat writes it.
+    assert css == "@font-face { font-family: \"Orbitron\"; src: url(\"https://x.org/o.woff2\") format(woff2) tech(variations), local(\"Orbitron\"); font-weight: 100 900; font-display: swap } @font-face { font-family: \"Orbitron\"; src: local(\"O\\\\\"x\"); font-style: oblique 0deg 20deg; unicode-range: U+0041-005A, U+3000-30FF }"
+    assert page.contains("const X: clotweb.Font = clotweb.Font { name: \"Orbitron\", href: \"/_clot/files/Orbitron-")
+    assert page.contains("<link rel=\\\"preload\\\" href=\\\"https://x.org/o.woff2\\\" as=\\\"font\\\" type=\\\"font/woff2\\\" crossorigin=\\\"true\\\">\" }")
+    assert page.contains("clotweb.font_link(mut clot_o, X, true)")
+}
+
+test "a font of Fontsource" {
+    let extras = Extras { families: [roboto()] }
+    let (page, css) = font_of("fontsource_font!(ROBOTO)", extras)
+    // Every weight and style, in the usual subset.
+    assert css.split("@font-face").len() == 5
+    assert css.starts_with("@font-face { font-family: \"Roboto\"; src: url(\"https://cdn.jsdelivr.net/fontsource/fonts/roboto@latest/latin-400-italic.woff2\") format(woff2); font-weight: 400; font-style: italic; font-display: swap; unicode-range: U+0000-00FF, U+0131 }")
+    assert page.contains("href: \"/_clot/files/Roboto-")
+    let (_p, css) = font_of("fontsource.fontsource_font!(\n    ROBOTO,\n    weight: 700,\n    style: Style.Normal,\n    subset: [Latin, LatinExt, Cyrillic],\n    display: Optional,\n)", extras)
+    assert css.split("@font-face").len() == 4 && css.contains("latin-ext-700-normal.woff2") && css.contains("unicode-range: U+3000-30FF") && css.contains("font-display: optional")
+    // Files the app serves itself.
+    let src = "const X: Font = fontsource_font!(ROBOTO, weight: 400, style: Normal, host: Asset)\n"
+    let w = wanted([Source { path: "app.clot", text: src.clone() }])
+    assert w.families == ["ROBOTO"] && w.assets.is_empty()
+    let w = wanted([Source { path: "app.clot", text: src.clone() }], [roboto()])
+    assert w.assets == [AssetAsk { path: "https://cdn.jsdelivr.net/fontsource/fonts/roboto@latest/latin-400-normal.woff2" }]
+    extras.assets.push(bring(w.assets[0], [0, 1])?)
+    match compile([Source { path: "app.clot", text: "namespace app\n$src#[page(\"/\")]\nfn home() -> View { view! { x } }\n" }], extras.clone()) {
+        .Ok(files) => { assert files[2].text.contains("url(\\\"/_clot/files/latin-400-normal-") && files[2].text.contains("\"AAE=\"") }
+        .Err(_p) => { assert false }
+    }
+}
+
+test "a list of faces" {
+    let extras = Extras { families: [roboto()] }
+    let (_p, css) = font_of("font!(\"Roboto\", vec![font_face! { font-family: \"Roboto\"; src: local(\"R\") }, fontsource_font_face!(ROBOTO, weight: 400, style: Normal)])", extras)
+    assert css.starts_with("@font-face { font-family: \"Roboto\"; src: local(\"R\") } @font-face { font-family: \"Roboto\"; src: url(")
+    let (page, _c) = font_of("font!(\"Inter\", [fontsource_font_face!(ROBOTO, weight: 400, style: Normal)])", extras)
+    assert page.contains("this face is of `Roboto`")
+}
+
+test "what a font can't be" {
+    let extras = Extras { families: [roboto()], missing: [("family ROBOTTO", "Did you mean `ROBOTO`?")] }
+    let cases = [
+        ("fontsource_font!(ROBOTTO)", "Did you mean"), ("fontsource_font!(ROBOTO, weight: 450)", "doesn't come in weight 450. There are 400, 700"),
+        ("fontsource_font!(ROBOTO, weight: [])", "needs a value"), ("fontsource_font!(ROBOTO, subset: Greek)", "There are `Cyrillic`, `Latin`, `LatinExt`"),
+        ("fontsource_font!(ROBOTO, wait: 1)", "I expected `weight:`"), ("fontsource_font!(ROBOTO, host: Asset, host: Asset)", "twice"),
+        ("fontsource_font!(ROBOTO, display: Later)", "`display` is"), ("font! { \"A\", @font-face { font-weight: 400 } }", "needs a `src:`"),
+        ("font! { \"A\", @font-face { src: local(\"A\"); font-weight: 1000 } }", "from 100 to 900"), ("font! { \"A\", @font-face { src: local(\"A\"); font-weight: 700 400 } }", "can't be below"),
+        ("font! { \"A\", @font-face { src: local(\"A\"); font-stretch: condensed } }", "I expected `font-family`"), ("font! { \"A\", @font-face { font-family: \"B\"; src: local(\"A\") } }", "has the family already"),
+        ("font! { \"A\", @font-face { src: url(FILE) } }", "`url` takes text"), ("font! { \"A\", @font-face { src: url(\"a\") format(\"zip\") } }", "isn't a font format"),
+        ("font! { \"A\", @font-face { src: local(\"A\"); font-style: slanted } }", "a `font-style` is"), ("font! { \"A\", @font-face { src: local(\"A\"); unicode-range: U+5A-41 } }", "isn't a range"),
+        ("font_face! { font-family: \"A\"; src: local(\"A\") }", "goes in the list of a `font!`"),
+    ]
+    for (font, why) in cases { let (page, _c) = font_of(font, extras); assert page.contains(why) }
+}

@@ -1,0 +1,100 @@
+namespace runtimedemo
+
+#[page("/shard")]
+fn shard_page() -> View needs { std.sys.Clock } {
+    view! { search() }
+}
+
+#[component]
+fn search() -> View needs { std.sys.Clock } {
+    let query = signal("")
+
+    view! {
+        <div>
+            // The input shows the signal, and every keystroke writes back
+            // into it. Both happen in the browser.
+            <input :value=$(query.get()) @input=$(|e: Event| query.set(e.target.value))>
+
+            // The shard renders again on the server whenever `query` changes.
+            search_results(query: $(query.get()))
+        </div>
+    }
+}
+
+#[shard]
+fn search_results(query: str) -> View needs { std.sys.Clock } {
+    // State the shard keeps for itself. Its current value travels with every
+    // re-render request, so it survives the re-renders `query` triggers
+    // instead of starting over at five.
+    let limit = signal(5u64)
+
+    // Reading the limit on the server makes the shard depend on it. When the
+    // button below changes it in the browser, only the shard renders again,
+    // not the page around it.
+    let results = search_fruit(query)
+    // The limit comes from the client, so a real application would validate
+    // it. Clamping it keeps a bogus value from becoming a huge count.
+    let shown = std.num.min(limit.get(), 100)
+
+    view! {
+        <div>
+            <b>"results:"</b>
+
+            for i in 0..std.num.min(shown, results.len()) {
+                <div>(results[i])</div>
+            }
+
+            if results.len() > shown {
+                <button @click=$(|_e| limit.set(limit.get() + 5))>"show more"</button>
+            }
+        </div>
+    }
+}
+
+// Search a fixed list in place of a database.
+fn search_fruit(query: str) -> Vec<str> needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(100))
+
+    let needle = std.text.lower(query)
+    let found: Vec<str> = []
+    for fruit in FRUIT { if fruit.contains(needle) { found.push(fruit.clone()) } }
+    found
+}
+
+const FRUIT: [str; 35] = [
+    "apple",
+    "apricot",
+    "banana",
+    "blackberry",
+    "blueberry",
+    "cherry",
+    "coconut",
+    "cranberry",
+    "date",
+    "dragonfruit",
+    "elderberry",
+    "fig",
+    "grape",
+    "grapefruit",
+    "guava",
+    "honeydew",
+    "kiwi",
+    "lemon",
+    "lime",
+    "lychee",
+    "mango",
+    "nectarine",
+    "orange",
+    "papaya",
+    "passionfruit",
+    "peach",
+    "pear",
+    "persimmon",
+    "pineapple",
+    "plum",
+    "pomegranate",
+    "raspberry",
+    "strawberry",
+    "tangerine",
+    "watermelon",
+]

@@ -1,0 +1,99 @@
+namespace harbor
+
+// Money, counts, ratings and dates as the storefront shows them. Texts this short are kept inside a `str`,
+// so none of this asks for memory.
+
+/// An amount of money in cents, shown like `$1,234.50`.
+@derive(Copy, Eq)
+pub struct Money { pub cents: u64 }
+impl Show for Money {
+    fn show(m: Money, mut out: str) {
+        out.push("$$")
+        push_grouped(mut out, m.cents / 100)
+        out.push(".")
+        push_two(mut out, m.cents % 100)
+    }
+}
+
+/// A whole number with thousands separators, like `1,204`.
+@derive(Copy, Eq)
+pub struct Count { pub of: u64 }
+impl Show for Count { fn show(c: Count, mut out: str) { push_grouped(mut out, c.of) } }
+
+/// A rating with one decimal, like `4.0`.
+@derive(Copy, Eq)
+pub struct Rating { pub tenths: u32 }
+impl Show for Rating { fn show(r: Rating, mut out: str) { out.push("${r.tenths / 10}.${r.tenths % 10}") } }
+
+fn push_grouped(mut out: str, n: u64) {
+    if n < 1000 { std.text.push_u64(mut out, n); return }
+    push_grouped(mut out, n / 1000)
+    out.push(",")
+    let last = n % 1000
+    if last < 100 { out.push("0") }
+    push_two(mut out, last)
+}
+/// With a zero in front when it has one digit.
+fn push_two(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    std.text.push_u64(mut out, n)
+}
+
+/// A date, written `2026-03-04` in JSON.
+@derive(Copy, Eq, Ord)
+pub struct Day { pub date: std.time.Date }
+/// As `Mar 4, 2026`.
+pub fn Day.short(d: Day) -> str { short_date(d.date) }
+pub fn Day.iso(d: Day) -> str { std.time.format_date(d.date) }
+
+/// A UTC timestamp, written `2026-03-04T14:05:00Z` in JSON.
+@derive(Copy, Eq, Ord)
+pub struct Moment { pub at: std.time.DateTime }
+/// As `Mar 4, 2026 14:05`.
+pub fn Moment.short(m: Moment) -> str { let out = short_date(m.at.date); std.time.push_civil(mut out, m.at, " %H:%M"); out }
+/// As `2026-03-04T14:05Z`.
+pub fn Moment.iso(m: Moment) -> str { std.time.format_civil(m.at, "%Y-%m-%dT%H:%MZ") }
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+fn short_date(d: std.time.Date) -> str { "${MONTHS[d.month.to_u64() - 1]} ${d.day.to_u64()}, ${d.year}" }
+
+impl std.Json for Day {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.iso(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { day_in(at, std.Json.from_json(bytes, mut at)?)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { day_in(at, std.Json.from_json(bytes, mut at)?)? }
+    fn absent() -> Self fails { std.json.Bad } { day_in(0, std.Json.absent()?)? }
+}
+fn day_in(at: u64, text: str) -> Day fails { std.json.Bad } {
+    Day { date: std.time.parse_date(text) catch { _ => fail std.json.Bad { at, field: .None, expected: "a date", found: .Str } } }
+}
+impl std.Json for Moment {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(std.time.format_datetime_utc(x.at), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { moment_in(at, std.Json.from_json(bytes, mut at)?)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { moment_in(at, std.Json.from_json(bytes, mut at)?)? }
+    fn absent() -> Self fails { std.json.Bad } { moment_in(0, std.Json.absent()?)? }
+}
+fn moment_in(at: u64, text: str) -> Moment fails { std.json.Bad } {
+    let time = std.time.parse_rfc3339(text) catch { _ => fail std.json.Bad { at, field: .None, expected: "a time", found: .Str } }
+    Moment { at: std.time.utc(time) }
+}
+
+// These go straight into a page.
+impl clotweb.Node for Money { fn put(v: Self, mut o: clotweb.Out) { o.raw("$v") } }
+impl clotweb.Node for Count { fn put(v: Self, mut o: clotweb.Out) { o.raw("$v") } }
+impl clotweb.Node for Rating { fn put(v: Self, mut o: clotweb.Out) { o.raw("$v") } }
+
+test "money groups thousands and pads cents" {
+    assert "${Money { cents: 5 }}" == "$$0.05"
+    assert "${Money { cents: 123_450 }}" == "$$1,234.50"
+    assert "${Money { cents: 100_000_000 }}" == "$$1,000,000.00"
+}
+test "a count pads its inner groups" {
+    assert "${Count { of: 999 }}" == "999" && "${Count { of: 1_004 }}" == "1,004" && "${Count { of: 12_000_070 }}" == "12,000,070"
+}
+test "a rating has one decimal" { assert "${Rating { tenths: 40 }}" == "4.0" && "${Rating { tenths: 47 }}" == "4.7" }
+test "dates drop leading zeros from days only" {
+    let m = moment_in(0, "2026-03-04T04:05:59Z")?
+    assert m.short() == "Mar 4, 2026 04:05" && m.iso() == "2026-03-04T04:05Z"
+    let d = day_in(0, "2026-03-04")?
+    assert d.short() == "Mar 4, 2026" && d.iso() == "2026-03-04"
+}

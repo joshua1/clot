@@ -1,0 +1,29 @@
+namespace websocketdemo
+
+module_router!()
+
+#[page]
+fn home() -> View {
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>
+                <title>"WebSocket echo"</title>
+                dev.script()
+            </head>
+            <body>
+                <h1>"WebSocket echo"</h1>
+
+                <form id="form">
+                    <input id="input" autocomplete="off" placeholder="Say something">
+                    <button>"Send"</button>
+                </form>
+
+                <ul id="log"></ul>
+
+                // Opens the connection and logs what is sent and received.
+                <script src=(asset!("./echo.js"))></script>
+            </body>
+        </html>
+    }
+}

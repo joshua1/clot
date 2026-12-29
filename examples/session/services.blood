@@ -1,0 +1,27 @@
+namespace sessiondemo
+
+pub struct User { pub name: str }
+
+/// Who is signed in, under the hash of their session's token.
+pub service Database {
+    fn create(session: clotweb.Session, user: User);
+    fn read(hash: clotweb.TokenHash) -> Option<User>;
+    fn delete(hash: clotweb.TokenHash);
+}
+
+/// A record of a session: whose it is, and until when.
+priv struct Record { priv user: User, priv expires_at: std.time.Timestamp }
+
+pub layer Database.InMemory: Database needs { std.sys.Clock } {
+    let sessions: std.sync.Mutex<Map<clotweb.TokenHash, Record>> = std.sync.Mutex.new(Map.new<clotweb.TokenHash, Record>())
+
+    fn create(session: clotweb.Session, user: User) {
+        sessions.with { mut all => all.insert(session.token_hash, Record { user: user.clone(), expires_at: session.expires_at }) }
+    }
+    // A session that is over counts for nothing.
+    fn read(hash: clotweb.TokenHash) -> Option<User> {
+        let now = std.sys.Clock.wall()
+        sessions.with { mut all => if all.lookup(hash) is .Some(r) && r.expires_at > now { .Some(r.user) } else { .None } }
+    }
+    fn delete(hash: clotweb.TokenHash) { sessions.with { mut all => let _ = all.remove(hash) } }
+}

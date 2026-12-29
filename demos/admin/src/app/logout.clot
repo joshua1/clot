@@ -1,0 +1,7 @@
+namespace admin.logout
+
+#[route(POST)]
+pub fn submit() needs { Sessions, sql.Db } fails { Error, sql.Error } {
+    admin.sign_out()?
+    fail see_other(href!(login.page))
+}

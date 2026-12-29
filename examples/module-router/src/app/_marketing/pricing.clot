@@ -1,0 +1,10 @@
+namespace modulesdemo.marketing.pricing
+
+// _marketing is left out of the address, so this page is /pricing.
+#[page]
+fn page() -> View {
+    view! {
+        <h1>"pricing"</h1>
+        <p>"src/app/_marketing/pricing.rs -> /pricing"</p>
+    }
+}

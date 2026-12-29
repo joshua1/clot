@@ -1,0 +1,26 @@
+id = "clot"
+name = "clot"
+language = "Blood"
+kind = "blood"
+rendering = "ssr"
+description = "clot on Blood's own HTTP server with compiled view! components, module routing, Tailwind, and Topcoat's browser runtime for the two interactive pieces."
+requires = ["blood"]
+version_command = "blood --version"
+# Everything the app serves is in the binary.
+artifacts = ["bin/harbor"]
+
+[build]
+# `clot build` compiles the views and runs Tailwind. Blood builds a package by its name, from
+# anywhere in the workspace.
+commands = [
+    "../../../bin/clot build --in .",
+    "mkdir -p bin && blood build harbor.main -o bin/harbor",
+]
+
+[run]
+command = "bin/harbor"
+env = {}
+ready_timeout_secs = 60
+
+[client]
+extra_assets = []

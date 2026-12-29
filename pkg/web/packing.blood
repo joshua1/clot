@@ -1,0 +1,70 @@
+namespace clotweb
+
+// Gzip for an answer that is sent in parts, such as a page with a `suspense`. Every part has to reach the browser at
+// once, and what comes later isn't known yet. Blood's encoder only makes whole streams. But for up to
+// `deflate.BLOCK` bytes such a stream is a single block, which says in its first bit that it's the last one. Without
+// that bit, and followed by an empty stored block, which ends on a whole byte, it's a part others can follow.
+// So all that is kept of an open answer is a checksum and a length.
+
+@derive(Copy)
+priv struct Packing { priv level: u8, priv begun: bool = false, priv crc: u32 = 0, priv size: u64 = 0 }
+
+/// Adds `data`, so that a browser can read all of it.
+priv fn pack_part(mut p: Packing, data: [u8], mut out: std.bytes.Bytes) {
+    if data.is_empty() { return }
+    pack_start(mut p, mut out)
+    let i: u64 = 0
+    while i < data.len() {
+        let to = std.num.min(i + std.compress.deflate.BLOCK, data.len())
+        pack_piece(data[i..to], p.level, mut out)
+        i = to
+    }
+    p.crc = std.hash.crc32_from(p.crc, data)
+    p.size += data.len()
+}
+/// Nothing comes after this.
+priv fn pack_end(mut p: Packing, mut out: std.bytes.Bytes) {
+    pack_start(mut p, mut out)
+    out.push_byte(1)
+    out.push_bytes(NO_BYTES)
+    out.push_u32_le(p.crc)
+    out.push_u32_le((p.size % 4294967296).to_u32())
+}
+priv fn pack_start(mut p: Packing, mut out: std.bytes.Bytes) {
+    if p.begun { return }
+    p.begun = true
+    out.push_bytes([31, 139, 8, 0, 0, 0, 0, 0, 0, 3])
+}
+
+/// The length of an empty stored block, twice: as it is, and with its bits turned round.
+priv const NO_BYTES: [u8; 4] = [0, 0, 255, 255]
+
+priv fn pack_piece(piece: [u8], level: u8, mut out: std.bytes.Bytes) {
+    let small = if piece.len() < 64 { [] } else { std.compress.deflate.deflate_level(piece, level) }
+    if small.is_empty() || small.len() >= piece.len() {
+        // A stored block starts on a whole byte and ends on one.
+        out.push_byte(0)
+        out.push_u16_le(piece.len().to_u16())
+        out.push_u16_le(65535 - piece.len().to_u16())
+        out.push_bytes(piece)
+        return
+    }
+    small[0] = small[0] & 254
+    // The three bits that start the empty block are zero, like those that fill up the last byte. When at least three
+    // were left there, the block has started already.
+    let started = small[small.len() - 1] < 32 && starts_there(small, piece.len())
+    out.push_bytes(small)
+    if !started { out.push_byte(0) }
+    out.push_bytes(NO_BYTES)
+}
+/// Does the last byte of `small` have room for the start of a block? Its zeros may also be the end of a code, so this
+/// reads it back: a length and its opposite only fit in one of the two places.
+priv fn starts_there(small: [u8], size: u64) -> bool {
+    let whole = std.bytes.Bytes.with_capacity(small.len() + 9)
+    whole.push_bytes(small)
+    whole.push_bytes(NO_BYTES)
+    whole.push_byte(1)
+    whole.push_bytes(NO_BYTES)
+    let back = std.compress.deflate.inflate_raw(whole.view_of(), size) ?? return false
+    back.len() == size
+}

@@ -1,0 +1,9 @@
+/// Topcoat's `context` example, and pages for members only.
+Package {
+    name: "contextdemo"
+    entry: "contextdemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

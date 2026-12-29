@@ -1,0 +1,9 @@
+/// Topcoat's `routerless` example: views made into text, without a server.
+Package {
+    name: "routerless"
+    entry: "routerless.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

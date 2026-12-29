@@ -1,0 +1,894 @@
+namespace clotc
+
+// Writing Blood. The output keeps the source's line numbers, so an error Blood reports in the
+// generated file is on the same line of the `.clot` file. Static HTML collects in `lit` and is
+// written as one constant when something dynamic follows.
+
+priv struct Gen {
+    priv p: u64
+    priv out: std.bytes.Bytes
+    /// The line the output has reached.
+    priv line: u64
+    priv lit: std.bytes.Bytes
+    /// The offset each source line starts at.
+    priv starts: Vec<u64>
+    priv names: Vec<Name>
+    /// The file, relative to `src`.
+    priv path: str
+    /// The stylesheets of the fonts it declares.
+    priv files: Vec<Asset>
+    /// Where the enum being copied ends. A variant may be called `Length`, like a type of clot's.
+    priv enum_end: u64
+    /// The function being compiled, for ids that stay the same between builds.
+    priv func: str
+    priv sites: u64
+    /// `clot_o`, the output to write to, is in scope.
+    priv has_out: bool
+    /// The attributes being compiled belong to a tag, not to `attributes! { }`.
+    priv in_tag: bool
+    /// The attributes written so far.
+    priv written: Written
+    /// Inside a `for` without a key, where nothing may keep state.
+    priv unkeyed: bool
+    /// Components used in `suspense`, by index into the app's list.
+    priv deferred: Vec<u64>
+    /// Signals the function reads itself, so what it writes depends on them.
+    priv reads: Vec<str>
+    /// The arguments of the shard call being compiled.
+    priv sent: Vec<SentArg>
+    priv known: Known
+    /// The blood-rpc constants the file's pages call.
+    priv rpc: Vec<str>
+    /// What the layer being compiled calls its `Next`.
+    priv next: str
+    /// Content the function was given that keeps its failure in the output.
+    priv guarded: Vec<str>
+    /// Names bound so far in the function, and those its code used since `watch` was set.
+    priv bound: Vec<str>
+    priv used: Vec<str>
+    priv watch: bool
+    /// Inside an `error_boundary`, where a `break` would leave it halfway.
+    priv sealed: bool
+    /// The fallbacks of the `error_boundary`s that something in a `suspense` can fail in, and the number of
+    /// the first. They are written out again after the file's own code.
+    priv fallbacks: Vec<Fallback>
+    priv first_fallback: u64
+    /// Inside the `with(...)` of a page or layout.
+    priv in_meta: bool
+    /// In the code of a `live!`, how many of those the function has so far, and how many `emit!`s.
+    priv live: bool
+    priv lives: u64
+    priv emits: u64
+    /// Among the function's own output, where a `live!` can go: not in a loop, a condition or the content of a
+    /// component. `inside` says the last, and `view_end` where the `view!` ends.
+    priv flat: bool
+    priv inside: bool
+    priv view_end: u64
+    /// What is written now comes after a `live!`, whose block is still open.
+    priv rest: bool
+    /// The `t!`s so far.
+    priv calls: Vec<Call>
+    /// Where the function ends that gives a `Class`, and whether the `class!` being read is a result of it. Elsewhere
+    /// one of only literals is a plain `str`, which a `const` can hold.
+    priv class_to: u64
+    priv whole_class: bool
+    /// Where the layers of a `provide { }` start.
+    priv layers: Vec<u64>
+}
+
+/// A fallback as a function of its own, for what fails after the page is sent.
+priv struct Fallback { priv sig: Sig, priv text: str }
+
+/// An argument of a shard: `before` runs first, and `js` writes the JavaScript that gives the
+/// argument again in the browser.
+priv struct SentArg { priv name: str, priv before: str, priv js: str }
+
+/// The attributes of one tag, or of one `attributes! { }`. A name is only written once, and the
+/// last value wins, so a caller's attributes replace the component's own.
+priv struct Written {
+    /// Names that may have been written by now, on any path.
+    priv names: Vec<str> = []
+    /// What the list being compiled spells out, where a repeat is a mistake.
+    priv here: Vec<str> = []
+    /// Names only known while rendering came before.
+    priv any: bool = false
+}
+
+priv fn new_gen(b: [u8], known: Known) -> Gen {
+    let starts: Vec<u64> = [0]
+    for i in 0..b.len() { if b[i] == '\n' { starts.push(i + 1) } }
+    Gen {
+        p: 0, out: std.bytes.Bytes.with_capacity(b.len() * 2), line: 1, lit: std.bytes.Bytes.new(), starts, names: [], path: "", files: [], enum_end: 0, func: "",
+        sites: 0, has_out: false, in_tag: false, written: Written {}, unkeyed: false, deferred: [], reads: [], sent: [], known: Known { space: namespace_of(b), ..known.clone() }, rpc: [],
+        class_to: 0, whole_class: false, next: "", guarded: [], bound: [], used: [], watch: false, sealed: false, fallbacks: [], first_fallback: 0, in_meta: false,
+        live: false, lives: 0, emits: 0, flat: false, inside: false, view_end: 0, rest: false, calls: [], layers: [],
+    }
+}
+
+/// Notes the layers in the braces at `open`.
+priv fn provided_at(mut g: Gen, b: [u8], open: u64) fails { Bad } {
+    if at(b, open) != '{' { return }
+    let end = skip_group(b, open)? - 1
+    let i = skip_blank(b, open + 1)
+    while i < end {
+        g.layers.push(i)
+        while i < end && b[i] != ',' { i = if b[i] == '(' || b[i] == '[' || b[i] == '{' { skip_group(b, i)? } else { skip_token(b, i)? } }
+        i = skip_blank(b, i + 1)
+    }
+}
+
+/// Compiles the `$$(...)` whose content starts at `from`.
+priv fn expression(mut g: Gen, b: [u8], from: u64, sink: str = "") -> Runtime fails { Bad } {
+    let r = runtime(b, from, g.names, g.known, sink)?
+    if g.watch { use_words(mut g, b, from, r.end) }
+    for name in r.rpc { if !g.rpc.contains(name) { g.rpc.push(name.clone()) } }
+    r
+}
+
+/// Around statements that show a value, for one that is [[Runtime.noted]].
+priv fn note_from(mut g: Gen, r: Runtime) { if r.noted { say(mut g, "{ let clot_f = false; ") } }
+priv fn note_to(mut g: Gen, r: Runtime) { if r.noted { say(mut g, "if clot_f { clot_o.broke(clotweb.beyond()) } }; ") } }
+
+/// The line `at` is on, counted from 1.
+priv fn line_of(starts: Vec<u64>, at: u64) -> u64 {
+    let (lo, hi) = (0u64, starts.len())
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo + 1
+}
+
+/// Static HTML, already escaped.
+@inline
+priv fn html(mut g: Gen, s: str) { g.lit.push_str(s) }
+
+priv fn flush(mut g: Gen) {
+    if g.lit.is_empty() { return }
+    let s = std.mem.replace(mut g.lit, std.bytes.Bytes.new()).into_str_lossy()
+    g.out.push_str("clot_o.raw(")
+    push_quoted(mut g.out, s)
+    g.out.push_str("); ")
+}
+
+/// Generated Blood. It must not hold a line break.
+priv fn say(mut g: Gen, s: str) { flush(mut g); g.out.push_str(s) }
+
+/// Moves the output down to the line of `at`. Waiting HTML stays waiting, so a line break in the
+/// source doesn't split a write: only code needs to be on its own line.
+priv fn sync(mut g: Gen, at: u64) {
+    let want = line_of(g.starts, at)
+    while g.line < want { g.out.push_byte('\n'); g.line += 1 }
+}
+
+/// Copies source up to `to` as it is.
+priv fn copy(mut g: Gen, b: [u8], to: u64) {
+    flush(mut g)
+    let part = b[g.p..to]
+    for c in part { if c == '\n' { g.line += 1 } }
+    g.out.push_bytes(part)
+    g.p = to
+}
+
+/// Runs `f` with its own output and returns what it wrote.
+priv fn aside(mut g: Gen, f: (mut Gen) -> bool fails E) -> (str, bool) fails E {
+    flush(mut g)
+    let kept = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    let flat = std.mem.replace(mut g.flat, false)
+    let inside = std.mem.replace(mut g.inside, true)
+    let can_fail = f(mut g)?
+    flush(mut g)
+    g.flat = flat
+    g.inside = inside
+    let made = std.mem.replace(mut g.out, move kept)
+    (made.into_str_lossy(), can_fail)
+}
+
+/// An id for this place in the source.
+priv fn site(mut g: Gen) -> str {
+    g.sites += 1
+    "${hash_of("${g.func}:${g.sites}")}"
+}
+priv fn hash_of(text: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let raw: [u8] = text
+    for c in raw { h = mix(h, c) }
+    h
+}
+priv fn hash_text(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(hash_of(text), 16, .Lower)
+    b.into_str_lossy()
+}
+@overflow(wrap)
+priv fn mix(h: u64, c: u8) -> u64 { (h ^ c.to_u64()) * 1099511628211 }
+
+priv fn stateful_here(g: Gen, at: u64) fails { Bad } {
+    if g.unkeyed {
+        fail Bad { at, message: "this keeps state, so the loop around it needs a key. Write `#[key(...)]` above the `for`, with something that identifies each item" }
+    }
+}
+
+/// Names a `.clot` file may use without `clotweb.`, as Topcoat's `use` lines allow.
+priv const KNOWN: [str; 49] = [
+    "Asset", "IconData", "ViewBox", "Font", "Length", "View", "Href", "Attributes", "Class", "Signal", "Expr", "Event",
+    "StatusCode", "Error", "Json", "Form", "RawForm", "Html", "Multipart", "FromRequest", "OptionalFromRequest", "IntoResponse", "IntoResponseParts", "OriginPolicy", "BodyLimit",
+    "Cookie", "Cookies", "CookieJar", "CookieStore", "CookieKey", "SameSite", "Sessions", "TokenHash",
+    "Metadata", "PageMetadata", "OpenGraph", "OpenGraphType", "Twitter", "TwitterCard", "Robots", "BaseUrl",
+    "Sse", "SseEvent", "KeepAlive", "WebSocketUpgrade", "WebSocket", "CloseFrame", "Topics", "Streams",
+]
+/// And only in the `with(...)` of a page or layout, as apps often have their own.
+priv const META_KNOWN: [str; 2] = ["Image", "Url"]
+priv const STATIC_CLASS: str = "StaticClass"
+
+/// Where the value of a struct from another package starts, as in `htmx.HxRetarget("#errors")`, or 0. Namespaces are in
+/// small letters and types aren't, so `Option.Some(1)` isn't one.
+priv fn wrapped_at(b: [u8], i: u64) -> u64 {
+    let k = i
+    while at(b, k) >= 'a' && at(b, k) <= 'z' {
+        let e = word_end(b, k)
+        if at(b, e) != '.' { return 0 }
+        k = e + 1
+    }
+    let e = word_end(b, k)
+    if k > i && at(b, k) >= 'A' && at(b, k) <= 'Z' && at(b, e) == '(' && !is_constant(b, k, e) { e } else { 0 }
+}
+
+/// Would a new line starting at `k` carry on the statement before it?
+priv fn continues(b: [u8], k: u64) -> bool {
+    let c = at(b, k)
+    c == '.' || c == ')' || c == ']' || c == ',' || c == '+' || c == '*' || c == '/' || c == '|' || c == '=' || c == '?' || c == ':' || (c == '&' && at(b, k + 1) == '&')
+}
+priv fn leaves_open(c: u8) -> bool {
+    c == '=' || c == '+' || c == '-' || c == '*' || c == '/' || c == ',' || c == '(' || c == '[' || c == '|' || c == '&' || c == ':' || c == '.'
+}
+
+/// Compiles Blood code up to `to`. With `direct`, a `view!` whose value would be the result
+/// writes to the page instead. Returns whether the code can fail (it holds a `?`).
+priv fn code(mut g: Gen, b: [u8], app: App, to: u64, direct: bool) -> bool fails { Bad } {
+    let can_fail = false
+    let start = true
+    let carry = direct
+    let last: u8 = 0
+    // A signal this block just named, to follow from the next statement on.
+    let named: Option<str> = .None
+    while g.p < to {
+        let i = g.p
+        let c = b[i]
+        if c == '\n' {
+            let k = skip_blank(b, i)
+            if !continues(b, k) && !leaves_open(last) { start = true; carry = direct }
+            copy(mut g, b, i + 1)
+            continue
+        }
+        if is_space(c) { copy(mut g, b, i + 1); continue }
+        if has(b, i, "//") { copy(mut g, b, line_end(b, i)); continue }
+        if c == ';' { start = true; carry = direct; last = c; copy(mut g, b, i + 1); continue }
+        if start { if std.mem.replace(mut named, .None) is .Some(name) { say(mut g, "clotweb.depends(mut clot_o, $name); ") } }
+        if has(b, i, "=>") { bind_before(mut g, b, i); start = true; carry = direct; last = '>'; copy(mut g, b, i + 2); continue }
+        if c == '#' && at(b, i + 1) == '[' {
+            can_fail = item(mut g, b, app)? || can_fail
+            start = true
+            continue
+        }
+        if c == '$' && at(b, i + 1) == '(' { expr_value(mut g, b)?; start = false; last = ')'; continue }
+        if has(b, i, "@derive(") {
+            // `#[record]` or `#[query_params]` below it joins it.
+            let end = skip_group(b, i + 7)?
+            let next = skip_blank(b, end)
+            if has(b, next, "#[") {
+                let (word, _args, after) = attribute(b, next)?
+                if !derived_by(word).is_empty() {
+                    copy(mut g, b, end - 1)
+                    say(mut g, ", ${derived_by(word)})")
+                    sync(mut g, next)
+                    g.p = after
+                    continue
+                }
+            }
+        }
+        if c == '{' || c == '(' || c == '[' {
+            let end = skip_group(b, i)? - 1
+            copy(mut g, b, i + 1)
+            let inner = code(mut g, b, app, end, c == '{' && direct && carry)?
+            can_fail = can_fail || inner
+            copy(mut g, b, end + 1)
+            start = false
+            last = '}'
+            continue
+        }
+        if c == '?' {
+            if at(b, i + 1) == '?' { copy(mut g, b, i + 2) } else { can_fail = true; copy(mut g, b, i + 1) }
+            start = false
+            last = c
+            continue
+        }
+        if !is_word_start(c) || is_raw_string(b, i) {
+            let end = skip_token(b, i)?
+            // What is in the `${ }` of a text is code too, such as `fail not_found()`.
+            if c == '"' { can_fail = in_text(mut g, b, app, end)? || can_fail }
+            copy(mut g, b, end)
+            start = false
+            last = at(b, g.p - 1)
+            continue
+        }
+        let e = word_end(b, i)
+        let word = text_of(b, i, e)
+        // `..f()` fills in the rest of a struct.
+        let member = i > 0 && b[i - 1] == '.' && !(i > 1 && b[i - 2] == '.')
+        // `t!(title)`, `admin.t!(title)` and `t.locales()`.
+        if !member && !g.bound.contains(word) { if t_at(b, i) is .Some((named, t_end)) {
+            if at(b, t_end) == '!' { can_fail = t_value(mut g, b, app, named, skip_blank(b, t_end + 1))? || can_fail }
+            else {
+                say(mut g, "l10n.clot_locales(${set_for(app, g.known.space, named, i)?.space}.$MESSAGES)")
+                g.p = t_end + if at(b, t_end) == '.' { 10 } else { 11 }
+            }
+            start = false
+            last = ')'
+            continue
+        } }
+        if !member { if macro_at(b, i) is .Some((name, _from, bang)) {
+            g.whole_class = start && i < g.class_to
+            let f = macro_value(mut g, b, app, name, bang + 1, direct && start && carry)?
+            can_fail = can_fail || f
+            start = false
+            last = '}'
+            continue
+        } }
+        // `feather.TRASH_2`, from `iconify.include!("feather")`.
+        if !member && (at(b, e) == '.' || has(b, e, "::")) {
+            let from = e + if at(b, e) == '.' { 1 } else { 2 }
+            let stop = word_end(b, from)
+            if is_constant(b, from, stop) { if set_called(app, word) is .Some(set) {
+                let name = text_of(b, from, stop)
+                let icon = find_constant(app, set, name) ?? fail Bad { at: i, message: why_missing(app, icon_key("$set $name"), "the icon set `$set` has no `$name`") }
+                say(mut g, icon_value(icon))
+                g.p = stop
+                start = false
+                last = 'a'
+                continue
+            } }
+        }
+        // `html"<b>$name</b>"` as a component's result goes to the page, like a `view!`.
+        let text_at = if has(b, e, ".strict\"") { e + 7 } else { e }
+        if start && direct && carry && word == "html" && at(b, text_at) == '"' {
+            say(mut g, "clotweb.node(mut clot_o, ")
+            copy(mut g, b, skip_string(b, text_at)?)
+            if at(b, g.p) == '?' { can_fail = true; copy(mut g, b, g.p + 1) }
+            say(mut g, ")")
+            start = false
+            last = ')'
+            continue
+        }
+        if start {
+            carry = direct && (word == "if" || word == "else" || word == "match" || word == "for" || word == "while" || word == "loop" || word == "provide")
+            if word == "return" && direct && is_view(b, skip_blank(b, e)) {
+                g.p = skip_blank(b, e)
+                let k = word_end(b, g.p)
+                can_fail = macro_value(mut g, b, app, "view", k + 1, true)? || can_fail
+                say(mut g, "return")
+                start = false
+                continue
+            }
+            if word == "let" { named = note_let(mut g, b, app, e); bind_words(mut g, b, e, '=') }
+            if word == "for" { bind_words(mut g, b, e, ' ') }
+        }
+        start = false
+        let before = last
+        last = 'a'
+        if word == "enum" && !member {
+            let open = skip_blank(b, word_end(b, skip_blank(b, e)))
+            if at(b, open) == '{' { g.enum_end = skip_group(b, open)? }
+        }
+        let variant = i < g.enum_end && before != ':'
+        if word == "fn" && !member { g.class_to = class_function(b, i)? }
+        if word == "fn" && !member && !g.has_out {
+            plain_function(b, i, app)?
+            if keeping_function(mut g, b, app, i)? { last = '}'; continue }
+        }
+        if word == "try" && at(b, skip_blank(b, e)) == '{' {
+            // What fails inside `try { }` is dealt with there.
+            copy(mut g, b, skip_blank(b, e) + 1)
+            let _ = code(mut g, b, app, skip_group(b, skip_blank(b, e))? - 1, false)?
+            continue
+        }
+        if !member && !app.keepers.is_empty() {
+            let stop = path_end(b, i)
+            if at(b, stop) == '(' && plain_called(app.keepers, g.known.space, path_at(b, i, stop)).is_some() {
+                can_fail = keeper_call(mut g, b, app, stop)? || can_fail
+                last = ')'
+                continue
+            }
+        }
+        if (word == "signal" || word == "element_id") && at(b, e) == '(' && !member {
+            state_call(mut g, b, app, word, e)?
+            continue
+        }
+        // The function in the app's own file that lists its routes.
+        if !member && word == "openapi" && has(b, e, ".router()") { say(mut g, "${g.known.app}.router()"); g.p = e + 9; start = false; last = ')'; continue }
+        if !member && word == "metadata" && at(b, e) == '(' {
+            if !g.has_out { fail Bad { at: i, message: "`metadata()` only works in a component, page or layout" } }
+            say(mut g, "clotweb.metadata(clot_o)")
+            g.p = skip_group(b, e)?
+            last = ')'
+            continue
+        }
+        if !member && one_of(CONNECTED, word) && at(b, e) == '(' {
+            if !g.has_out { fail Bad { at: i, message: "`$word()` only works in a component, page, layout or shard" } }
+            say(mut g, "clot_o.is_connected()")
+            g.p = skip_group(b, e)?
+            last = ')'
+            continue
+        }
+        if !member && one_of(WAITS, word) && at(b, e) == '(' {
+            can_fail = wait_call(mut g, b, app, word, e)? || can_fail
+            last = ')'
+            continue
+        }
+        if !member && (word == "Context" || one_of(READS, word)) { if typed_at(b, e) is .Some(open) { context_code(mut g, b, app, word, open)?; last = ')'; continue } }
+        if !member && word == "Memo" && !app.kept.is_empty() && at(b, e) != ':' { say(mut g, "${g.known.app}.Memo"); g.p = e; continue }
+        if member && word == "with" && at(b, e) == '(' {
+            let ty = for h in app.handed { if h.path == g.path && h.at == i { break h.ty.clone() } } else { "" }
+            if !ty.is_empty() {
+                let end = skip_group(b, e)? - 1
+                say(mut g, "with(${quoted(ty)}, ")
+                g.p = e + 1
+                can_fail = code(mut g, b, app, end, false)? || can_fail
+                copy(mut g, b, end + 1)
+                last = ')'
+                continue
+            }
+        }
+        if !member && g.in_meta && one_of(META_KNOWN, word) { say(mut g, "clotweb.$word"); g.p = e; continue }
+        if !member && word == "provide" { provided_at(mut g, b, skip_blank(b, e))? }
+        // `Json(user)`, and `htmx.HxRetarget("#errors")` from another package. `l10n.In(locale)` in a `provide` is a layer.
+        let open = if member || g.layers.contains(i) { 0 } else if one_of(WRAPPERS, word) && at(b, e) == '(' { e } else { wrapped_at(b, i) }
+        if open > 0 {
+            let end = skip_group(b, open)? - 1
+            say(mut g, "${if open == e { known_name(word) } else { text_of(b, i, open) }} { value: ")
+            g.p = open + 1
+            can_fail = code(mut g, b, app, end, false)? || can_fail
+            say(mut g, " }")
+            g.p = end + 1
+            last = ')'
+            continue
+        }
+        if !member && (word == "unescaped" || word == "then_some" || word == "link_attrs" || word == "last_event_id" || one_of(ERRORS, word)) && at(b, e) == '(' { say(mut g, "clotweb."); copy(mut g, b, e); continue }
+        if !member && word == STATIC_CLASS { say(mut g, "str"); g.p = e; continue }
+        if !member && word == g.next && has(b, e, ".run(") {
+            // Whatever is inside this layer, picked by number.
+            let end = skip_group(b, e + 4)? - 1
+            if skip_blank(b, e + 5) >= end { fail Bad { at: e, message: "`$word.run` takes the request, so give the layer a `req: Request` and write `$word.run(req)`" } }
+            let at_layer: Option<u64> = .None
+            for l in 0..app.layers.len() { if app.layers[l].sig.full == g.func { at_layer = .Some(l) } }
+            say(mut g, "${g.known.app}.clot_next${at_layer ?? 0}($word, ")
+            g.p = e + 5
+            let _ = code(mut g, b, app, end, false)?
+            say(mut g, ", mut clot_o)")
+            g.p = end + 1
+            last = ')'
+            continue
+        }
+        if g.watch && !member && at(b, e) != ':' && !g.used.contains(word) { g.used.push(word.clone()) }
+        if !member && !variant && at(b, e) != ':' && !known_name(word).is_empty() { say(mut g, known_name(word)); g.p = e; continue }
+        copy(mut g, b, e)
+    }
+    can_fail
+}
+
+/// Where the function at `from` ends when it gives a `Class`, and 0 for any other.
+priv fn class_function(b: [u8], from: u64) -> u64 fails { Bad } {
+    let open = block_after(b, from)?
+    let head = text_of(b, from, open)
+    // A parameter that is a function has an arrow too.
+    let arrows = head.split("->")
+    let gives = arrows[arrows.len() - 1].trim()
+    if arrows.len() < 2 || text_of(gives, 0, word_end(gives, 0)) != "Class" { return 0 }
+    // `needs { }` and `fails { }` go before the body.
+    let k = open
+    while head.trim().ends_with("needs") || head.trim().ends_with("fails") {
+        let from = skip_group(b, k)?
+        k = block_after(b, from)?
+        head = text_of(b, from, k)
+    }
+    if k < b.len() { skip_group(b, k)? } else { 0 }
+}
+
+/// Copies the text that starts here, with the code in it compiled, up to `end` or the last of that code.
+priv fn in_text(mut g: Gen, b: [u8], app: App, end: u64) -> bool fails { Bad } {
+    let can_fail = false
+    let k = g.p + 1
+    while k < end {
+        if b[k] == '\\' || has(b, k, "$$$$") { k += 2; continue }
+        if !has(b, k, "$${") { k += 1; continue }
+        let close = skip_group(b, k + 1)? - 1
+        copy(mut g, b, k + 2)
+        can_fail = code(mut g, b, app, close, false)? || can_fail
+        k = close + 1
+    }
+    can_fail
+}
+
+priv fn is_view(b: [u8], i: u64) -> bool { is_the_word(b, i, "view") && at(b, i + 4) == '!' }
+
+/// A page follows the signals its components read, but it can't see into other functions.
+priv fn plain_function(b: [u8], from: u64, app: App) fails { Bad } {
+    let h = head(b, from) catch { Bad { .. } => return }
+    check_reads(b, h, app)?
+    let reads = read_here(b, h.body, h.end)
+    for p in h.params {
+        if p.ty.starts_with("Signal<") && reads.contains(p.name) {
+            fail Bad { at: p.at, message: "`${p.name}.get()` in a plain function wouldn't bring the page up to date. Read it in the component and pass the value, or use `get_untracked()`" }
+        }
+    }
+}
+
+/// Remembers what a `let` binds, so `$(...)` knows a signal from a plain value. Returns the name
+/// when it's a signal the function reads itself.
+priv fn note_let(mut g: Gen, b: [u8], app: App, from: u64) -> Option<str> {
+    let k = skip_blank(b, from)
+    let e = word_end(b, k)
+    if e == k { return .None }
+    let v = skip_blank(b, e)
+    let ty = if at(b, v) == ':' { skip_blank(b, v + 1) } else { v }
+    if at(b, v) == ':' { while v < b.len() && b[v] != '=' && b[v] != '\n' { v += 1 } }
+    if at(b, v) != '=' { return .None }
+    let k2 = skip_blank(b, v + 1)
+    let kind = if is_the_word(b, k2, "signal") || has(b, ty, "Signal<") || gives_signal(g, b, app, k2) { Kind.Signal }
+        else if has(b, k2, "$$(") || has(b, k2, "expr!") || has(b, ty, "Expr<") { Kind.Expr }
+        else { Kind.Plain }
+    let name = text_of(b, k, e)
+    g.names.push(Name { name: name.clone(), kind })
+    if kind == .Signal && g.reads.contains(name) { .Some(name) } else { .None }
+}
+
+/// Notes the names a pattern binds, from `from` to the `stop` that ends it: `=`, or a space for the `in` of
+/// a loop.
+priv fn bind_words(mut g: Gen, b: [u8], from: u64, stop: u8) {
+    let i = skip_blank(b, from)
+    while i < b.len() && b[i] != '\n' && b[i] != '{' {
+        if stop == '=' && (b[i] == '=' || b[i] == ':') { return }
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        let word = text_of(b, i, e)
+        if stop != '=' && word == "in" { return }
+        if b[i] >= 'a' && b[i] <= 'z' && !g.bound.contains(word) { g.bound.push(word) }
+        i = e
+    }
+}
+/// The same for the pattern of a `match` arm, whose `=>` is at `at`.
+priv fn bind_before(mut g: Gen, b: [u8], at: u64) {
+    let from = at
+    while from > 0 && b[from - 1] != '\n' && b[from - 1] != '{' && b[from - 1] != ';' { from -= 1 }
+    let line = b[from..at]
+    let i: u64 = 0
+    while i < line.len() {
+        let e = std.num.min(word_end(b, from + i) - from, line.len())
+        if e == i { i += 1; continue }
+        let word = text_of(b, from + i, from + e)
+        if line[i] >= 'a' && line[i] <= 'z' && !g.bound.contains(word) { g.bound.push(word) }
+        i = e
+    }
+}
+priv fn use_words(mut g: Gen, b: [u8], from: u64, to: u64) {
+    let i = from
+    while i < to {
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        let word = text_of(b, i, e)
+        if b[i - 1] != '.' && !g.used.contains(word) { g.used.push(word) }
+        i = e
+    }
+}
+
+/// `signal(0)` and `element_id()`: both get this place's id. Topcoat's `signal(cx, || 0)` works too.
+priv fn state_call(mut g: Gen, b: [u8], app: App, word: str, open: u64) fails { Bad } {
+    let from = g.p
+    if !g.has_out { fail Bad { at: from, message: "`$word(...)` only works in a component, page or layout" } }
+    // What it writes would go nowhere.
+    if g.live { fail Bad { at: from, message: "`$word(...)` belongs in what is shown: write it in the `emit!`, or above the `live!`" } }
+    stateful_here(g, from)?
+    let end = skip_group(b, open)? - 1
+    let id = site(mut g)
+    say(mut g, "clotweb.$word(mut clot_o, $id")
+    let k = skip_blank(b, open + 1)
+    if is_the_word(b, k, "cx") { k = skip_blank(b, k + 2); if at(b, k) == ',' { k = skip_blank(b, k + 1) } }
+    if has(b, k, "||") { k = skip_blank(b, k + 2) }
+    if k < end {
+        say(mut g, ", ")
+        g.p = k
+        let _ = code(mut g, b, app, end, false)?
+        // `signal(0)` and `signal(1.5)`: a bare number needs a type.
+        let (f, t) = trimmed(b, k, end)
+        let (bare, point) = (f < t && is_digit(at(b, t - 1)), false)
+        for x in b[f..t] { if x == '.' { point = true } else if !is_digit(x) && x != '-' && x != '_' { bare = false } }
+        if bare { say(mut g, if point { "f64" } else { "i64" }) }
+    }
+    say(mut g, ")")
+    g.p = end + 1
+}
+
+/// Why a `live!` can't go everywhere.
+priv const ELSEWHERE: str = "a `live!` goes where a component's result does, or in brackets in its `view!`: not in a loop, a condition, a value or what another component is given. Put this one in a component of its own"
+
+/// `view! { }`, `attributes! { }`, `class!( )` or `expr!( )` in code.
+priv fn macro_value(mut g: Gen, b: [u8], app: App, word: str, after: u64, direct: bool) -> bool fails { Bad } {
+    let open = skip_blank(b, after)
+    let c = at(b, open)
+    if (word == "not_found" || one_of(TREE_WORDS, word)) && !g.has_out {
+        // Read with the app's pages already.
+        g.p = skip_group(b, open)?
+        return false
+    }
+    if c != '{' && c != '(' && c != '[' { fail Bad { at: g.p, message: "`$word!` needs brackets after it" } }
+    if (word == "live" || word == "emit") && c != '{' { fail Bad { at: g.p, message: "write this as `$word! { ... }`" } }
+    if word == "emit" { return emit_block(mut g, b, app, open)? }
+    if word == "live" {
+        if !direct || g.inside { fail Bad { at: g.p, message: ELSEWHERE.clone() } }
+        return live_block(mut g, b, app, open, false)?
+    }
+    let end = if word == "view" { skip_template(b, open)? - 1 } else { skip_group(b, open)? - 1 }
+    if word == "view" {
+        g.p = open + 1
+        if direct {
+            // The fallback of an `error_boundary` ends in a view too, but it isn't the function's.
+            let own = !g.inside
+            if own { g.view_end = end }
+            g.flat = own
+            let f = nodes(mut g, b, app, .At(end), end)?
+            flush(mut g)
+            g.flat = false
+            if own && g.rest { say(mut g, "} }; "); g.rest = false }
+            sync(mut g, end)
+            g.p = end + 1
+            return f
+        }
+        let had = std.mem.replace(mut g.has_out, true)
+        say(mut g, if had { "{ let clot_o = clotweb.Out.inside(clot_o); " } else { "{ let clot_o = clotweb.Out.value(); " })
+        let flat = std.mem.replace(mut g.flat, false)
+        let f = nodes(mut g, b, app, .At(end), end)?
+        g.flat = flat
+        sync(mut g, end)
+        say(mut g, "clot_o.into_view() }")
+        g.has_out = had
+        g.p = end + 1
+        return f
+    }
+    if word == "attributes" {
+        g.p = open + 1
+        if skip_blank(b, open + 1) == end { say(mut g, "clotweb.Attributes.new()"); g.p = end + 1; return false }
+        let had = std.mem.replace(mut g.has_out, true)
+        say(mut g, if had { "{ let clot_o = clotweb.Out.inside(clot_o); " } else { "{ let clot_o = clotweb.Out.value(); " })
+        say(mut g, "let clot_c: Option<str> = .None; ")
+        let f = all_attributes(mut g, b, app, end, false)?
+        sync(mut g, end)
+        say(mut g, "clotweb.Attributes.of(clot_o, clot_c) }")
+        g.has_out = had
+        g.p = end + 1
+        return f
+    }
+    if word == "href" { return href_value(mut g, b, app, open, end)? }
+    if word == "class" {
+        g.p = open + 1
+        let f = class_value(mut g, b, app, end)?
+        sync(mut g, end)
+        g.p = end + 1
+        return f
+    }
+    if one_of(OUTSIDE, word) {
+        outside_value(mut g, b, app, word, open, end)?
+        g.p = end + 1
+        return false
+    }
+    if word == "messages" || word == "locale" {
+        l10n_value(mut g, b, app, word, open, end)?
+        g.p = end + 1
+        return false
+    }
+    if word == "expr" { g.p = open - 1; expr_value(mut g, b)?; return false }
+    fail Bad { at: g.p, message: "I don't know `$word!`. There are `view!`, `live!`, `emit!`, `attributes!`, `class!`, `expr!`, `href!`, `asset!`, `include_bytes!`, `include_str!`, `stylesheet!`, `iconify_icon!`, `iconify.include!`, `messages!`, `t!` and `locale!`" }
+}
+
+/// Writes the JavaScript of a compiled expression into the page, inside a double-quoted value.
+priv fn javascript(mut g: Gen, bits: Vec<Bit>, comment: bool) {
+    for bit in bits {
+        match bit {
+            .Text(t) => html(mut g, if comment { escape_all(t) } else { escape_attribute(t) })
+            .Capture(name) => say(mut g, "clotweb.js(mut clot_o, $name); ")
+            .Like { like, digits } => say(mut g, "clotweb.js_like(mut clot_o, { => $like }, $digits); ")
+        }
+    }
+}
+
+priv fn live_when(r: Runtime) -> str {
+    if r.live { return "true" }
+    if r.maybe.is_empty() { return "false" }
+    std.text.join(r.maybe.map { m => "$m.live" }, " || ")
+}
+
+/// `$(...)` as a value: an `Expr` a component can take.
+priv fn expr_value(mut g: Gen, b: [u8]) fails { Bad } {
+    let from = g.p
+    let r = expression(mut g, b, from + 2)?
+    if r.browser_only && !r.closure { fail Bad { at: from, message: "give `raw!` a second argument: the Blood that computes the same value on the server" } }
+    if r.closure {
+        // A handler passed to a component: only its JavaScript exists.
+        say(mut g, "{ let clot_o = clotweb.Out.value(); ")
+        javascript(mut g, r.bits, true)
+        say(mut g, "clotweb.Handler { js: clot_o.into_text() } }")
+    } else {
+        let value = r.blood
+        if r.noted { say(mut g, "{ let clot_f = false; let clot_v = $value; clotweb.Expr.noted("); value = "clot_v" }
+        if !r.live && r.maybe.is_empty() {
+            say(mut g, "clotweb.Expr.of($value)")
+        } else {
+            say(mut g, "clotweb.Expr.reading($value, ${live_when(r)}, { let clot_o = clotweb.Out.value(); ")
+            javascript(mut g, r.bits, true)
+            say(mut g, "clot_o.into_text() })")
+        }
+        if r.noted { say(mut g, ", clot_f) }") }
+    }
+    g.p = r.end + 1
+}
+
+/// The trait that an attribute on a struct stands for.
+priv fn derived_by(word: str) -> str { match word { "record" => "clotweb.Js", "query_params" => "http.Query", _ => "" } }
+
+/// Something an attribute says that becomes a function: an `openapi.Operation`, the `Metadata`, or another value.
+@derive(Copy)
+priv enum Saying { Operation(u64), Meta(u64), Value(u64, u64) }
+priv fn address_in(role: Role) -> str { match role { .Page(path) => path.clone(), .Layout(path) => path.clone(), _ => "" } }
+
+/// An item with an attribute: a component, page or layout, or an attribute to leave out.
+priv fn item(mut g: Gen, b: [u8], app: App) -> bool fails { Bad } {
+    let i = g.p
+    let (word, _args, end) = attribute(b, i)?
+    if word != "component" && word != "page" && word != "layout" && word != "shard" && word != "route" && word != "layer" {
+        // Blood writes the rest when it compiles the struct.
+        let derived = derived_by(word)
+        if !derived.is_empty() {
+            // Blood wants what other packages derive in one `@derive`.
+            let next = skip_blank(b, end)
+            if has(b, next, "@derive(") {
+                // The comment above stays joined to the struct.
+                if documented(b, i) && line_of(g.starts, next) > g.line { say(mut g, "///") }
+                sync(mut g, next)
+                say(mut g, "@derive($derived, ")
+                g.p = next + 8
+            } else { say(mut g, "@derive($derived)"); g.p = end }
+            return false
+        }
+        if word == "memoize" {
+            let next = skip_blank(b, end)
+            if documented(b, i) { while g.line < line_of(g.starts, next) { say(mut g, "///"); sync(mut g, g.starts[g.line]) } }
+            let h = head(b, next)?
+            check_reads(b, h, app)?
+            kept_function(mut g, b, app, h, next)?
+            return false
+        }
+        if word != "default" && word != "procedure" && word != "rpc" { fail Bad { at: i, message: "I don't know `#[$word]`" } }
+        // Alone on its line, it would leave a gap between the comment above and what it's about.
+        if documented(b, i) && line_of(g.starts, skip_blank(b, end)) > line_of(g.starts, end) { say(mut g, "///") }
+        g.p = end
+        return false
+    }
+    let from = skip_blank(b, end)
+    let h = head(b, from)?
+    // What the attribute says becomes functions of their own, in the order it says it.
+    let own_name = "${namespace_of(b)}.${h.name}"
+    let said: Vec<(u64, Saying)> = []
+    for d in 0..app.sigs.len() {
+        let s = app.sigs[d]
+        if s.full != own_name { continue }
+        if s.meta is .Some(m) { said.push((m.from, .Meta(d))) }
+        for k in 0..s.gives.len() { said.push((s.gives[k].what.from, .Value(d, k))) }
+    }
+    for k in 0..app.ops.len() { if app.ops[k].owner == own_name { said.push((app.ops[k].from, .Operation(k))) } }
+    said.sort_by { (a: (u64, Saying), b: (u64, Saying)) -> Ordering => a.0.cmp(b.0) }
+    for (_at, one) in said {
+        match one {
+            .Operation(k) => operation_function(mut g, b, app, app.ops[k], h.name)?
+            .Meta(d) => meta_function(mut g, b, app, app.sigs[d], address_in(app.sigs[d].role))?
+            .Value(d, k) => given_function(mut g, b, app, app.sigs[d], address_in(app.sigs[d].role), k)?
+        }
+    }
+    if !said.is_empty() { g.p = i; sync(mut g, from) }
+    check_reads(b, h, app)?
+    // A comment that documents the function has to stay joined to it.
+    if documented(b, i) { while g.line < line_of(g.starts, from) { say(mut g, "///"); sync(mut g, g.starts[g.line]) } }
+    sync(mut g, from)
+    let space = namespace_of(b)
+    g.func = "$space.${h.name}"
+    g.sites = 0
+    g.lives = 0
+    g.names = []
+    if word == "route" {
+        let needs = one_line(h.needs)
+        for r in app.routes { if r.sig.full == g.func { needs = one_line(r.sig.needs) } }
+        route_function(mut g, b, app, h, needs)?
+        return false
+    }
+    if word == "layer" {
+        let needs = ""
+        for l in 0..app.layers.len() { if app.layers[l].sig.full == g.func { needs = std.text.join(app.known.layer_needs[l], ", ") } }
+        route_function(mut g, b, app, h, needs)?
+        return false
+    }
+    let own: Vec<Param> = []
+    let needs = one_line(h.needs)
+    for s in app.sigs { if s.full == g.func { own = s.params.clone(); needs = one_line(s.needs) } }
+    g.bound = []
+    g.guarded = []
+    say(mut g, if h.public { "pub fn ${h.name}(mut clot_o: clotweb.Out" } else { "fn ${h.name}(mut clot_o: clotweb.Out" })
+    let (content, opening) = (false, "")
+    for i in 0..h.params.len() {
+        let p = h.params[i]
+        let kept = i < own.len() && own[i].guarded
+        g.bound.push(p.name.clone())
+        say(mut g, ", ")
+        sync(mut g, p.at)
+        // The `Form(...)` of a page.
+        if !p.wrapper.is_empty() {
+            say(mut g, "move clot_p$i: ${typed(p.ty)}")
+            opening.push("let ${typed(p.wrapper)} { value: ${p.name} } = move clot_p$i; ")
+            g.names.push(Name { name: p.name.clone(), kind: .Plain })
+            continue
+        }
+        say(mut g, "${p.name}: ")
+        if p.kind == .Content {
+            if kept { g.guarded.push(p.name.clone()) } else { content = true }
+            say(mut g, content_type(kept))
+        } else { say(mut g, typed(p.ty)) }
+        g.names.push(Name { name: p.name.clone(), kind: match p.kind { .Content => .Content, .Expr => .Expr, _ => if p.ty.starts_with("Signal<") { .Signal } else { .Plain } } })
+    }
+    say(mut g, ")")
+    if !needs.is_empty() { say(mut g, " needs { $needs }") }
+    if content && !h.fails.is_empty() { say(mut g, " fails { ${typed(one_line(h.fails))}, E }") }
+    else if content { say(mut g, " fails E") }
+    else if !h.fails.is_empty() { say(mut g, " fails { ${typed(one_line(h.fails))} }") }
+    say(mut g, " ")
+    sync(mut g, h.body)
+    say(mut g, "{ $opening")
+    if asks_connection(b, h.body, h.end) { say(mut g, "clotweb.connects(mut clot_o); ") }
+    for p in h.params { if p.mutable { say(mut g, "let ${p.name} = ${p.name}.clone(); ") } }
+    g.reads = read_here(b, h.body, h.end)
+    for p in h.params { if p.ty.starts_with("Signal<") && g.reads.contains(p.name) { say(mut g, "clotweb.depends(mut clot_o, ${p.name}); ") } }
+    g.p = h.body + 1
+    g.has_out = true
+    let _ = code(mut g, b, app, h.end - 1, true)?
+    sync(mut g, h.end - 1)
+    say(mut g, " }")
+    g.has_out = false
+    g.names = []
+    g.reads = []
+    g.p = h.end
+    false
+}
+
+/// Is the line above offset `i` a `///` comment?
+priv fn documented(b: [u8], i: u64) -> bool {
+    let k = i
+    while k > 0 && is_space(b[k - 1]) { k -= 1 }
+    let from = k
+    while from > 0 && b[from - 1] != '\n' { from -= 1 }
+    while is_space(b[from]) { from += 1 }
+    has(b, from, "///")
+}
+
+priv fn one_line(s: str) -> str { std.text.join(s.lines().map { l => l.trim() }, " ") }
+
+/// A parameter's type with clot's own names filled in.
+priv fn typed(ty: str) -> str {
+    let b: [u8] = ty
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let e = word_end(b, i)
+        if e == i { out.push(quote_byte(b[i])); i += 1; continue }
+        let word = text_of(b, i, e)
+        let known = if i == 0 || b[i - 1] != '.' { known_name(word) } else { "" }
+        out.push(if word == STATIC_CLASS { "str" } else if known.is_empty() { word } else { known })
+        i = e
+    }
+    out
+}

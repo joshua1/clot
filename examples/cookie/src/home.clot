@@ -1,0 +1,37 @@
+namespace cookiedemo
+
+// The jar every page goes through, so what its cookies have in common is said once.
+fn cookies() -> CookieJar needs { CookieKey } {
+    clotweb.signed_cookies()
+        .default_path("/")
+        .default_http_only(true)
+        .override_secure(true)
+}
+
+// Without the cookie, or with one somebody changed, counting starts at 0.
+fn visits() -> CookieStore<u32> needs { Cookies, CookieKey } {
+    clotweb.cookie_store<u32>(cookies(), "visits").parse_or_default()
+}
+
+#[page("/")]
+fn home() -> View needs { Cookies, CookieKey } {
+    // `commit` sends the new value with the page.
+    let seen = visits().update { mut n => n += 1 }.commit()
+
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head>
+                <title>"Cookie"</title>
+                dev.script()
+            </head>
+            <body>
+                <p>
+                    "You have visited this page "
+                    (seen)
+                    " times."
+                </p>
+            </body>
+        </html>
+    }
+}

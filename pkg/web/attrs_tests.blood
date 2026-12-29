@@ -1,0 +1,111 @@
+namespace clotweb
+
+/// Attributes made the way compiled views make them.
+priv fn set(f: (mut Out) -> ()) -> Attributes { let o = Out.value(); f(mut o); Attributes.of(o, .None) }
+
+test "a caller's attributes replace the tag's own" {
+    let o = Out.value()
+    o.raw("<p title=\"outer\"><a")
+    o.open_tag()
+    o.raw(" title=\"mine\" id=\"a\"")
+    spread(mut o, set({ mut o => o.raw(" title=\"theirs\" lang=\"en\"") }))
+    o.drop("lang")
+    o.raw(" lang=\"fr\">")
+    assert o.into_text() == "<p title=\"outer\"><a id=\"a\" title=\"theirs\" lang=\"fr\">"
+}
+test "an absent attribute still replaces" {
+    let a = set({ mut o => attr_named(mut o, "disabled", false); attr_named(mut o, "id", "x") })
+    assert a.contains_key("disabled")
+    let o = Out.value()
+    o.open_tag()
+    o.raw(" disabled=\"\" id=\"y\"")
+    spread(mut o, a)
+    assert o.into_text() == " id=\"x\""
+    a.insert("disabled", true)
+    assert a.remove("id") == .Some("x")
+    let p = Out.value()
+    spread(mut p, a)
+    assert p.into_text() == " disabled=\"\""
+}
+test "names are matched whole, and values can't pass for names" {
+    let o = Out.value()
+    o.open_tag()
+    attr(mut o, " data-id=\"", " id=\"1\"")
+    attr(mut o, " id=\"", "2")
+    o.drop("id")
+    assert o.into_text() == " data-id=\" id=&quot;1&quot;\""
+}
+test "whole numbers have no decimals" {
+    let o = Out.value()
+    attr(mut o, " max=\"", 100.0f64)
+    node(mut o, 2.5f64)
+    assert o.into_text() == " max=\"100\"2.5"
+}
+/// What a component with a class of its own compiles to.
+priv fn summary(mut o: Out, given: Attributes) {
+    let attrs = given.clone()
+    o.raw("<summary")
+    o.open_tag()
+    o.raw(" class=\"own")
+    o.class_more(attrs.remove("class"))
+    o.raw("\"")
+    spread(mut o, attrs)
+    o.raw(">")
+    icon(mut o, IconData { view_box: "0 0 1 1", body: "" }, Length.em(1.0), "", Attributes.of(Out.value(), .Some("size-4")))
+}
+test "a component keeps its class when nothing is given" {
+    let o = Out.value()
+    summary(mut o, Attributes.new())
+    summary(mut o, Attributes.of(Out.value(), .Some("more")))
+    summary(mut o, set({ mut o => o.raw(" id=\"a\"") }))
+    let out = o.into_text()
+    assert out.contains("<summary class=\"own\"><svg")
+    assert out.contains("<summary class=\"own more\"><svg")
+    assert out.contains("<summary class=\"own\" id=\"a\"><svg")
+    assert out.contains(" class=\"size-4\"")
+}
+
+priv fn written(value: str) -> str {
+    let o = Out.value()
+    address(mut o, " href=\"", value)
+    o.into_text()
+}
+test "an address can't be a script" {
+    for bad in ["javascript:alert(1)", "  JavaScript:alert(1)", "java\tscript:x", "\u{1}javascript:x", "j\na\rvascript:x", "javascript:"] {
+        assert written(bad) == " href=\"about:invalid\""
+    }
+    for good in ["/javascript:x", "https://a.example/?q=javascript:x&b=1", "mailto:a@b.c", "tel:1", "data:image/png;base64,AA", "javascript", "", "#javascript:"] {
+        assert written(good) == " href=\"${good.replace("&", "&amp;")}\""
+    }
+    let o = Out.value()
+    attr_named(mut o, "formaction", "javascript:x")
+    attr_named(mut o, "title", "javascript: the good parts")
+    let none: Option<str> = .None
+    attr_named(mut o, "action", none)
+    assert o.into_text() == " formaction=\"about:invalid\" title=\"javascript: the good parts\""
+}
+test "Blood's html strings and views go in each other" {
+    let name = "Tom & <b>"
+    let o = Out.value()
+    node(mut o, html"<a href=\"$name\">$name</a>")
+    node(mut o, unescaped("<hr>"))
+    assert o.into_text() == "<a href=\"Tom &amp; &lt;b&gt;\">Tom &amp; &lt;b&gt;</a><hr>"
+    let inner = Out.value()
+    node(mut inner, name)
+    let view = inner.into_view()
+    assert html"<p>$view</p>".as_str().to_owned() == "<p>Tom &amp; &lt;b&gt;</p>"
+    // What is still to come can't travel in a string.
+    let later = Out.value()
+    suspense(mut later, 1, 1, "", { mut o => o.raw("wait") })
+    let waiting = later.into_view()
+    assert html"<p>$waiting</p>".as_str().to_owned() == "<p></p>"
+    assert (try html.strict"<p>$waiting</p>").is_err()
+}
+test "several values make one attribute" {
+    let o = Out.value()
+    attr(mut o, " a=\"", ("@post('", Href.clot_to("/x"), "')"))
+    attr(mut o, " b=\"", (1u64, Option.Some("\"&"), false))
+    attr(mut o, " c=\"", (Option<str>.None, false))
+    address(mut o, " href=\"", ("java", "script:alert(1)"))
+    assert o.into_text() == " a=\"@post('/x')\" b=\"1&quot;&amp;\" href=\"about:invalid\""
+}

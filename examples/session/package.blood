@@ -1,0 +1,9 @@
+/// Topcoat's `session` example: signing in and out.
+Package {
+    name: "sessiondemo"
+    entry: "sessiondemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,36 @@
+namespace clotc
+
+test "an operation becomes a function beside its route, and the app lists the route" {
+    let (page, app) = both("/// Shows one.\n#[route(\n    GET \"/users/{id}\",\n    with(openapi.Operation.new()\n        .parameter(openapi.Parameter.path(\"id\").schema<u64>())\n        .response_with<Json<User>>(StatusCode.OK, \"The user.\"))\n)]\nfn show(id: u64) -> str { \"x\" }\n")
+    assert page.contains("pub fn clot_operation_show() -> openapi.Operation { openapi.Operation.new()")
+    assert page.contains(".response_with<clotweb.Json<User>>(clotweb.StatusCode.OK, \"The user.\") } ")
+    // The lines stay where they were.
+    let lines = page.lines()
+    assert lines[4].contains("clot_operation_show")
+    assert lines[8].contains("fn show(id: u64) -> str {")
+    assert app.contains("clotweb.Endpoint { method: .Get, pattern: \"/users/{id}\" }")
+    assert app.contains("pub fn router() -> Vec<openapi.Route> { [")
+    assert app.contains("openapi.Route { methods: [\"GET\"], path: \"/users/{id}\", operations: [app.clot_operation_show()] },")
+}
+test "layers and layouts say something for all routes in them, from the inside out" {
+    let (page, app) = both("#[layer(\"/\", with(openapi.Operation.new().tag(\"all\")))]\nfn all(req: Request, next: Next) -> Response fails { Error } { next.run(req)? }\n#[layer(\"/api\", with(openapi.Operation.new().tag(\"api\")))]\nfn api(req: Request, next: Next) -> Response fails { Error } { next.run(req)? }\n#[layout(\"/docs\", with(openapi.Operation.new().tag(\"docs\")))]\nfn docs(slot: Slot) -> View { view! { (slot) } }\n#[route(* \"/api/hook\")]\nfn hook() {}\n#[route([GET, POST] \"/api/form/{*rest}\", with(BodyLimit.max(10)), with(openapi.Operation.new()))]\nfn form() {}\n#[page(\"/docs/a\", with(openapi.Operation.new().hidden(true)), with(Metadata.new().title(\"A\")))]\nfn a() -> View { view! { (metadata.tags()) } }\n")
+    assert app.contains("openapi.Route { methods: [], path: \"/api/hook\", operations: [app.clot_operation_api(), app.clot_operation_all()] },")
+    assert app.contains("openapi.Route { methods: [\"GET\", \"POST\"], path: \"/api/form/{*rest}\", operations: [app.clot_operation_form(), app.clot_operation_api(), app.clot_operation_all()] },")
+    assert app.contains("limit: clotweb.BodyLimit.max(10) }")
+    assert app.contains("openapi.Route { methods: [\"GET\"], path: \"/docs/a\", operations: [app.clot_operation_a(), app.clot_operation_docs(), app.clot_operation_all()] },")
+    assert page.contains("pub fn clot_operation_a() -> openapi.Operation { openapi.Operation.new().hidden(true) } pub fn clot_meta_a(")
+}
+test "a route can ask for the app's routes" {
+    let (page, app) = both("#[route(GET \"/openapi.json\")]\nfn spec() -> openapi.Document fails { Error } { openapi.OpenApi.new(\"A\", \"1\").generate(openapi.router())? }\n")
+    assert page.contains(".generate(app.clotapp.router())?")
+    assert app.contains("openapi.Route { methods: [\"GET\"], path: \"/openapi.json\", operations: [] },")
+    // Without any of this an app doesn't need the package.
+    assert !both("#[route(GET \"/a\")]\nfn a() {}\n").1.contains("openapi")
+}
+test "mistakes in operations are explained" {
+    explained([
+        ("#[route(GET \"/a\", with(openapi.Operation.new()), with(openapi.Operation.new()))]\nfn a() {}\n", "write one `with(openapi.Operation...)`"),
+        ("#[layer(\"/a\", with(Metadata.new()))]\nfn a(req: Request, next: Next) -> Response fails { Error } { next.run(req)? }\n", "a layer's `with(...)` takes an `openapi.Operation`"),
+        ("#[route(GET \"/a\", with(5))]\nfn a() {}\n", "or an `openapi.Operation`"),
+    ])
+}

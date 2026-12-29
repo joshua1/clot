@@ -1,0 +1,40 @@
+namespace clot
+
+/// `@clot.page(path: "/x")` on an operation of a `@derive(clot.Pages)` service.
+pub trait page {}
+
+@deriver(derive_pages, outputs: ["fn {T}.table"], uses: [page, std.Vec])
+pub trait Pages {}
+
+pub fn derive_pages(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { pages_plan(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn pages_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let page_attr = std.meta.declared_use(s, "clot.page")?
+    let vec_def = std.meta.declared_use(s, "std.Vec")?
+    let b = std.meta.builder(s)
+    let rows: Vec<std.meta.Expr> = []
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "`@derive(clot.Pages)` goes on a service" } }
+    for op in ops {
+        let found = false
+        for a in op.attrs {
+            if a.by.id == page_attr.id {
+                let path = std.meta.attr_str(a.args, "path", "")?
+                if !path.starts_with("/") {
+                    fail std.meta.Refused { field: op.sig.name.clone(), reason: "`path` must start with `/`" }
+                }
+                rows.push(std.meta.str_lit(mut b, "$path -> ${op.sig.name}"))
+                found = true
+            }
+        }
+        if !found { fail std.meta.Refused { field: op.sig.name.clone(), reason: "add `@clot.page(path: ..)`" } }
+    }
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let ret = std.meta.push_ty(mut b, .Named { def: vec_def, args: [str_ty] })
+    let body: std.meta.Expr = quote { [..$rows] }
+    std.meta.items(b, [.Fn { name: "${info.name}.table", params: [], return_type: ret, needs: [], overflow: .Default, body }])
+}

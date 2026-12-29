@@ -1,0 +1,92 @@
+namespace harbor
+
+const COLUMNS: [str; 8] = ["Order", "Placed", "Customer", "Email", "Country", "Items", "Status", "Total"]
+
+/// `GET /admin/orders`: summary cards and a table of every order, newest first.
+#[page(with(Metadata.new().title("Orders | Harbor Market")))]
+fn orders() -> View needs { Shop } {
+    let summary = Shop.order_summary()
+    let stats = [
+        ("Orders", "${Count { of: summary.count }}", "All time"),
+        ("Revenue", "${Money { cents: summary.revenue_cents }}", "Paid, shipped and delivered"),
+        ("Average order", "${Money { cents: summary.average_cents }}", "Across revenue orders"),
+        ("Refunded", "${Money { cents: summary.refunded_cents }}", "Returned to customers"),
+    ]
+
+    view! {
+        <div class="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
+            <p class="text-sm font-semibold uppercase tracking-widest text-teal-700">
+                "Admin"
+            </p>
+            <h1 class="mt-2 text-3xl font-semibold tracking-tight sm:text-4xl">
+                "Orders"
+            </h1>
+            <p class="mt-2 text-stone-600">
+                "All "
+                (Count { of: summary.count })
+                " orders, newest first."
+            </p>
+            <dl class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                for (label, value, note) in stats {
+                    <div class="rounded-2xl border border-stone-200 bg-white p-5">
+                        <dt class="text-sm font-medium text-stone-500">(label)</dt>
+                        <dd
+                            class="mt-2 text-2xl font-semibold tracking-tight text-stone-900"
+                        >
+                            (value)
+                        </dd>
+                        <dd class="mt-1 text-xs text-stone-500">(note)</dd>
+                    </div>
+                }
+            </dl>
+            <div
+                class="mt-8 overflow-x-auto rounded-2xl border border-stone-200 bg-white"
+            >
+                <table class="min-w-full whitespace-nowrap text-left text-sm">
+                    <thead
+                        class="border-b border-stone-200 bg-stone-50 text-xs font-semibold uppercase tracking-wide text-stone-500"
+                    >
+                        <tr>
+                            for column in COLUMNS {
+                                if column == "Items" || column == "Total" {
+                                    <th scope="col" class="px-4 py-3 text-right">(column)</th>
+                                } else {
+                                    <th scope="col" class="px-4 py-3">(column)</th>
+                                }
+                            }
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-stone-100 text-stone-600">
+                        #[key(order.id)]
+                        for order in Shop.orders() {
+                            <tr class="hover:bg-stone-50">
+                                <td class="px-4 py-3 font-medium text-stone-900">
+                                    (order.number)
+                                </td>
+                                <td class="px-4 py-3">
+                                    <time datetime=(order.placed_at.iso())>
+                                        (order.placed_at.short())
+                                    </time>
+                                </td>
+                                <td class="px-4 py-3 text-stone-900">(order.customer)</td>
+                                <td class="px-4 py-3 text-stone-500">(order.email)</td>
+                                <td class="px-4 py-3">(order.country)</td>
+                                <td class="px-4 py-3 text-right tabular-nums">
+                                    (order.items)
+                                </td>
+                                <td class="px-4 py-3">
+                                    status_badge(status: order.status)
+                                </td>
+                                <td
+                                    class="px-4 py-3 text-right font-medium tabular-nums text-stone-900"
+                                >
+                                    (Money { cents: order.total_cents })
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    }
+}

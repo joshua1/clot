@@ -1,0 +1,308 @@
+namespace mail
+
+// The connection to an SMTP server, over TCP and TLS. Adapted from vein, https://github.com/igbanam/vein at commit b4f1add,
+// Copyright (c) 2026 Owajigbanam Ogbuluijah, MIT (`LICENSE-vein`).
+
+priv linear enum Socket { Plain { fd: std.os.Fd }, Tls { stream: tls.io.Stream }, Closed }
+/// A connection: its socket, what the server sent that isn't read yet, how long a step may take, and until when the reply
+/// has to be there.
+priv struct Link { priv socket: Socket, priv unread: Vec<u8>, priv start: u64, priv step: u64, priv reply_by: u64 }
+
+/// The next whole line without its end, or `.None` when its end isn't there yet.
+priv fn next_line(mut unread: Vec<u8>, mut start: u64) -> Option<str> fails { Error } {
+    let n = unread.len()
+    let i = start
+    while i < n && unread[i] != 10 { i += 1 }
+    if i - start > REPLY_LINE + 2 { fail not_sent("the server answered with something that isn't SMTP") }
+    if i == n { return .None }
+    let stop = if i > start && unread[i - 1] == 13 { i - 1 } else { i }
+    let line = std.text.from_utf8_slice(unread[start..stop]) catch { _ => fail not_sent("the server answered with something that isn't text") }
+    start = i + 1
+    if start == n { unread.clear(); start = 0 }
+    .Some(line)
+}
+
+priv const CLOSED: str = "the server closed the connection"
+priv const SLOW: str = "the server took too long"
+
+priv layer Wire.On(link: view std.sync.Mutex<Link>): Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn send(bytes: [u8]) fails { Error } {
+        let by = in_time(link.with { l => l.step })
+        let (back, result) = socket_send(take_socket(link), bytes, by)
+        put_socket(link, move back)
+        if result is .Err(e) { fail e }
+    }
+    fn begin_reply(to_mail: bool) {
+        let step = link.with { l => l.step }
+        let by = in_time(if to_mail { std.num.max(step, 600_000_000_000) } else { step })
+        link.with { mut l => l.reply_by = by }
+    }
+    fn line() -> str fails { Error } {
+        loop {
+            let next: Result<Option<str>, Error> = link.with { mut l => try next_line(mut l.unread, mut l.start) }
+            match next {
+                .Ok(.Some(text)) => return text
+                .Ok(.None) => {}
+                .Err(e) => fail e
+            }
+            let more = std.bytes.Bytes.with_capacity(4096)
+            let (back, result) = socket_read(take_socket(link), mut more, link.with { l => l.reply_by })
+            put_socket(link, move back)
+            if result is .Err(e) { fail e }
+            link.with { mut l => for c in more.view_of() { l.unread.push(c) } }
+        }
+        ""
+    }
+    fn secure(host: str) fails { Error } {
+        // What came before TLS would count as said by the server that proves who it is.
+        if link.with({ l => l.start < l.unread.len() }) { fail not_sent("the server went on before TLS began") }
+        make_secure(link, host)?
+    }
+    fn is_secure() -> bool { link.with { l => l.socket is .Tls { .. } } }
+}
+
+priv fn in_time(step: u64) -> u64 needs { std.sys.Clock } { std.u64.saturating_add(std.sys.Clock.now(), step) }
+priv fn take_socket(link: view std.sync.Mutex<Link>) -> Socket { link.with { mut l => std.mem.replace(mut l.socket, .Closed) } }
+priv fn put_socket(link: view std.sync.Mutex<Link>, move socket: Socket) needs { std.sys.Net } { close_socket(link.with { mut l => std.mem.replace(mut l.socket, move socket) }) }
+priv fn close_socket(move socket: Socket) needs { std.sys.Net } {
+    match move socket {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Tls { stream } => { let _ = stream.shutdown_write().close() }
+        .Closed => {}
+    }
+}
+priv fn hang_up(move link: std.sync.Mutex<Link>) needs { std.sys.Net } {
+    let Link { socket, unread: _, start: _, step: _, reply_by: _ } = std.sync.Mutex.into_inner(move link)
+    close_socket(move socket)
+}
+
+/// Connects, to the first of the server's addresses that answers.
+priv fn dial(s: Smtp) -> std.sync.Mutex<Link> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let step: u64 = if s.patience.ns <= 0 { 1 } else { s.patience.ns.to_u64() }
+    let by = in_time(step)
+    for addr in addresses(s.host, s.to_port)? {
+        let now = std.sys.Clock.now()
+        if now >= by { fail not_sent(SLOW) }
+        let left = by - now
+        let limit = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(limit))?) } catch { _ => .None }
+        match move got {
+            .Some(fd) => {
+                if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { std.sys.Net.close_quiet(move fd); continue }
+                return std.sync.Mutex.new(Link { socket: .Plain { fd }, unread: [], start: 0, step, reply_by: 0 })
+            }
+            .None => {}
+        }
+    }
+    fail not_sent("nothing answers at ${printable(s.host)}:${s.to_port}")
+}
+priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    // `localhost` is this machine, whatever a name server says (RFC 6761).
+    let names: Vec<str> = if host == "localhost" { ["127.0.0.1", "::1"] } else if numeric(host, port) is .Some(_) { [host.clone()] }
+        else { std.sys.Dns.resolve(host) catch { _ => fail not_sent("there is no server called `${printable(host)}`") } }
+    let out: Vec<std.sys.SocketAddr> = []
+    for name in names { if numeric(name, port) is .Some(a) { out.push(a) } }
+    out
+}
+priv fn numeric(text: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if (try std.sys.Ipv4Addr.parse(text)) is .Ok(a) { return .Some(std.sys.SocketAddr.v4(a, port)) }
+    if (try std.sys.Ipv6Addr.parse(text)) is .Ok(a) { return .Some(std.sys.SocketAddr.v6(a, port)) }
+    .None
+}
+
+/// Waits until the socket is ready, and gives what went wrong otherwise.
+priv fn wait_ready(fd: std.os.BorrowedFd, want: std.sys.Interest, by: u64) -> Option<Error> needs { std.sys.Poll, std.sys.Clock } {
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let .Ok(poll) = opened else { return .Some(not_sent("the system has no room for a connection")) }
+    defer close_poller(mut poll)
+    if (try std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, want)).is_err() { return .Some(not_sent("the system has no room for a connection")) }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= by { return .Some(not_sent(SLOW)) }
+        events.clear()
+        match try std.sys.Poll.wait(mut poll, mut events, .Some(by - now)) {
+            .Ok(n) => if n > 0 { return .None }
+            .Err(e) => if !e.is_interrupted() { return .Some(not_sent("the connection broke")) }
+        }
+    }
+    .None
+}
+priv fn close_poller(mut poll: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut poll) ?? () }
+priv fn would_block(e: std.sys.IoError) -> bool {
+    if e.kind is .WouldBlock { return true }
+    if e.kind is .Other { code } { return code == std.os.EAGAIN }
+    false
+}
+
+priv fn socket_send(move socket: Socket, bytes: [u8], by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move socket {
+        .Plain { fd } => { let r = try plain_send(fd, bytes, by); (.Plain { fd }, r) }
+        .Tls { stream } => tls_send(move stream, bytes, by)
+        .Closed => (.Closed, .Err(not_sent(CLOSED)))
+    }
+}
+priv fn plain_send(fd: std.os.Fd, bytes: [u8], by: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let none: [u8; 0] = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let moved: Option<u64> = try { .Some(std.sys.Net.send_vectored2(fd, bytes[at..], none)?) } catch {
+            e => if e.is_interrupted() { .Some(0) } else if would_block(e) { .None } else { fail not_sent(CLOSED) }
+        }
+        match moved {
+            .Some(n) => at += n
+            .None => if wait_ready(fd.borrow(), std.sys.Interest.of(.Writable), by) is .Some(e) { fail e }
+        }
+    }
+}
+priv fn tls_send(move stream: tls.io.Stream, bytes: [u8], by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (s: tls.io.Stream = move stream, at: u64 = 0) {
+        if at < bytes.len() {
+            let (next, flow): (tls.io.Stream, tls.io.Flow) = s.write(bytes[at..std.num.min(at + 16384, bytes.len())])
+            match flow {
+                .Moved { n } => {
+                    if n == 0 { break (.Tls { stream: next }, .Err(not_sent(CLOSED))) }
+                    continue(next, at + n)
+                }
+                .Blocked => s = next
+                .Ended => break (.Tls { stream: next }, .Err(not_sent(CLOSED)))
+                .Failed { .. } => break (.Tls { stream: next }, .Err(not_sent("the connection broke")))
+            }
+        } else {
+            match s.flush() {
+                .Done => break (.Tls { stream: s }, .Ok(()))
+                .Pending => {}
+                .Failed { .. } => break (.Tls { stream: s }, .Err(not_sent("the connection broke")))
+            }
+        }
+        if wait_ready(s.borrow_fd(), std.sys.Interest.of(.Writable), by) is .Some(e) { break (.Tls { stream: s }, .Err(e)) }
+        continue(s, at)
+    }
+}
+
+/// Reads at least one byte.
+priv fn socket_read(move socket: Socket, mut more: std.bytes.Bytes, by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move socket {
+        .Plain { fd } => { let r = try plain_read(fd, mut more, by); (.Plain { fd }, r) }
+        .Tls { stream } => tls_read(move stream, mut more, by)
+        .Closed => (.Closed, .Err(not_sent(CLOSED)))
+    }
+}
+priv fn plain_read(fd: std.os.Fd, mut more: std.bytes.Bytes, by: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut more, 4096)?) } catch {
+            e => if e.is_interrupted() || would_block(e) { .None } else { fail not_sent(CLOSED) }
+        }
+        match got {
+            .Some(0) => fail not_sent(CLOSED)
+            .Some(_) => return
+            .None => if wait_ready(fd.borrow(), std.sys.Interest.of(.Readable), by) is .Some(e) { fail e }
+        }
+    }
+}
+priv fn tls_read(move stream: tls.io.Stream, mut more: std.bytes.Bytes, by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (s: tls.io.Stream = move stream) {
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = s.read(mut more)
+        match flow {
+            .Moved { .. } => break (.Tls { stream: next }, .Ok(()))
+            .Ended => break (.Tls { stream: next }, .Err(not_sent(CLOSED)))
+            .Failed { .. } => break (.Tls { stream: next }, .Err(not_sent("the connection broke")))
+            .Blocked => {
+                let want = if next.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+                if wait_ready(next.borrow_fd(), want, by) is .Some(e) { break (.Tls { stream: next }, .Err(e)) }
+                continue(next)
+            }
+        }
+    }
+}
+
+/// The TLS handshake. The server has to prove that it's `host`, with a certificate the system trusts.
+priv fn make_secure(link: view std.sync.Mutex<Link>, host: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let step = link.with { l => l.step }
+    let by = in_time(step)
+    let name: tls.ServerName = tls.ServerName.parse(host) catch { _ => fail not_sent("TLS needs the server's name, and `${printable(host)}` isn't one", false) }
+    let roots: tls.TrustStore = tls.TrustStore.system() catch { _ => fail not_sent("the system has no certificates to trust", false) }
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let drawn: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail not_sent("the system gave no random bytes") }
+    let random = std.bytes.Bytes.from_vec(move drawn)
+    defer random.zeroize()
+    if random.len() != 32 { fail not_sent("the system gave no random bytes") }
+    let _ = std.slice.copy_bytes(mut seed, random.view_of())
+    let fd: std.os.Fd = match take_socket(link) {
+        .Plain { fd } => fd
+        other => { put_socket(link, move other); fail not_sent(CLOSED) }
+    }
+    let first = tls.io.Handshake.client(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall(), std.sys.Clock.now() / 1_000_000, step / 1_000_000 + 1)
+    let opened: Result<tls.io.Stream, Error> = loop (h: tls.io.Handshake = move first) {
+        let step: Result<tls.io.Drive, tls.io.HandshakeError> = try h.drive(std.sys.Clock.now() / 1_000_000)
+        match move step {
+            .Err(.Timeout) => break .Err(not_sent(SLOW))
+            .Err(_) => break .Err(not_sent("no TLS connection came about: the server's certificate isn't one to trust for `${printable(host)}`, or it has no TLS 1.3"))
+            .Ok(.Open { stream }) => break .Ok(stream)
+            .Ok(.Waiting { hs: next }) => {
+                let want = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                if wait_ready(next.borrow_fd(), want, by) is .Some(e) { next.close(); break .Err(e) }
+                continue(next)
+            }
+        }
+    }
+    match move opened { .Ok(stream) => put_socket(link, .Tls { stream }), .Err(e) => fail e }
+}
+
+/// A connection that waits for the next mail.
+priv linear struct Idle { priv link: std.sync.Mutex<Link>, priv offers: Offers, priv since: u64 }
+/// How many wait at most, and for how long.
+priv const IDLE_MOST: u64 = 10
+priv const IDLE_FOR: u64 = 60_000_000_000
+
+/// Sends mails to an SMTP server. A connection is kept for a minute after a mail, so that the next one is quick.
+pub layer SmtpTransport(settings: Smtp): Transport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let waiting: std.sync.Mutex<Vec<Idle>> = std.sync.Mutex.new(Vec.new_linear<Idle>())
+    defer finish(move waiting)
+    fn send(m: Mail) -> Receipt fails { Error } {
+        let ready = m.clone().stamped()?
+        let one = connected(waiting, settings)?
+        let Idle { link, offers, since: _ } = move one
+        let result: Result<(), Error> = provide { Wire.On(link) } { try hand_over(ready, ready.formatted(), offers) }
+        if result is .Err(e) { hang_up(move link); fail e }
+        keep(waiting, Idle { link, offers, since: std.sys.Clock.now() })
+        Receipt { id: ready.message_id.clone() }
+    }
+}
+/// A connection that mails can go over: one that waits and still answers, or a new one.
+priv fn connected(waiting: view std.sync.Mutex<Vec<Idle>>, s: Smtp) -> Idle needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let all = Vec.new_linear<Idle>()
+    let now = std.sys.Clock.now()
+    loop {
+        waiting.with { mut w => match try w.pop_linear() { .Ok(one) => all.push_linear(move one), .Err(_) => {} } }
+        match try all.pop_linear() {
+            .Err(_) => break
+            .Ok(one) => {
+                let Idle { link, offers, since } = move one
+                let answers = now - since < IDLE_FOR && answering(link)
+                if answers { hang_up_all(move all); return Idle { link, offers, since } }
+                hang_up(move link)
+            }
+        }
+    }
+    hang_up_all(move all)
+    let link = dial(s)?
+    let greeted: Result<Offers, Error> = provide { Wire.On(link) } { try greet(s) }
+    match greeted {
+        .Ok(offers) => Idle { link, offers, since: now }
+        .Err(e) => { hang_up(move link); fail e }
+    }
+}
+priv fn answering(link: view std.sync.Mutex<Link>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } { let r = provide { Wire.On(link) } { try still_there() }; r.is_ok() }
+priv fn still_there() needs { Wire } fails { Error } { command("NOOP")?; let _ = expect(250)? }
+priv fn keep(waiting: view std.sync.Mutex<Vec<Idle>>, move one: Idle) needs { std.sys.Net } {
+    let more = Vec.new_linear<Idle>()
+    more.push_linear(move one)
+    waiting.with { mut w => if w.len() < IDLE_MOST { match try more.pop_linear() { .Ok(x) => w.push_linear(move x), .Err(_) => {} } } }
+    hang_up_all(move more)
+}
+priv fn finish(move waiting: std.sync.Mutex<Vec<Idle>>) needs { std.sys.Net } { hang_up_all(std.sync.Mutex.into_inner(move waiting)) }
+priv fn hang_up_all(move all: Vec<Idle>) needs { std.sys.Net } {
+    for one in move all { let Idle { link, offers: _, since: _ } = move one; hang_up(move link) }
+}

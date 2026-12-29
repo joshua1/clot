@@ -1,0 +1,71 @@
+namespace clot
+
+pub struct Signal { pub id: str, pub value: i64 }
+pub fn Signal.get(s: Signal) -> i64 { s.value }
+
+pub struct Attrs { pub src: str = "" }
+
+@deriver(derive_view, attrs: Attrs, uses: [Signal, Signal.get, clot.js_signal, clot.show_i64, clot.join])
+pub trait View { fn render(v: Self) -> str }
+
+pub fn clot.js_signal(s: Signal) -> str { "cx.signal('${s.id}')" }
+pub fn clot.show_i64(n: i64) -> str { "$n" }
+pub fn clot.join(parts: Vec<str>) -> str { std.text.join(parts, "") }
+
+pub fn derive_view(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { view_plan(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// `$( a.get() + b )` only, enough to show both sides coming from one parse at compile time.
+priv fn view_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let src = std.meta.attr_str(std.meta.def_attrs(s, s.target), "src", "")?
+    let b = std.meta.builder(s)
+    let get = std.meta.declared_use(s, "clot.Signal.get")?
+    let js = std.meta.declared_use(s, "clot.js_signal")?
+    let show = std.meta.declared_use(s, "clot.show_i64")?
+    let join = std.meta.declared_use(s, "clot.join")?
+    let fields = s.fields()
+    let me = std.meta.param(mut b, 0)
+    let parts: Vec<std.meta.Expr> = []
+    let rest: str = src.clone()
+    while (try rest.find("$(")).ok() is .Some(at) {
+        parts.push(std.meta.str_lit(mut b, rest[..at].clone()))
+        let tail: str = rest[at + 2..].clone()
+        let end: u64 = (try tail.find(" )")).ok() ?? fail std.meta.Refused { field: "", reason: "an expression is never closed" }
+        let inside: str = tail[..end].clone()
+        let sum: Option<std.meta.Expr> = .None
+        parts.push(std.meta.str_lit(mut b, "<!--expr:"))
+        let first = true
+        for raw in inside.split("+") {
+            let term = raw.trim()
+            let name = term.replace(".get()", "")
+            if !(fields.any { f => f.name == name }) {
+                fail std.meta.Refused { field: "", reason: "`$name` is not a field of this view" }
+            }
+            let read = std.meta.field_expr(mut b, me, name)
+            let value = if term.ends_with(".get()") { quote { $get($read) } } else { read }
+            if !first { parts.push(std.meta.str_lit(mut b, " + ")) }
+            if term.ends_with(".get()") {
+                parts.push(quote { $js($read) })
+                parts.push(std.meta.str_lit(mut b, ".get()"))
+            } else {
+                parts.push(quote { $show($read) })
+            }
+            sum = match sum {
+                .Some(l) => .Some(quote { $l + $value })
+                .None => .Some(value)
+            }
+            first = false
+        }
+        parts.push(std.meta.str_lit(mut b, "-->"))
+        if sum is .Some(e) { parts.push(quote { $show($e) }) }
+        parts.push(std.meta.str_lit(mut b, "<!--/expr-->"))
+        rest = tail[end + 2..].clone()
+    }
+    parts.push(std.meta.str_lit(mut b, rest))
+    let list: std.meta.Expr = quote { [..$parts] }
+    let body: std.meta.Expr = quote { $join($list) }
+    std.meta.emit_one(b, "render", .Default, body)
+}

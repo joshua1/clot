@@ -1,0 +1,28 @@
+namespace clotrpc
+
+/// Why a call failed, as the browser sees it. `code` is blood-rpc's, such as `not_found`.
+@derive(Eq, Show, clotweb.Js)
+pub struct Failure { pub code: str, pub message: str }
+
+/// What `rpc.call(ADD, input)` in `$$(...)` is checked against. It is never run: the call happens in
+/// the browser.
+pub fn call<I, O>(_proc: rpc.Proc<I, O>, _input: I) -> Result<O, Failure> { clotweb.unanswered() }
+
+/// Answers one such call. The compiler writes the call to this, with the app's `#[rpc]` layer in
+/// scope. The input is checked the way blood-rpc checks it, so a bad one is an `invalid_input`
+/// with its explanation. The app's observer hears of every failure, as it does of other programs' calls.
+pub fn answer<I, O: clotweb.Js + std.Json>(mut o: clotweb.Out, proc: rpc.Proc<I, O>, args: clotweb.Sent, req: http.Request) needs { rpc.App, rpc.Observer } fails { clotweb.Unfit } {
+    args.expect(1)?
+    let input = args.plain(0)?
+    let result: Result<O, Failure> = try { .Ok(std.json.decode<O>(rpc.dispatch(req, proc.name, input)?)?) } catch {
+        rpc.Error { code, message, rpc_code, detail, .. } => {
+            rpc.Observer.on_error(rpc.ErrorEvent { source: .Call, method: proc.name.clone(), code: rpc_code ?? code.rpc_code(), message: message.clone(), domain: .Some(code), detail })
+            .Err(Failure { code: std.json.encode(code).replace("\"", ""), message })
+        }
+        std.json.Bad { .. } => {
+            rpc.Observer.on_error(rpc.ErrorEvent { source: .Call, method: proc.name.clone(), code: rpc.INTERNAL_ERROR, message: "the result isn't this procedure's output" })
+            .Err(Failure { code: "internal", message: "Internal error" })
+        }
+    }
+    clotweb.give(mut o, result)
+}

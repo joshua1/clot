@@ -1,0 +1,619 @@
+namespace clotweb
+
+// The thread that reads and writes every WebSocket, so that one with nothing to say costs no thread. There are
+// two kinds: those of an app's own routes, whose messages go to and from a run, and those the browser
+// script keeps for a page that calls `connected()`. Over the latter it asks for pages and shards, and gets what
+// they show for as long as they are open. That protocol is Topcoat's.
+
+/// A connection on its way to the hub.
+priv linear struct Arrival { priv wire: http.DetachedConn, priv serial: u64, priv app: bool, priv headers: str, priv refused: bool }
+
+/// What a route's WebSocket and the hub leave for each other.
+priv struct Post {
+    priv run: RunId
+    priv protocol: str
+    priv inbox: Vec<Message> = []
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The route has taken the connection.
+    priv used: bool = false
+    /// Nothing more comes from the other side.
+    priv over: bool = false
+    /// The route is done, and this is what the other side is told.
+    priv bye: Option<CloseFrame> = .None
+    /// The hub has let go of the connection, and the thread of its route is done with it.
+    priv dropped: bool = false
+    priv done: bool = false
+    /// How many bytes of messages the route hasn't taken yet. With too many, nothing more is read until it has.
+    priv held: u64 = 0
+    priv full: bool = false
+}
+
+/// The largest frame and the largest message, as in Topcoat.
+priv const FRAME_MAX: u64 = 16_777_216
+priv const MESSAGE_MAX: u64 = 67_108_864
+/// What the browser script sends is small.
+priv const ASK_MAX: u64 = 4_194_304
+/// Nothing more is taken in or sent out for a connection that has this much waiting.
+priv const BACKLOG: u64 = 1_048_576
+priv const INBOX_MAX: u64 = 256
+/// What a page asks for that isn't finished yet, as in Topcoat.
+priv const RUNS_MAX: u64 = 64
+/// A page's connection that has been quiet for this long is asked whether anyone is there.
+priv const QUIET_NS: u64 = 30_000_000_000
+/// How long the other side has to agree that a connection is closed.
+priv const BYE_NS: u64 = 2_000_000_000
+priv const TICK_NS: u64 = 250_000_000
+
+/// What the hub knows about a connection.
+priv linear struct Conn {
+    priv fd: std.os.Fd, priv serial: u64, priv app: bool, priv headers: str
+    priv rx: std.bytes.Bytes, priv tx: std.bytes.Bytes
+    /// The message whose frames are coming in, and the kind of its first frame, or 0.
+    priv parts: std.bytes.Bytes, priv kind: u8 = 0
+    /// What a page has asked for, by the browser's number.
+    priv runs: Vec<(u64, Reply)>
+    /// A close frame was sent, and until when an answer is waited for.
+    priv closing: Option<u64> = .None
+    /// The other side has sent one. Its route has until then to answer what came before.
+    priv parting: Option<(u64, CloseFrame)> = .None
+    priv dead: bool = false
+    priv heard_at: u64, priv asked: bool = false
+    /// What the poller watches for.
+    priv watched: std.sys.Interest, priv paused: bool = false
+}
+
+pub fn Lines.has_room(l: Lines, app: bool) -> bool { l.board.with { mut b => !b.closed && b.sockets_open < MOST_SOCKETS && (!app || b.count < b.most) } }
+pub fn Lines.wake_hub(l: Lines) { l.hub.with { mut w => match w { .Some(x) => x.wake(), .None => {} } } }
+/// Notes that there is something to do for a connection.
+priv fn mark_due(mut b: Board, serial: u64) { let _ = b.due.insert(serial) }
+/// Closes a connection that nobody takes over any more.
+priv fn turn_away(move a: Arrival) needs { std.sys.Net } {
+    let Arrival { wire, serial: _, app: _, headers: _, refused: _ } = move a
+    wire.close()
+}
+
+/// Takes over a connection that was accepted.
+pub fn Lines.take_guest(l: Lines, from: http.ConnId, move wire: http.DetachedConn) -> Option<http.DetachedConn> {
+    let .Some(guest) = l.board.with { mut b => b.guests.remove(from.slot) } else { return .Some(wire) }
+    let Guest { conn, door, req, protocol } = move guest
+    // One that broke before it was handed over leaves its place behind.
+    if conn != from.raw() { return .Some(wire) }
+    let serial = std.sync.next_unique_id()
+    let headers = kept_headers(req)
+    let (app, refused) = match door {
+        .Page => { wipe(mut req); (false, false) }
+        .App { id } => (true, l.begin(Reply { connection: serial, request: 0, socket: true }, 0, 0, [], [], .Route { id, req }, .None, .Some((serial, protocol))).is_none())
+    }
+    l.board.with { mut b => b.sockets_open += 1 }
+    match l.arrivals.send(Arrival { wire, serial, app, headers, refused }) {
+        .Ok(_) => { l.wake_hub(); .None }
+        .Err(e) => {
+            let back = match move e { .Full { item } => item, .Closed { item } => item }
+            let Arrival { wire, serial: _, app: _, headers: _, refused: _ } = move back
+            .Some(wire)
+        }
+    }
+}
+
+/// A program that has nothing to read yet, or no room to write, isn't an error.
+priv fn is_retryable(e: std.sys.IoError) -> bool {
+    match e.kind { .WouldBlock => true, .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR, _ => e.is_interrupted() }
+}
+
+/// Closes a connection from this side.
+priv fn say_bye(mut c: Conn, why: CloseFrame, now: u64) {
+    if c.closing.is_some() { return }
+    close_frame(mut c.tx, why)
+    // There is nothing to wait for when both sides have said it.
+    c.closing = .Some(if c.parting.is_some() { now } else { now + BYE_NS })
+}
+/// Sends what is waiting, as far as the connection takes it.
+priv fn flush(mut c: Conn) needs { std.sys.Net } {
+    while !c.tx.is_empty() && !c.dead {
+        match try std.sys.Net.send_vectored2(c.fd, c.tx.view_of(), "") {
+            .Ok(n) => { if n == 0 { c.dead = true } else { c.tx.consume(n) } }
+            .Err(e) => { if !is_retryable(e) { c.dead = true }; return }
+        }
+    }
+}
+
+/// Sends what there is for a connection.
+priv fn serve_conn(l: Lines, mut c: Conn, now: u64) needs { std.sys.Net } {
+    let rounds: u64 = 0
+    loop {
+        rounds += 1
+        // One that takes everything at once doesn't keep the others waiting.
+        if rounds > 16 {
+            l.board.with { mut b => mark_due(mut b, c.serial) }
+            l.wake_hub()
+            return
+        }
+        flush(mut c)
+        if c.dead || !c.tx.is_empty() { return }
+        if c.app { fill_app(l, mut c, now) } else { fill_page(l, mut c) }
+        if c.tx.is_empty() { break }
+    }
+    // Everything is sent, a goodbye too.
+    if c.closing is .Some(until) { if now >= until { c.dead = true } }
+}
+priv fn fill_app(l: Lines, mut c: Conn, now: u64) {
+    let serial = c.serial
+    let (out, bye, full) = l.board.with { mut b =>
+        if b.sockets.remove(serial) is .Some(p) {
+            let out = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+            if !out.is_empty() { call_run(mut b, l, p.run) }
+            let (bye, full) = (p.bye.clone(), p.full)
+            b.sockets.insert(serial, p)
+            (out, bye, full)
+        } else { (std.bytes.Bytes.new(), Option.Some(CloseFrame { code: 1000 }), false) }
+    }
+    if c.closing.is_none() { c.tx.push_bytes(out) }
+    c.paused = full
+    if bye is .Some(why) { say_bye(mut c, why, now) }
+}
+/// Puts each line a page's answer has ready in a message of its own, with the number the browser gave it.
+priv fn fill_page(l: Lines, mut c: Conn) {
+    let i: u64 = 0
+    while i < c.runs.len() && c.tx.len() < BACKLOG {
+        let (run, flight) = c.runs[i]
+        let lines = std.bytes.Bytes.new()
+        let step = l.pull(flight, mut lines)
+        send_lines(mut c.tx, run, lines)
+        if step is .Wait { i += 1 } else { c.runs = c.runs.filter { r => r.0 != run } }
+    }
+}
+priv fn send_lines(mut tx: std.bytes.Bytes, run: u64, lines: [u8]) {
+    let from: u64 = 0
+    while from < lines.len() {
+        let to = std.bytes.find_byte(lines, from, lines.len(), '\n')
+        let text = std.bytes.Bytes.with_capacity(to - from + 40)
+        text.push_str("{\"run\":")
+        text.push_u64(run)
+        text.push_str(",\"frame\":")
+        text.push_bytes(lines[from..to])
+        text.push_byte('}')
+        http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_TEXT, text, .None)
+        from = to + 1
+    }
+}
+/// Tells the browser script that something it asked for has failed.
+priv fn send_error(mut tx: std.bytes.Bytes, run: Option<u64>, status: u16) {
+    let text = if run is .Some(n) { "{\"run\":$n,\"frame\":{\"t\":\"error\",\"status\":$status}}" } else { "{\"frame\":{\"t\":\"error\",\"status\":$status}}" }
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_TEXT, text, .None)
+}
+
+/// Reads what has come in.
+priv fn read_conn(l: Lines, pages: Lane, t: Table, mut c: Conn, now: u64) needs { std.sys.Net } {
+    // One connection doesn't hold up the others: what is left is read the next time.
+    for _i in 0..16 {
+        if c.dead || c.paused { return }
+        match try std.sys.Net.recv_upto(c.fd, mut c.rx, 65_536) {
+            .Ok(n) => {
+                if n == 0 { c.dead = true; return }
+                c.heard_at = now
+                take_frames(l, pages, t, mut c, now)
+            }
+            .Err(e) => { if !is_retryable(e) { c.dead = true }; return }
+        }
+    }
+}
+/// Takes the whole frames that have come in.
+priv fn take_frames(l: Lines, pages: Lane, t: Table, mut c: Conn, now: u64) {
+    let at: u64 = 0
+    let most = if c.app { FRAME_MAX } else { ASK_MAX }
+    while !c.dead && !c.paused {
+        match http.ws_decode_frame(c.rx.view_of()[at..], most) {
+            .Incomplete => break
+            .TooLarge { .. } => { cut_off(l, mut c, 1009, now); break }
+            .Malformed => { cut_off(l, mut c, 1002, now); break }
+            .Frame { frame, consumed } => {
+                at += consumed
+                // A browser hides what it sends from machines in between that might take it for something else.
+                if !frame.masked { cut_off(l, mut c, 1002, now); break }
+                take_frame(l, pages, t, mut c, frame, now)
+            }
+        }
+    }
+    c.rx.consume(at)
+}
+/// Ends a connection whose other side doesn't keep to the rules.
+priv fn cut_off(l: Lines, mut c: Conn, code: u16, now: u64) {
+    say_bye(mut c, CloseFrame { code }, now)
+    if c.app { l.hang_up(c.serial, CloseFrame { code }) }
+}
+priv fn take_frame(l: Lines, pages: Lane, t: Table, mut c: Conn, frame: http.WsFrame, now: u64) {
+    let http.WsFrame { fin, opcode, payload, .. } = frame
+    if opcode == http.WS_OPCODE_PING {
+        if c.closing.is_none() { http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PONG, payload, .None) }
+        if c.app { l.deliver(mut c, .Ping(payload.clone())) }
+        return
+    }
+    if opcode == http.WS_OPCODE_PONG {
+        // The answer to a question of clot's own.
+        if c.asked { c.asked = false } else if c.app { l.deliver(mut c, .Pong(payload.clone())) }
+        return
+    }
+    if opcode == http.WS_OPCODE_CLOSE {
+        if c.parting.is_some() { return }
+        let .Some(why) = closed_with(payload) else { cut_off(l, mut c, 1002, now); return }
+        c.parting = .Some((now + BYE_NS, why.clone()))
+        // Both sides have said it now.
+        if c.closing.is_some() { c.closing = .Some(now); return }
+        if !c.app { say_bye(mut c, why, now); return }
+        l.deliver(mut c, .Close(if why.code == NO_CODE { .None } else { .Some(why) }))
+        l.no_more(c.serial)
+        return
+    }
+    if c.closing.is_some() || c.parting.is_some() { return }
+    if (opcode == http.WS_OPCODE_CONTINUATION) == (c.kind == 0) { cut_off(l, mut c, 1002, now); return }
+    if c.parts.len() + payload.len() > (if c.app { MESSAGE_MAX } else { ASK_MAX }) { cut_off(l, mut c, 1009, now); return }
+    if c.kind == 0 { c.kind = opcode }
+    c.parts.push_bytes(payload)
+    if !fin { return }
+    let all = std.mem.replace(mut c.parts, std.bytes.Bytes.new())
+    let kind = std.mem.replace(mut c.kind, 0u8)
+    if kind == http.WS_OPCODE_BINARY {
+        if c.app { l.deliver(mut c, .Binary(std.bytes.Bytes.into_vec(move all))) }
+        return
+    }
+    let text: Option<str> = try all.into_str()
+    let .Some(said) = text else { cut_off(l, mut c, 1007, now); return }
+    if c.app { l.deliver(mut c, .Text(said)) } else { take_ask(l, pages, t, mut c, said) }
+}
+/// What a close frame says, or nothing when that isn't allowed.
+priv fn closed_with(payload: [u8]) -> Option<CloseFrame> {
+    if payload.is_empty() { return .Some(CloseFrame { code: NO_CODE }) }
+    if payload.len() == 1 { return .None }
+    let code = (payload[0].to_u16() << 8) | payload[1].to_u16()
+    let fine = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+    if !fine { return .None }
+    (try std.text.from_utf8_slice(payload[2..payload.len()])).ok().map { move reason => CloseFrame { code, reason } }
+}
+/// Passes a message on to the route.
+pub fn Lines.deliver(l: Lines, mut c: Conn, move m: Message) {
+    let serial = c.serial
+    c.paused = l.board.with { mut b =>
+        if b.sockets.remove(serial) is .Some(p) {
+            p.held += match m { .Text(x) => x.len(), .Binary(x) => x.len(), _ => 0u64 }
+            if !p.over { p.inbox.push(m) }
+            p.full = p.held >= BACKLOG || p.inbox.len() >= INBOX_MAX
+            let full = p.full
+            call_run(mut b, l, p.run)
+            b.sockets.insert(serial, p)
+            full
+        } else { false }
+    }
+}
+/// The other side sends nothing more.
+pub fn Lines.no_more(l: Lines, serial: u64) {
+    l.board.with { mut b =>
+        if b.sockets.remove(serial) is .Some(p) {
+            p.over = true
+            call_run(mut b, l, p.run)
+            b.sockets.insert(serial, p)
+        }
+    }
+}
+
+/// What the browser script asks for over a page's connection.
+priv enum Ask { Run { run: u64, method: str, path: str, headers: Vec<(str, str)>, body: str }, Stop(u64) }
+priv fn read_ask(text: str) -> Ask fails { Unfit } {
+    try {
+        let all = only_value(text)?
+        if all.get_field("stop")? is .Some(n) { return .Stop(n.as_u64()?) }
+        let headers: Vec<(str, str)> = []
+        let each = all.field("headers")?
+        while each.next_field()? is .Some(f) { headers.push((std.text.ascii_lower_str(f.key_str()?), f.value.as_str()?)) }
+        .Run { run: all.field("run")?.as_u64()?, method: all.field("method")?.as_str()?, path: all.field("path")?.as_str()?, headers, body: all.field("body")?.as_str()? }
+    } catch {
+        std.json.Bad { .. } => fail Unfit {}
+        _ => ?
+    }
+}
+/// Can it go in the first line of a request?
+priv fn is_word(text: str) -> bool {
+    let raw: [u8] = text
+    for c in raw { if c <= ' ' || c >= 127 { return false } }
+    true
+}
+/// The headers the browser script may send for one thing it asks for.
+priv const ASKED_WITH: [str; 3] = ["content-type", "x-topcoat-identity", "x-topcoat-runtime"]
+/// The request a page asks for over its connection, with the headers the connection was made with, or the status
+/// it's refused with.
+priv fn request_for(t: Table, kept: str, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Result<http.Request, u16> {
+    if !path.starts_with("/") || method.is_empty() || !is_word(method) || !is_word(path) { return .Err(400) }
+    let rx = std.bytes.Bytes.with_capacity(kept.len() + body.len() + path.len() + 256)
+    rx.push_str("$method $path HTTP/1.1\r\n$kept")
+    for (name, value) in headers {
+        if !among(ASKED_WITH, name) { return .Err(400) }
+        let raw: [u8] = value
+        for c in raw { if c < ' ' || c >= 127 { return .Err(400) } }
+        rx.push_str("$name: $value\r\n")
+    }
+    rx.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    let scan: u64 = 0
+    let wire = match http.next_request_with_limits(rx, mut scan, http.ConnLimits { max_body: ASK_MAX }) { .Whole { req } => req, _ => { return .Err(400) } }
+    let req = http.Request.from_wire(wire, move rx)
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let .Some(router) = t.whole else { return .Err(500) }
+    let (index, params) = match router.match_bytes(req.method(), req.path(), mut spans) {
+        .Found { index, param_count } => (index, param_count)
+        .WrongMethod { .. } => { return .Err(405) }
+        .NotFound => { return .Err(404) }
+    }
+    // The parts of the address are named by where they are in what was sent.
+    let start = req.head.target.off
+    for i in 0..params.to_u64() { req.params[i] = std.bytes.Span { off: spans[i].off + start, len: spans[i].len } }
+    req.param_count = params
+    req.route_id = index.to_u32()
+    req.match_status = 200
+    // Only pages and shards have something to show over a connection.
+    if req.route_id < ROUTE_PAGES || req.route_id >= ROUTE_CALLS { return .Err(404) }
+    .Ok(req)
+}
+priv fn take_ask(l: Lines, pages: Lane, t: Table, mut c: Conn, text: str) {
+    let asked: Option<Ask> = try read_ask(text)
+    match asked {
+        .None => send_error(mut c.tx, .None, 400)
+        .Some(.Stop(run)) => stop_run(l, mut c, run)
+        .Some(.Run { run, method, path, headers, body }) => {
+            let again = for r in c.runs { if r.0 == run { break true } } else { false }
+            if again { stop_run(l, mut c, run) }
+            if c.runs.len() >= RUNS_MAX { send_error(mut c.tx, .Some(run), 429); return }
+            match request_for(t, c.headers, method, path, headers, body) {
+                .Err(status) => send_error(mut c.tx, .Some(run), status)
+                .Ok(req) => {
+                    let flight = Reply { connection: c.serial, request: std.sync.next_unique_id(), socket: true }
+                    l.expect(flight)
+                    if ask_for(pages, Way { flight, connected: true }, move req) { c.runs.push((run, flight)) } else {
+                        l.forget(flight)
+                        send_error(mut c.tx, .Some(run), 503)
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn stop_run(l: Lines, mut c: Conn, run: u64) {
+    for r in c.runs { if r.0 == run { l.forget(r.1) } }
+    c.runs = c.runs.filter { r => r.0 != run }
+}
+/// Answers what a page asked for over its connection. It always gets something to send.
+priv fn answer_ask(req: http.Request, t: Table, l: view Lines, way: Way) needs { Pages, std.sys.Stdio } {
+    let meta = http.RequestMeta { route_id: req.route_id, match_status: 200 }
+    let no = refusal(route_of(meta, req, t.endpoints), req, t.endpoints)
+    let out = if no is .Some(why) { http.Outcome.Reply(respond(why)) } else { answer(meta, req, t, l, way) }
+    let text = std.bytes.Bytes.new()
+    match out {
+        .Pull { .. } => { return }
+        .Reply(r) => {
+            let fine = r.status >= 200 && r.status < 300
+            let to = r.header("Location") ?? ""
+            if fine && r.content_type == FRAMES_TYPE { text.push_bytes(r.body.as_bytes()) }
+            else if r.status >= 300 && r.status < 400 && !to.is_empty() { redirect_frame(mut text, to) }
+            else { text.push_str("{\"t\":\"error\",\"status\":${r.status}}\n") }
+        }
+        _ => text.push_str("{\"t\":\"error\",\"status\":500}\n")
+    }
+    l.open(way.flight, move text, [], [], true)
+}
+/// Makes room for an answer that is asked for over a connection. Nobody waits for one without it.
+pub fn Lines.expect(l: Lines, flight: Reply) { l.board.with { mut b => b.flights.insert(flight, Flight { waiting: 1, ready: std.bytes.Bytes.new(), frames: true }) } }
+
+/// What a route's WebSocket has received, and whether that is the end of it.
+pub fn Lines.received(l: Lines, serial: u64) -> (Vec<Message>, bool) {
+    let none: Vec<Message> = []
+    let (all, over, more) = l.board.with { mut b =>
+        if b.sockets.remove(serial) is .Some(p) {
+            let all = std.mem.replace(mut p.inbox, [])
+            let (over, more) = (p.over, p.full)
+            p.held = 0
+            p.full = false
+            b.sockets.insert(serial, p)
+            if more { mark_due(mut b, serial) }
+            (all, over, more)
+        } else { (none, true, false) }
+    }
+    if more { l.wake_hub() }
+    (all, over)
+}
+/// Sends a frame of a route's WebSocket, once there is room. `false` when nobody is there any more.
+pub fn Lines.post(l: Lines, id: RunId, serial: u64, bytes: [u8]) -> bool needs { Stacks } {
+    loop {
+        let step = l.board.with { mut b =>
+            let step = Put.Gone
+            if b.sockets.remove(serial) is .Some(p) {
+                if !p.dropped && p.bye.is_none() && !b.runs[id.slot].stopped {
+                    if p.out.len() >= BACKLOG { step = .Later } else {
+                        p.out.push_bytes(bytes)
+                        step = .Sent
+                    }
+                }
+                b.sockets.insert(serial, p)
+                if step == .Sent { mark_due(mut b, serial) }
+            }
+            step
+        }
+        match step {
+            .Sent => { l.wake_hub(); return true }
+            .Gone => return false
+            .Later => l.nap(id, .None)
+        }
+    }
+}
+/// Ends a route's WebSocket. The first to say why decides.
+pub fn Lines.hang_up(l: Lines, serial: u64, why: CloseFrame) {
+    l.board.with { mut b =>
+        if b.sockets.remove(serial) is .Some(p) {
+            if p.bye.is_none() { p.bye = .Some(why.clone()) }
+            p.over = true
+            b.sockets.insert(serial, p)
+            mark_due(mut b, serial)
+        }
+    }
+    l.wake_hub()
+}
+/// The route is done with its WebSocket. One it didn't take is closed with why: 4401 for a 401.
+priv fn finish_socket(mut b: Board, serial: u64, status: u16) {
+    let .Some(p) = b.sockets.remove(serial) else { return }
+    let code = if status == 500 { 1011 } else if p.used { 1000 } else if status == 503 { 1013 } else { 4000 + std.num.min(status, 999) }
+    if p.bye.is_none() { p.bye = .Some(CloseFrame { code }) }
+    p.over = true
+    p.done = true
+    if !p.dropped { b.sockets.insert(serial, p); mark_due(mut b, serial) }
+}
+
+/// Takes over a connection.
+priv fn admit(move a: Arrival, now: u64) -> Conn needs { std.sys.Net } {
+    let Arrival { wire, serial, app, headers, refused } = move a
+    let (fd, rx) = wire.into_fd()
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let c = Conn { fd, serial, app, headers, rx, tx: std.bytes.Bytes.new(), parts: std.bytes.Bytes.new(), runs: [], heard_at: now, watched: std.sys.Interest.empty() }
+    if refused { say_bye(mut c, CloseFrame { code: 1013 }, now) }
+    c
+}
+/// Watches a connection for what it waits for now.
+priv fn watch(mut poller: std.sys.Poller, mut c: Conn) needs { std.sys.Poll } {
+    let want = std.sys.Interest.empty()
+    if !c.paused { want = want.with(.Readable) }
+    if !c.tx.is_empty() { want = want.with(.Writable) }
+    if want == c.watched { return }
+    let (fd, token) = (c.fd.borrow().raw_fd(), std.sys.Token { raw: c.serial })
+    let done: Option<()> = if want.is_empty() { try std.sys.Poll.deregister(mut poller, fd) } else if c.watched.is_empty() { try std.sys.Poll.register(mut poller, fd, token, want) } else { try std.sys.Poll.modify(mut poller, fd, token, want) }
+    if done.is_none() { c.dead = true }
+    c.watched = want
+}
+/// Lets go of a connection that has ended, and of everything that was open for it.
+priv fn drop_conn(l: Lines, mut poller: std.sys.Poller, move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    if !c.watched.is_empty() { std.sys.Poll.deregister(mut poller, c.fd.borrow().raw_fd()) ?? () }
+    std.sys.Net.close_quiet(let_go_of(l, move c))
+}
+priv fn let_go_of(l: Lines, move c: Conn) -> std.os.Fd {
+    let Conn { fd, serial, app, runs, headers: _, rx: _, tx: _, parts: _, kind: _, closing: _, parting: _, dead: _, heard_at: _, asked: _, watched: _, paused: _ } = move c
+    for r in runs { l.forget(r.1) }
+    l.board.with { mut b =>
+        b.sockets_open -= 1
+        if app { if b.sockets.remove(serial) is .Some(p) {
+            p.over = true
+            p.dropped = true
+            call_run(mut b, l, p.run)
+            if !p.done { b.sockets.insert(serial, p) }
+        } }
+    }
+    fd
+}
+
+/// Sends what keeps quiet event streams alive.
+pub fn Lines.beat(l: Lines, now: u64) {
+    let due = l.board.with { mut b =>
+        let due = false
+        let next: Vec<(Reply, u64)> = Vec.with_capacity(b.beating.len())
+        for i in 0..b.beating.len() {
+            let (flight, at) = b.beating[i]
+            if now < at { next.push((flight, at)); continue }
+            let .Some(f) = b.flights.remove(flight) else { continue }
+            if f.beat is .Some(beat) {
+                if f.ready.is_empty() && now >= f.sent_at + beat.every {
+                    f.ready.push_bytes(beat.text)
+                    f.sent_at = now
+                    due = true
+                }
+                // One that ends is noticed within a minute.
+                next.push((flight, std.num.clamp(f.sent_at + beat.every, now + TICK_NS, now + 60_000_000_000)))
+            }
+            b.flights.insert(flight, f)
+        }
+        b.beating = next
+        due
+    }
+    if due { if l.server is .Some(h) { h.wake() } }
+}
+/// Stops everything that is open, so that the server can stop too.
+pub fn Lines.stop_open(l: Lines) { l.board.with { mut b => b.leaving = true; stop_all(mut b, l.calls) } }
+pub fn Lines.is_closed(l: Lines) -> bool { l.board.with { mut b => b.closed } }
+pub fn Lines.is_stopping(l: Lines) -> bool { match l.server { .Some(h) => h.is_stopping(), .None => false } }
+
+/// Reads and writes for every WebSocket until the server stops.
+priv fn hub(l: view Lines, pages: view Lane, t: Table) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    // An app that keeps nothing open has no WebSockets either.
+    if !l.has_live() { return }
+    let conns: Vec<Conn> = Vec.new_linear<Conn>()
+    try {
+        let poller = std.sys.Poll.open()?
+        let waker: Option<std.sys.Waker> = .Some(std.sys.Poller.waker(mut poller, std.sys.Token { raw: 0 })?)
+        l.hub.with { mut w => std.mem.swap(mut w, mut waker) }
+        match move waker { .Some(w) => w.release(), .None => {} }
+        hub_loop(l, pages, t, mut poller, mut conns)
+        std.sys.Poll.close(mut poller)?
+    } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("clot: WebSockets can't be served, as this machine doesn't let the program wait for them") }
+    for c in move conns { std.sys.Net.close_quiet(let_go_of(l, move c)) }
+    l.arrivals.close()
+    loop { match l.arrivals.try_recv() { .Ok(a) => turn_away(move a), .Err(_) => break } }
+}
+priv fn hub_loop(l: view Lines, pages: view Lane, t: Table, mut poller: std.sys.Poller, mut conns: Vec<Conn>) needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    // Where each connection is in `conns`.
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    let ticked: u64 = 0
+    let leaving: Option<u64> = .None
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TICK_NS)) ?? 0
+        let now = std.sync.wait_clock_ns()
+        let due: Set<u64> = l.board.with { mut b => std.mem.replace(mut b.due, Set.new<u64>()) }
+        loop { match l.arrivals.try_recv() {
+            .Ok(a) => {
+                let serial = a.serial
+                let _ = due.insert(serial)
+                at.insert(serial, conns.len())
+                conns.push_linear(admit(move a, now))
+                // What it sent along with its handshake.
+                take_frames(l, pages, t, mut conns[conns.len() - 1], now)
+            }
+            .Err(_) => break
+        } }
+        for e in events {
+            if !(e.readable || e.hangup || e.error) { let _ = due.insert(e.token.raw); continue }
+            if at.lookup(e.token.raw) is .Some(i) { read_conn(l, pages, t, mut conns[i], now); let _ = due.insert(e.token.raw) }
+        }
+        let tick = now >= ticked + TICK_NS
+        if tick {
+            ticked = now
+            l.beat(now)
+            for c in mut conns { if check_on(l, mut c, now) { let _ = due.insert(c.serial) } }
+        }
+        let gone: Vec<u64> = []
+        for serial in due.items_view() {
+            let .Some(i) = at.lookup(serial) else { continue }
+            serve_conn(l, mut conns[i], now)
+            // What came in before it was held up.
+            if !conns[i].paused && !conns[i].rx.is_empty() { take_frames(l, pages, t, mut conns[i], now); serve_conn(l, mut conns[i], now) }
+            watch(mut poller, mut conns[i])
+            if conns[i].dead { gone.push(serial) }
+        }
+        for serial in gone {
+            let .Some(i) = at.remove(serial) else { continue }
+            match try conns.swap_remove(i) { .Ok(c) => drop_conn(l, mut poller, move c), .Err(_) => {} }
+            if i < conns.len() { at.insert(conns[i].serial, i) }
+        }
+        // A server that stops tells everyone, and doesn't wait long for them.
+        if leaving is .Some(until) { if l.is_closed() && (conns.is_empty() || now >= until) { return } }
+        else if l.is_closed() || l.is_stopping() {
+            leaving = .Some(now + BYE_NS)
+            l.stop_open()
+            for c in mut conns { say_bye(mut c, CloseFrame { code: 1001 }, now) }
+        }
+    }
+}
+/// Finds out whether anyone is still there, and doesn't wait for a goodbye forever. `true` when there is something
+/// to do for the connection.
+priv fn check_on(l: Lines, mut c: Conn, now: u64) -> bool {
+    if c.closing.is_none() { if c.parting is .Some((until, why)) { if now >= until { l.hang_up(c.serial, why) } } }
+    if c.closing is .Some(until) { if now >= until + BYE_NS { c.dead = true }; return true }
+    if now < c.heard_at + QUIET_NS { return c.dead || !c.tx.is_empty() }
+    if c.asked { c.dead = true; return true }
+    c.asked = true
+    c.heard_at = now
+    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PING, "", .None)
+    true
+}

@@ -1,0 +1,41 @@
+namespace p1
+
+/// Stands in for a database: a component can declare what it needs.
+pub service Greeter { fn greet(name: str) -> str; }
+pub layer Greeter.Plain: Greeter { fn greet(name: str) -> str { "Hello, $name" } }
+
+/// A component: named props, a default, child content, and a service.
+pub struct Card { title: str, tone: str = "plain", child: clot.View = clot.View {} }
+pub fn card(p: Card) -> clot.View needs { Greeter } {
+    clot"""
+    <section class="${p.tone}"><h2>${Greeter.greet(p.title)}</h2>${p.child}</section>
+    """
+}
+
+pub fn page(items: Vec<str>) -> clot.View needs { Greeter } {
+    let count = clot.Signal { id: "s1", value: 41 }
+    let step: i64 = 1
+    clot"""
+    <button @click=$(|_e| $count.set($count.get() + $step))>+1</button>
+    <p>Next: $($count.get() + $step)</p>
+    ${card(title: "<World>", tone: "loud", child: clot"""
+        <ul>${[clot"<li>$i</li>" for i in items]}</ul>
+        """)}
+    ${if items.len() > 1 { clot"<b>many</b>" } else { clot"" }}
+    """
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Greeter.Plain } { std.sys.Stdio.eprintln(page(["a", "b & c"]).as_str()) }
+    0
+}
+
+test "a runtime expression renders its value and its javascript" {
+    provide { Greeter.Plain } {
+        let out = page(["a", "b & c"]).as_str()
+        assert out.contains("@click=\"|_e| cx.signal(&quot;s1&quot;).set(cx.signal(&quot;s1&quot;).get() + 1)\"")
+        assert out.contains("-->42<!--/expr-->")
+        assert out.contains("Hello, &lt;World>")
+        assert out.contains("<li>b &amp; c</li>")
+    }
+}

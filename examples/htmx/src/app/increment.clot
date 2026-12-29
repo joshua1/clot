@@ -1,0 +1,11 @@
+namespace htmxdemo.increment
+
+#[route(POST)]
+fn increment() -> (htmx.HxResponseTrigger, View) needs { htmxdemo.Counter } {
+    let count = htmxdemo.Counter.increment()
+    let fragment = view! { <span id="count">(count)</span> }
+
+    // The trigger becomes an `HX-Trigger: counted` response header, which
+    // fires a `counted` event in the browser.
+    (htmx.HxResponseTrigger.receive(["counted"]), fragment)
+}

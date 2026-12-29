@@ -1,0 +1,128 @@
+namespace clotcli
+
+// What a build needs besides the views: files, icons, fonts and the stylesheet.
+
+/// Something a build couldn't do, in words for whoever ran it.
+@derive(Eq, Show)
+pub struct Trouble { pub message: str }
+
+/// Runs a program and returns what it printed.
+priv fn run_program(program: str, args: Vec<str>, folder: str) -> str needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = folder.clone()
+    for last in [false, true] {
+        let out = std.sys.run_bytes(cmd, 0) catch { std.sys.IoError { .. } => fail Trouble { message: "I couldn't start `$program`" } }
+        if out.status is .Code(0) { return std.bytes.to_str(out.stdout) ?? "" }
+        let why = std.bytes.to_str(out.stderr) ?? ""
+        // Tailwind's program now and then can't unpack a part of itself. The next time it can.
+        if last || !why.contains("ERR_DLOPEN_FAILED") { fail Trouble { message: "`$program` failed:\n${why.trim()}" } }
+    }
+    ""
+}
+
+/// Downloads `url` to `path`. The file only appears once it's complete.
+priv fn download(url: str, path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    // Two builds may want the same file at once.
+    let part = "$path.${std.sys.Clock.now()}.part"
+    let _ = run_program("curl", ["-fsSL", "--retry", "2", "--max-time", "300", "-o", part.clone(), url.clone()], "")?
+    std.sys.Fs.rename(part, path)?
+}
+
+/// Where downloads are kept, shared by every app.
+priv fn cache() -> str needs { std.sys.Env } fails { Trouble } {
+    if std.sys.Env.var("CLOT_CACHE") is .Some(c) { return c }
+    let home = std.sys.Env.var("HOME") ?? fail Trouble { message: "HOME isn't set, so I don't know where to keep downloads. Set CLOT_CACHE to a folder" }
+    std.path.join(home, ".cache/clot")
+}
+
+/// Everything the views name besides their own text.
+priv fn gather(folder: str, sources: Vec<clotc.Source>, host: Option<str>) -> clotc.Extras needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let w = clotc.wanted(sources)
+    let (families, missing) = families_for(w.families)
+    if !families.is_empty() { w = clotc.wanted(sources, families) }
+    let (icons, without) = icons_for(folder, w)?
+    for m in without { missing.push(m.clone()) }
+    let extras = clotc.Extras { icons, families, missing, host: host.clone() }
+    for ask in w.assets {
+        let made = try { asset_for(folder, ask)? } catch { Trouble { message } => { extras.missing.push((ask.key(), message)); continue }, _ => ? }
+        extras.assets.push(made)
+    }
+    for path in w.inside {
+        let data = try { file_at(folder, path)? } catch { Trouble { message } => { extras.missing.push((clotc.inside_key(path), message)); continue }, _ => ? }
+        extras.inside.push((path.clone(), data))
+    }
+    for path in w.messages { extras.messages.push(messages_for(folder, path)?) }
+    if w.stylesheet { extras.assets.push(styles_for(folder)?) }
+    extras
+}
+
+/// The file `asset!` names. One at an address is downloaded once.
+priv fn asset_for(folder: str, ask: clotc.AssetAsk) -> clotc.Asset needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError } {
+    if ask.path.starts_with("http://") || ask.path.starts_with("https://") {
+        let path = std.path.join(cache()?, "assets/${hex(std.crypto.sha256(std.bytes.of_str(ask.path)))[0..32]}")
+        let kept = std.sys.Fs.exists(path)?
+        if kept { let data = std.sys.Fs.read(path)?; if (try clotc.bring(ask, move data)).ok() is .Some(a) { return a } }
+        // It's new, or not what `checksum` says any more.
+        say("clot: downloading ${ask.path}\n")
+        download(ask.path, path)?
+        return clotc.bring(ask, std.sys.Fs.read(path)?) catch { clotc.Unlike { why } => fail Trouble { message: why }, _ => ? }
+    }
+    clotc.bring(ask, file_at(folder, ask.path)?) catch { clotc.Unlike { why } => fail Trouble { message: why }, _ => ? }
+}
+/// What is in the file at `path`, which starts at `folder` unless it's a whole one.
+priv fn file_at(folder: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let full = if path.starts_with("/") { path.clone() } else { std.path.join(folder, path) }
+    if !std.sys.Fs.exists(full)? { fail Trouble { message: "there is no file $full" } }
+    if std.sys.Fs.stat(full)?.kind == .Dir { fail Trouble { message: "$full is a folder" } }
+    std.sys.Fs.read(full)?
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in bytes { b.push_hex(x.to_u64(), 2, .Lower) }
+    b.to_str() ?? ""
+}
+
+// The Tailwind release Topcoat uses, with the SHA-256 of each file it can be.
+priv const TAILWIND: str = "4.3.2"
+priv fn tailwind_file(system: str, machine: str) -> Option<(str, str)> {
+    match "$system $machine" {
+        "Darwin arm64" => .Some(("tailwindcss-macos-arm64", "b800b0659dc64b9f03ede5660244d9415d777d5739ae2889280877ca37be742a"))
+        "Darwin x86_64" => .Some(("tailwindcss-macos-x64", "cef8f110471e889c3c4409055cf8aff33076f58a081867b0dfc6534b290bfbb0"))
+        "Linux x86_64" => .Some(("tailwindcss-linux-x64", "5036c4fb4328e0bcdbb6065c70d8ac9452e0d4c947113a788a8f94fd390425c1"))
+        "Linux aarch64" => .Some(("tailwindcss-linux-arm64", "394ddccc2402cfa3abd97dfba56f3587781a3d6e6ce66e65ceada14beb7664b8"))
+        _ => .None
+    }
+}
+
+/// Tailwind's own program, downloaded once. `CLOT_TAILWIND` names another one to use.
+priv fn tailwind() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError } {
+    if std.sys.Env.var("CLOT_TAILWIND") is .Some(own) { return own }
+    let system = run_program("uname", ["-s"], "")?.trim().clone()
+    let machine = run_program("uname", ["-m"], "")?.trim().clone()
+    let .Some((file, sum)) = tailwind_file(system, machine) else { fail Trouble { message: "I don't know which Tailwind to download for $system $machine. Set CLOT_TAILWIND to its path" } }
+    let path = std.path.join(cache()?, "tailwind/$TAILWIND/$file")
+    if std.sys.Fs.exists(path)? { return path }
+    say("clot: downloading Tailwind $TAILWIND\n")
+    let fresh = "$path.new"
+    download("https://github.com/tailwindlabs/tailwindcss/releases/download/v$TAILWIND/$file", fresh)?
+    let got = hex(std.crypto.sha256(std.sys.Fs.read(fresh)?))
+    if got != sum { fail Trouble { message: "the Tailwind I downloaded isn't the one I expected (SHA-256 $got), so I won't run it. It's in $fresh" } }
+    let _ = run_program("chmod", ["+x", fresh.clone()], "")?
+    std.sys.Fs.rename(fresh, path)?
+    path
+}
+
+/// The stylesheet for the classes the views use. Without a `styles.css` it's plain Tailwind.
+priv fn styles_for(folder: str) -> clotc.Asset needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(folder, "gen"))?
+    let own = std.sys.Fs.exists(std.path.join(folder, clotc.STYLES))?
+    let input = "gen/tailwind.css"
+    // What clot wrote itself holds words that look like classes, and changes with every build.
+    let text = if own { "@import \"../${clotc.STYLES}\";\n@source not \"../gen\";\n@source not \"../clot\";\n" } else { "@import \"tailwindcss\" source(\"../src\");\n" }
+    std.sys.write_text(std.path.join(folder, input), text)?
+    let _ = run_program(tailwind()?, ["-i", input, "-o", "gen/styles.css", "--minify"], folder)?
+    clotc.bring(clotc.AssetAsk { path: clotc.STYLES }, std.sys.Fs.read(std.path.join(folder, "gen/styles.css"))?) catch { clotc.Unlike { why } => fail Trouble { message: why }, _ => ? }
+}

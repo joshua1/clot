@@ -1,0 +1,63 @@
+namespace clotcli
+
+// The Fontsource catalog, for `fontsource_font!`.
+
+/// The families that `names` call for, and why for those there aren't.
+priv fn families_for(names: Vec<str>) -> (Vec<clotc.Family>, Vec<(str, str)>) {
+    let (found, missing): (Vec<clotc.Family>, Vec<(str, str)>) = ([], [])
+    if names.is_empty() { return (found, missing) }
+    let ranges = RANGES.split("\n")
+    for name in names {
+        let at = FAMILIES.find("\n$name|") catch {
+            std.NotFound { .. } => { missing.push((clotc.family_key(name), "Fontsource has no font `$name`${meant(name, FAMILIES.lines().map { l => l[0..l.find("|") ?? 0].clone() })}")); continue }
+        }
+        let end = FAMILIES.find_from("\n", at + 1) ?? FAMILIES.len()
+        found.push(family_on(FAMILIES[at + 1..end].clone(), ranges))
+    }
+    (found, missing)
+}
+priv fn family_on(line: str, ranges: Vec<str>) -> clotc.Family {
+    let parts = line.split("|")
+    let (subsets, own): (Vec<str>, Vec<(str, str)>) = ([], [])
+    for one in parts[3].split(",") {
+        let colon = one.find(":") ?? one.len()
+        subsets.push(one[0..colon].clone())
+        if colon < one.len() { own.push((one[0..colon].clone(), ranges[std.num.parse_u64(one[colon + 1..one.len()]) ?? 0].clone())) }
+    }
+    clotc.Family { constant: parts[0].clone(), id: parts[1].clone(), name: parts[2].clone(), subsets, weights: parts[4].split(",").map { w => std.num.parse_u64(w) ?? 400 }, styles: parts[5].split(","), usual_subset: parts[6].clone(), ranges: own }
+}
+
+/// `. Did you mean ...?`, when something in `names` looks like `name`.
+priv fn meant(name: str, names: Vec<str>) -> str {
+    let best: Vec<(u64, str)> = []
+    let most = std.num.max(name.len() / 3, 1)
+    for n in names {
+        if n.is_empty() || n.len() > name.len() + most || name.len() > n.len() + most { continue }
+        let d = distance(name, n, most)
+        if d <= most { best.push((d, n.clone())) }
+    }
+    best.sort_by { (a: (u64, str), b: (u64, str)) -> Ordering => a.0.cmp(b.0) }
+    if best.is_empty() { return "" }
+    let shown = std.text.join(best.slice(0, std.num.min(best.len(), 3)).map { b => "`${b.1}`" }, " or ")
+    ". Did you mean $shown?"
+}
+/// How many letters to add, remove or change to get from one word to the other. Stops counting past `most`.
+priv fn distance(a: str, b: str, most: u64) -> u64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    let row: Vec<u64> = []
+    for j in 0..=y.len() { row.push(j) }
+    for i in 1..=x.len() {
+        let before = row[0]
+        row[0] = i
+        let least = i
+        for j in 1..=y.len() {
+            let was = row[j]
+            row[j] = std.num.min(std.num.min(row[j] + 1, row[j - 1] + 1), before + if x[i - 1] == y[j - 1] { 0 } else { 1 })
+            before = was
+            least = std.num.min(least, row[j])
+        }
+        if least > most { return least }
+    }
+    row[y.len()]
+}

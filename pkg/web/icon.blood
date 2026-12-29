@@ -1,0 +1,65 @@
+namespace clotweb
+
+/// The `viewBox` of an SVG.
+@derive(Copy, Eq)
+pub struct ViewBox { pub min_x: f64, pub min_y: f64, pub width: f64, pub height: f64 }
+pub fn ViewBox.new(min_x: f64, min_y: f64, width: f64, height: f64) -> ViewBox { ViewBox { min_x, min_y, width, height } }
+priv fn ViewBox.text(b: ViewBox) -> str { "${number_text(b.min_x)} ${number_text(b.min_y)} ${number_text(b.width)} ${number_text(b.height)}" }
+impl Attr for ViewBox { fn attr(v: Self, mut o: Out, open: str) { Attr.attr(v.text(), mut o, open) } }
+impl Node for ViewBox { fn put(v: Self, mut o: Out) { Node.put(v.text(), mut o) } }
+
+/// An SVG icon: its view box and what goes inside the `<svg>`. `iconify_icon!("lucide:check")` makes one,
+/// and [[IconData.unescaped_unchecked]] one of your own.
+pub struct IconData { pub view_box: str, pub body: str }
+/// An icon from SVG you trust. The body is written into pages as it is, so it must not hold what a visitor
+/// sent.
+pub fn IconData.unescaped_unchecked(view_box: ViewBox, body: str) -> IconData { IconData { view_box: view_box.text(), body: body.clone() } }
+
+/// A CSS length, such as `Length.rem(1.5)`.
+@derive(Copy, Eq)
+pub struct Length { priv value: f64, priv unit: LengthUnit }
+@derive(Copy, Eq)
+pub enum LengthUnit { Px, Em, Rem, Percent, Vw, Vh, Ch, Pt }
+
+pub fn Length.px(value: f64) -> Length { Length { value, unit: .Px } }
+pub fn Length.em(value: f64) -> Length { Length { value, unit: .Em } }
+pub fn Length.rem(value: f64) -> Length { Length { value, unit: .Rem } }
+pub fn Length.percent(value: f64) -> Length { Length { value, unit: .Percent } }
+pub fn Length.vw(value: f64) -> Length { Length { value, unit: .Vw } }
+pub fn Length.vh(value: f64) -> Length { Length { value, unit: .Vh } }
+pub fn Length.ch(value: f64) -> Length { Length { value, unit: .Ch } }
+pub fn Length.pt(value: f64) -> Length { Length { value, unit: .Pt } }
+
+priv fn Length.text(l: Length) -> str {
+    let unit = match l.unit { .Px => "px", .Em => "em", .Rem => "rem", .Percent => "%", .Vw => "vw", .Vh => "vh", .Ch => "ch", .Pt => "pt" }
+    "${number_text(l.value)}$unit"
+}
+/// `1` rather than `1.0`, as CSS and HTML write whole numbers.
+impl Attr for Length { fn attr(v: Self, mut o: Out, open: str) { Attr.attr(v.text(), mut o, open) } }
+impl Node for Length { fn put(v: Self, mut o: Out) { Node.put(v.text(), mut o) } }
+
+/// What the `size` of an [[icon]] can be: a [[Length]], or a number of pixels.
+pub trait ToLength { fn to(v: Self) -> Length }
+impl ToLength for Length { fn to(v: Self) -> Length { v } }
+impl ToLength for f64 { fn to(v: Self) -> Length { Length.px(v) } }
+impl ToLength for i64 { fn to(v: Self) -> Length { Length.px(v.to_f64()) } }
+impl ToLength for u64 { fn to(v: Self) -> Length { Length.px(v.to_f64()) } }
+@inline
+pub fn length<T: ToLength>(v: T) -> Length { ToLength.to(v) }
+
+/// Shows an icon as an inline `<svg>`. It is as tall as the text around it, and hidden from
+/// assistive technology unless it has a `label`.
+pub fn icon(mut o: Out, data: IconData, size: Length, label: str, attrs: Attributes) {
+    o.raw("<svg")
+    o.open_tag()
+    Attr.attr(data.view_box, mut o, " viewBox=\"")
+    let side = size.text()
+    Attr.attr(side, mut o, " width=\"")
+    Attr.attr(side, mut o, " height=\"")
+    o.raw(" style=\"vertical-align: -0.125em\"")
+    if label.is_empty() { o.raw(" aria-hidden=\"true\"") } else { Attr.attr(label, mut o, " role=\"img\" aria-label=\"") }
+    spread(mut o, attrs)
+    o.raw(">")
+    o.raw(data.body)
+    o.raw("</svg>")
+}

@@ -1,0 +1,982 @@
+namespace clotc
+
+// The inside of a `view!`: text, elements, expressions, control flow and components.
+
+/// Where a list of nodes stops.
+priv enum Stop { At(u64), Tag(str) }
+
+@derive(Copy, Eq)
+priv enum Before { Nothing, Text, Other }
+
+priv const VOID: [str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr", "param"]
+
+priv fn has_line(b: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if b[i] == '\n' { return true } }
+    false
+}
+
+/// Compiles nodes until `stop`; `limit` is the end of the block around them. Returns whether
+/// anything in them can fail.
+priv fn nodes(mut g: Gen, b: [u8], app: App, stop: Stop, limit: u64) -> bool fails { Bad } {
+    let can_fail = false
+    let before = Before.Nothing
+    let scopes: u64 = 0
+    let known = g.names.len()
+    let opened = g.p
+    while true {
+        let gap = g.p
+        let k = std.num.min(skip_blank(b, gap), limit)
+        g.p = k
+        let closing = has(b, k, "</")
+        if closing || k >= limit {
+            // `<p>Hi </p>` keeps its space; a line break before the closing tag doesn't count.
+            if closing && before == .Text && k > gap && !has_line(b, gap, k) { html(mut g, text_of(b, gap, k)) }
+            break
+        }
+        let c = b[k]
+        let open: Option<u64> = if is_word_start(c) { control_open(b, k)? } else { .None }
+        let bare = open is .None && is_bare(b, k)
+        // White space matters next to bare text, as in HTML, and nowhere else, as in Topcoat.
+        if k > gap && (before == .Text || (bare && before == .Other)) {
+            html(mut g, if has_line(b, gap, k) { " " } else { text_of(b, gap, k) })
+        } else if k > gap && bare && before == .Nothing && stop is .Tag(_) && !has_line(b, gap, k) { html(mut g, text_of(b, gap, k)) }
+        if bare {
+            text_run(mut g, b, limit)?
+            before = .Text
+            continue
+        }
+        before = .Other
+        if is_the_word(b, k, "let") {
+            // Topcoat ends the binding with the element around it.
+            if stop is .Tag(_) { say(mut g, "if true { "); scopes += 1 }
+            can_fail = binding(mut g, b, app, limit)? || can_fail
+            continue
+        }
+        let rest = g.rest
+        let f = node(mut g, b, app, limit)?
+        can_fail = can_fail || f
+        // The binding would end before the `live!` does.
+        if g.rest && !rest && scopes > 0 { fail Bad { at: k, message: "the `let` above this ends with the element around it, before the `live!` does. Move it above the element" } }
+    }
+    match stop {
+        .Tag(name) => {
+            if g.p >= limit { fail Bad { at: opened - 1, message: "this `<$name>` is never closed" } }
+        }
+        .At(_) => {
+            if g.p < limit { fail Bad { at: g.p, message: "this closing tag has no opening tag" } }
+        }
+    }
+    for _i in 0..scopes { say(mut g, "}; ") }
+    g.names.truncate(known)
+    can_fail
+}
+
+/// Is what starts at `k` plain text, written without quotes?
+priv fn is_bare(b: [u8], k: u64) -> bool {
+    let c = at(b, k)
+    if c == '"' || c == '(' || c == '{' || c == '}' || is_raw_string(b, k) { return false }
+    if c == '<' { return !(is_word_start(at(b, k + 1)) || at(b, k + 1) == '/' || at(b, k + 1) == '!' || at(b, k + 1) == '(') }
+    if c == '$' && at(b, k + 1) == '(' { return false }
+    if c == '#' && at(b, k + 1) == '[' { return false }
+    if !is_word_start(c) { return true }
+    if (is_the_word(b, k, "break") || is_the_word(b, k, "continue")) && at(b, skip_blank(b, word_end(b, k))) == ';' { return false }
+    at(b, path_end(b, k)) != '('
+}
+
+/// The end of a component's path: `card`, `ui.card` or `ui::card`.
+priv fn path_end(b: [u8], k: u64) -> u64 {
+    let e = word_end(b, k)
+    while true {
+        let n = if at(b, e) == '.' { e + 1 } else if has(b, e, "::") { e + 2 } else { return e }
+        if !is_word_start(at(b, n)) { return e }
+        e = word_end(b, n)
+    }
+    e
+}
+
+/// Copies a run of bare text, up to the end of its line or whatever comes next.
+priv fn text_run(mut g: Gen, b: [u8], limit: u64) fails { Bad } {
+    let t = text_end(b, g.p, limit)?
+    html(mut g, escape_text(text_of(b, g.p, t), true))
+    g.p = t
+}
+/// Where the bare text at `from` ends.
+priv fn text_end(b: [u8], from: u64, limit: u64) -> u64 fails { Bad } {
+    let k = from
+    while k < limit {
+        let c = b[k]
+        if c == '\n' || c == '{' || c == '}' || (c == '$' && at(b, k + 1) == '(') { break }
+        if c == '<' && !is_bare(b, k) { break }
+        if c == '(' {
+            if k > from && is_word(b[k - 1]) {
+                fail Bad { at: k, message: "a bracket straight after a word looks like a component. Put this text in quotes" }
+            }
+            break
+        }
+        if k > from && is_space(b[k - 1]) {
+            if has(b, k, "//") { break }
+            if is_word_start(c) { if control_open(b, k)? is .Some(_) { break } }
+        }
+        k += 1
+    }
+    trimmed(b, from, k).1
+}
+
+/// One node that isn't bare text.
+priv fn node(mut g: Gen, b: [u8], app: App, limit: u64) -> bool fails { Bad } {
+    let k = g.p
+    let c = b[k]
+    if c == '"' || is_raw_string(b, k) {
+        let (text, end) = literal(b, k)?
+        html(mut g, escape_text(text, false))
+        g.p = end
+        return false
+    }
+    if c == '<' { return element(mut g, b, app, limit)? }
+    if c == '$' { reactive_text(mut g, b)?; return false }
+    if c == '(' { return value(mut g, b, app)? }
+    if c == '{' {
+        let end = skip_template(b, k)? - 1
+        say(mut g, "if true { ")
+        g.p = k + 1
+        let flat = std.mem.replace(mut g.flat, false)
+        let f = nodes(mut g, b, app, .At(end), end)?
+        g.flat = flat
+        say(mut g, "}; ")
+        g.p = end + 1
+        return f
+    }
+    if c == '}' { fail Bad { at: k, message: "this `}` closes nothing" } }
+    if c == '#' {
+        let (word, _args, end) = attribute(b, k)?
+        let next = skip_blank(b, end)
+        if word != "key" || !is_the_word(b, next, "for") { fail Bad { at: k, message: "only `#[key(...)]` works here, above a `for`" } }
+        let open = skip_blank(b, word_end(b, skip_blank(b, k + 2)))
+        g.p = next
+        return repeat(mut g, b, app, .Some((open + 1, skip_group(b, open)? - 1)), true)?
+    }
+    if is_the_word(b, k, "break") || is_the_word(b, k, "continue") {
+        let e = word_end(b, k)
+        if at(b, skip_blank(b, e)) == ';' {
+            if g.sealed { fail Bad { at: k, message: "this would leave the `error_boundary` halfway. Put the loop inside the boundary, or decide before it" } }
+            say(mut g, "${text_of(b, k, e)}; ")
+            g.p = skip_blank(b, e) + 1
+            return false
+        }
+    }
+    if control_open(b, k)? is .Some(_) { return control(mut g, b, app, true)? }
+    let e = path_end(b, k)
+    component(mut g, b, app, text_of(b, k, e).replace("::", "."), e)?
+}
+
+/// `(expr)`: a value written safely, or the content a component was given.
+priv fn value(mut g: Gen, b: [u8], app: App) -> bool fails { Bad } {
+    let k = g.p
+    let end = skip_group(b, k)? - 1
+    let (f, t) = trimmed(b, k + 1, end)
+    if f == t { fail Bad { at: k, message: "there is nothing in these brackets" } }
+    let text = text_of(b, f, t)
+    if is_live(b, f) {
+        let open = skip_blank(b, f + 5)
+        if skip_group(b, open)? != t { fail Bad { at: f, message: "write a `live! { ... }` in brackets of its own" } }
+        if !g.flat { fail Bad { at: f, message: ELSEWHERE.clone() } }
+        g.p = f
+        let failing = live_block(mut g, b, app, open, skip_blank(b, end + 1) < g.view_end)?
+        g.p = end + 1
+        return failing
+    }
+    sync(mut g, k)
+    if kind_of_name(g, text) == .Content {
+        say(mut g, show_content(mut g, text))
+        g.p = end + 1
+        return true
+    }
+    say(mut g, "clotweb.node(mut clot_o, ")
+    g.p = f
+    let can_fail = code(mut g, b, app, t, false)?
+    say(mut g, "); ")
+    g.p = end + 1
+    can_fail
+}
+
+/// Writes the content the function was given as `name`.
+priv fn show_content(mut g: Gen, name: str) -> str {
+    if g.watch && !g.used.contains(name) { g.used.push(name.clone()) }
+    if g.guarded.contains(name) { "$name(mut clot_o); clot_o.settle()?; " } else { "$name(mut clot_o)?; " }
+}
+
+priv fn kind_of_name(g: Gen, text: str) -> Kind {
+    let kind = Kind.Plain
+    for n in g.names { if n.name == text { kind = n.kind } }
+    kind
+}
+
+/// `$(expr)` as text that follows its signals.
+priv fn reactive_text(mut g: Gen, b: [u8]) fails { Bad } {
+    let k = g.p
+    sync(mut g, k)
+    let r = expression(mut g, b, k + 2, "clotweb.node(mut clot_o, ")?
+    if r.closure { fail Bad { at: k, message: "a handler can't be shown as text. Put it on an event: `@click=$$(...)`" } }
+    if r.browser_only { fail Bad { at: k, message: "give `raw!` a second argument: the Blood that computes the same value on the server" } }
+    let sometimes = !r.live && !r.maybe.is_empty()
+    if sometimes { say(mut g, "if ${live_when(r)} { ") }
+    if r.live || sometimes {
+        html(mut g, "<!--::topcoat::expr::start(\"")
+        javascript(mut g, r.bits, true)
+        html(mut g, "\")-->")
+    }
+    if sometimes { say(mut g, "}; ") }
+    note_from(mut g, r)
+    if !r.placed { say(mut g, "clotweb.node(mut clot_o, ") }
+    say(mut g, r.blood)
+    say(mut g, if r.placed { "; " } else { "); " })
+    note_to(mut g, r)
+    if sometimes { say(mut g, "if ${live_when(r)} { ") }
+    if r.live || sometimes { html(mut g, "<!--::topcoat::expr::end-->") }
+    if sometimes { say(mut g, "}; ") }
+    g.p = r.end + 1
+}
+
+/// `let name = expr;`, or without the `;` at the end of a line.
+priv fn binding(mut g: Gen, b: [u8], app: App, limit: u64) -> bool fails { Bad } {
+    let k = g.p
+    sync(mut g, k)
+    let named = note_let(mut g, b, app, k + 3)
+    let e = binding_end(b, k, limit)?
+    if is_the_word(b, skip_blank(b, k + 3), "mut") { say(mut g, "let "); g.p = skip_blank(b, skip_blank(b, k + 3) + 3) }
+    let f = code(mut g, b, app, std.num.min(e, limit), false)?
+    say(mut g, "; ")
+    if named is .Some(name) { say(mut g, "clotweb.depends(mut clot_o, $name); ") }
+    g.p = if at(b, e) == ';' { e + 1 } else { std.num.min(e, limit) }
+    f
+}
+
+/// Where the `let` at `k` ends: at its `;`, or at the end of its line.
+priv fn binding_end(b: [u8], k: u64, limit: u64) -> u64 fails { Bad } {
+    let e = control_open(b, k)? ?? k
+    while e < limit && b[e] != ';' {
+        if b[e] == '\n' && !continues(b, skip_blank(b, e)) { break }
+        e = if b[e] == '(' || b[e] == '[' || b[e] == '{' { skip_group(b, e)? } else { skip_token(b, e)? }
+    }
+    e
+}
+
+/// The inside of a block: nodes, or attributes when `as_nodes` is false. `g.p` is at its `{`.
+priv fn block_of(mut g: Gen, b: [u8], app: App, as_nodes: bool) -> bool fails { Bad } {
+    let open = g.p
+    let end = if as_nodes { skip_template(b, open)? - 1 } else { skip_group(b, open)? - 1 }
+    say(mut g, "{ ")
+    g.p = open + 1
+    let flat = std.mem.replace(mut g.flat, false)
+    let f = if as_nodes { nodes(mut g, b, app, .At(end), end)? } else { attributes(mut g, b, app, end, g.in_tag)? }
+    g.flat = flat
+    say(mut g, "}")
+    g.p = end + 1
+    f
+}
+
+/// `if`, `for` and `match`, around nodes or attributes.
+priv fn control(mut g: Gen, b: [u8], app: App, as_nodes: bool) -> bool fails { Bad } {
+    let k = g.p
+    sync(mut g, k)
+    if is_the_word(b, k, "for") { return repeat(mut g, b, app, .None, as_nodes)? }
+    if is_the_word(b, k, "match") { return choose(mut g, b, app, as_nodes)? }
+    let can_fail = false
+    let before = g.written.names.clone()
+    let all = before.clone()
+    while true {
+        g.written.names = before.clone()
+        let open = control_open(b, g.p)? ?? fail Bad { at: g.p, message: "this `if` needs a `{`" }
+        let f = condition_head(mut g, b, app, open)?
+        let f2 = block_of(mut g, b, app, as_nodes)?
+        can_fail = can_fail || f || f2
+        also(mut all, g.written.names)
+        let e = skip_blank(b, g.p)
+        if !is_the_word(b, e, "else") { break }
+        say(mut g, " else ")
+        g.p = skip_blank(b, e + 4)
+        if is_the_word(b, g.p, "if") { continue }
+        if at(b, g.p) != '{' { fail Bad { at: g.p, message: "I expected `{` after `else`" } }
+        g.written.names = before.clone()
+        let f3 = block_of(mut g, b, app, as_nodes)?
+        can_fail = can_fail || f3
+        also(mut all, g.written.names)
+        break
+    }
+    g.written.names = move all
+    say(mut g, "; ")
+    can_fail
+}
+
+/// Adds the names that aren't in `all` yet.
+priv fn also(mut all: Vec<str>, names: Vec<str>) { for n in names { if !all.contains(n) { all.push(n.clone()) } } }
+
+/// `if cond `, with Rust's `if let P = e` written as Blood's `if e is P`.
+priv fn condition_head(mut g: Gen, b: [u8], app: App, open: u64) -> bool fails { Bad } {
+    let l = skip_blank(b, g.p + 2)
+    if !is_the_word(b, l, "let") { return code(mut g, b, app, open, false)? }
+    let eq = l
+    while eq < open && b[eq] != '=' { eq = if b[eq] == '(' || b[eq] == '{' || b[eq] == '[' { skip_group(b, eq)? } else { skip_token(b, eq)? } }
+    say(mut g, "if ")
+    let (vf, vt) = trimmed(b, eq + 1, open)
+    g.p = vf
+    let f = code(mut g, b, app, vt, false)?
+    let (pf, pt) = trimmed(b, l + 3, eq)
+    bind_words(mut g, b, pf, '=')
+    say(mut g, " is ")
+    say(mut g, dotted(text_of(b, pf, pt)))
+    say(mut g, " ")
+    g.p = open
+    f
+}
+
+/// Rust's `Some(x)` in a pattern is `.Some(x)` in Blood.
+priv fn dotted(pattern: str) -> str {
+    for name in ["Some(", "None", "Ok(", "Err("] { if pattern.starts_with(name) { return ".$pattern" } }
+    pattern.clone()
+}
+
+/// A loop, with each turn's own identity when it has a key and something in it keeps state.
+priv fn repeat(mut g: Gen, b: [u8], app: App, key: Option<(u64, u64)>, as_nodes: bool) -> bool fails { Bad } {
+    let k = g.p
+    sync(mut g, k)
+    let open = control_open(b, k)? ?? fail Bad { at: k, message: "write this loop as `for item in items { }`" }
+    let (head, f) = aside(mut g, { mut g => code(mut g, b, app, open, false)? })?
+    let sites = g.sites
+    let id = if key.is_some() { site(mut g) } else { "" }
+    let (turn, f2) = match key {
+        .Some((from, to)) => aside(mut g, { mut g => let p = g.p; g.p = from; let r = code(mut g, b, app, to, false)?; g.p = p; r })?
+        .None => ("", false)
+    }
+    let was = std.mem.replace(mut g.unkeyed, as_nodes && key.is_none())
+    // An attribute in a loop may come again on the next turn.
+    if !as_nodes { g.written.any = true }
+    bind_words(mut g, b, k + 3, ' ')
+    let sealed = std.mem.replace(mut g.sealed, false)
+    let (body, f3) = aside(mut g, { mut g => block_of(mut g, b, app, as_nodes)? })?
+    g.sealed = sealed
+    g.unkeyed = was
+    let keeps = key.is_some() && g.sites > sites + 1
+    if keeps { say(mut g, "let clot_k = clot_o.identity; ") }
+    say(mut g, head)
+    if keeps {
+        say(mut g, "{ clot_o.identity = clotweb.keyed(clot_k, $id, $turn); ")
+        say(mut g, body[1..body.len()])
+        say(mut g, "; clot_o.identity = clot_k; ")
+    } else {
+        say(mut g, body)
+        say(mut g, "; ")
+    }
+    f || f2 || f3
+}
+
+/// `match`, whose arms hold a block or one node.
+priv fn choose(mut g: Gen, b: [u8], app: App, as_nodes: bool) -> bool fails { Bad } {
+    let open = control_open(b, g.p)? ?? fail Bad { at: g.p, message: "this `match` needs a `{`" }
+    let can_fail = code(mut g, b, app, open, false)?
+    let end = if as_nodes { skip_template(b, open)? - 1 } else { skip_group(b, open)? - 1 }
+    say(mut g, "{ ")
+    let flat = std.mem.replace(mut g.flat, false)
+    let k = skip_blank(b, open + 1)
+    let before = g.written.names.clone()
+    let all = before.clone()
+    while k < end {
+        sync(mut g, k)
+        g.written.names = before.clone()
+        let arrow = k
+        while arrow < end && !has(b, arrow, "=>") {
+            arrow = if b[arrow] == '(' || b[arrow] == '[' || b[arrow] == '{' { skip_group(b, arrow)? } else { skip_token(b, arrow)? }
+        }
+        if arrow >= end { fail Bad { at: k, message: "this arm needs `=>`" } }
+        let first = text_of(b, k, word_end(b, k))
+        if first == "Some" || first == "None" || first == "Ok" || first == "Err" { say(mut g, ".") }
+        g.p = k
+        bind_before(mut g, b, arrow)
+        let f = code(mut g, b, app, arrow, false)?
+        say(mut g, "=> ")
+        g.p = skip_blank(b, arrow + 2)
+        can_fail = can_fail || f
+        if at(b, g.p) == '{' {
+            can_fail = block_of(mut g, b, app, as_nodes)? || can_fail
+        } else {
+            say(mut g, "{ ")
+            if as_nodes && control_open(b, g.p)? is .None && is_bare(b, g.p) {
+                let stop = std.num.min(line_end(b, g.p), end)
+                let (_f, t) = trimmed(b, g.p, stop)
+                if at(b, t - 1) == ',' { t -= 1 }
+                text_run(mut g, b, t)?
+            } else if as_nodes { can_fail = node(mut g, b, app, end)? || can_fail }
+            else { can_fail = one_attribute(mut g, b, app, end, g.in_tag)? || can_fail }
+            say(mut g, "}")
+        }
+        also(mut all, g.written.names)
+        say(mut g, ", ")
+        k = skip_blank(b, g.p)
+        if at(b, k) == ',' { k = skip_blank(b, k + 1) }
+    }
+    say(mut g, "}; ")
+    g.flat = flat
+    g.written.names = move all
+    g.p = end + 1
+    can_fail
+}
+
+priv fn is_name_byte(c: u8) -> bool { is_word(c) || c == '-' || c == ':' || c == '.' }
+
+/// `<name attributes>children</name>`, a comment or a doctype.
+priv fn element(mut g: Gen, b: [u8], app: App, limit: u64) -> bool fails { Bad } {
+    let k = g.p
+    if has(b, k, "<!--") { g.p = comment_end(b, k)?; return false }
+    if at(b, k + 1) == '!' {
+        let e = k
+        while e < limit && b[e] != '>' { e += 1 }
+        html(mut g, text_of(b, k, e + 1))
+        g.p = e + 1
+        return false
+    }
+    if at(b, k + 1) == '(' { return dynamic_element(mut g, b, app, limit)? }
+    let e = k + 1
+    while is_name_byte(at(b, e)) { e += 1 }
+    let name = text_of(b, k + 1, e)
+    html(mut g, "<$name")
+    g.p = e
+    let can_fail = all_attributes(mut g, b, app, limit, true)?
+    if has(b, g.p, "/>") { html(mut g, "/>"); g.p += 2; return can_fail }
+    html(mut g, ">")
+    g.p += 1
+    if one_of(VOID, name) { return can_fail }
+    if (name == "script" || name == "style") && is_raw_body(b, g.p) {
+        let end = raw_end(b, g.p, name, k)?
+        html(mut g, text_of(b, g.p, end))
+        g.p = end
+    } else {
+        let f = nodes(mut g, b, app, .Tag(name.clone()), limit)?
+        can_fail = can_fail || f
+    }
+    let close = g.p + 2
+    let end = close
+    while is_name_byte(at(b, end)) { end += 1 }
+    if text_of(b, close, end) != name { fail Bad { at: g.p, message: "this should close `<$name>` from line ${line_of(g.starts, k)}" } }
+    g.p = expect(b, end, '>')?
+    html(mut g, "</$name>")
+    can_fail
+}
+
+/// `<(tag)>...</(tag)>`.
+priv fn dynamic_element(mut g: Gen, b: [u8], app: App, limit: u64) -> bool fails { Bad } {
+    let k = g.p
+    let end = skip_group(b, k + 1)? - 1
+    sync(mut g, k)
+    say(mut g, "if true { let clot_t = clotweb.tag_name(")
+    g.p = k + 2
+    let can_fail = code(mut g, b, app, end, false)?
+    say(mut g, "); clot_o.raw(\"<\"); clot_o.raw(clot_t); ")
+    g.p = end + 1
+    let f = all_attributes(mut g, b, app, limit, true)?
+    if has(b, g.p, "/>") { html(mut g, "/>"); say(mut g, "}; "); g.p += 2; return can_fail || f }
+    html(mut g, ">")
+    g.p += 1
+    let flat = std.mem.replace(mut g.flat, false)
+    let f2 = nodes(mut g, b, app, .Tag(text_of(b, k + 1, end + 1)), limit)?
+    g.flat = flat
+    if at(b, g.p + 2) != '(' { fail Bad { at: g.p, message: "close this with `</${text_of(b, k + 1, end + 1)}>`" } }
+    g.p = expect(b, skip_group(b, g.p + 2)?, '>')?
+    say(mut g, "clot_o.raw(\"</\"); clot_o.raw(clot_t); clot_o.raw(\">\"); }; ")
+    can_fail || f || f2
+}
+
+/// The end of one named argument.
+priv fn argument_end(b: [u8], from: u64, end: u64) -> u64 fails { Bad } {
+    let k = from
+    while k < end && b[k] != ',' {
+        if is_view(b, k) { k = skip_template(b, skip_blank(b, k + 5))? }
+        else if b[k] == '(' || b[k] == '[' || b[k] == '{' { k = skip_group(b, k)? }
+        else { k = skip_token(b, k)? }
+    }
+    std.num.min(k, end)
+}
+
+/// A call to a component: `card(title: "Hi", <p>...</p>)`.
+priv fn component(mut g: Gen, b: [u8], app: App, path: str, open: u64) -> bool fails { Bad } {
+    let k = g.p
+    let end = skip_template(b, open)? - 1
+    if path == "suspense" { return suspense(mut g, b, app, open, end)? }
+    if path == "error_boundary" { return error_boundary(mut g, b, app, open, end)? }
+    let sig = app.sigs[find_sig(app, namespace_of(b), path, k)?]
+    if sig.stateful { stateful_here(g, k)? }
+    sync(mut g, k)
+    if sig.role is .Shard(url) { return shard(mut g, b, app, sig, url, open + 1, end, k)? }
+    let id = if sig.stateful { site(mut g) } else { "" }
+    let (args, can_fail, call_fails) = arguments(mut g, b, app, sig, open + 1, end, k)?
+    if sig.stateful { say(mut g, "let clot_s = clot_o.enter($id); ") }
+    let call = "${entry_of(sig)}(mut clot_o"
+    for a in args { call.push(", "); call.push(a) }
+    call.push(if call_fails || !sig.fails.is_empty() { ")?" } else { ")" })
+    // An `error_boundary` can't tell what is in it apart, so what fails is told where that is known.
+    say(mut g, if g.sealed && !can_fail && !call_fails { told(sig, failures(sig).0, call) } else { call })
+    say(mut g, "; ")
+    if sig.stateful { say(mut g, "clot_o.leave(clot_s); ") }
+    g.p = end + 1
+    can_fail || call_fails || !sig.fails.is_empty()
+}
+
+/// A call to a shard: its content between two markers. The first says where to ask for it again,
+/// and holds the JavaScript that gives its arguments then.
+priv fn shard(mut g: Gen, b: [u8], app: App, sig: Sig, url: str, from: u64, end: u64, call: u64) -> bool fails { Bad } {
+    let id = site(mut g)
+    // An argument may itself hold a view with a shard in it.
+    let around = std.mem.replace(mut g.sent, [])
+    let (args, can_fail, _c) = arguments(mut g, b, app, sig, from, end, call)?
+    let sent = std.mem.replace(mut g.sent, move around)
+    let (before, scripts, values): (str, Vec<str>, Vec<str>) = ("", [], [])
+    for i in 0..args.len() {
+        let p = sig.params[i]
+        // The request is there both times.
+        if p.kind != .Sent { values.push(args[i].clone()); continue }
+        let given: Option<SentArg> = .None
+        for s in sent { if s.name == p.name { given = .Some(s.clone()) } }
+        match given {
+            .Some(s) => { before.push(s.before); scripts.push(s.js); values.push(args[i].clone()) }
+            .None => {
+                // A default. Naming it with its type tells a bare number which kind it is.
+                before.push("let clot_${p.name}: ${p.full_ty} = ${args[i]}; ")
+                scripts.push("clotweb.js(mut clot_o, clot_${p.name}); ")
+                values.push("clot_${p.name}")
+            }
+        }
+    }
+    say(mut g, before)
+    say(mut g, "let clot_s = clot_o.enter($id); let clot_d = clotweb.open_shard(mut clot_o, ${quoted(url)}); ")
+    for i in 0..scripts.len() {
+        html(mut g, if i > 0 { ", \"" } else { "\"" })
+        say(mut g, scripts[i])
+        html(mut g, "\"")
+    }
+    html(mut g, "])-->")
+    say(mut g, "${entry_of(sig)}(mut clot_o")
+    for v in values { say(mut g, ", $v") }
+    say(mut g, if sig.fails.is_empty() { "); " } else { ")?; " })
+    say(mut g, "clotweb.close_shard(mut clot_o, move clot_d); clot_o.leave(clot_s); ")
+    g.p = end + 1
+    can_fail || !sig.fails.is_empty()
+}
+
+/// One argument of a shard: its value goes where the argument stands, and the JavaScript for it
+/// waits in `g.sent`.
+priv fn sent_argument(mut g: Gen, b: [u8], app: App, p: Param, end: u64) -> bool fails { Bad } {
+    let v = g.p
+    let text = text_of(b, v, end)
+    let name = p.name.clone()
+    if has(b, v, "$$(") && skip_group(b, v + 1)? == end {
+        g.p = end
+        let (from, to) = trimmed(b, v + 2, end - 1)
+        if p.ty.starts_with("Signal<") {
+            let signal = text_of(b, from, to)
+            g.sent.push(SentArg { name, before: "", js: "clotweb.js(mut clot_o, $signal); " })
+            say(mut g, signal)
+            return false
+        }
+        let r = expression(mut g, b, v + 2)?
+        if r.closure || r.browser_only { fail Bad { at: v, message: "`$name` is also needed on the server, so it can't be something only the browser can work out" } }
+        let (js, _f) = aside(mut g, { mut g => javascript(mut g, r.bits, true); false })
+        if r.noted {
+            let before = "let clot_$name = { let clot_f = false; let clot_v: ${p.full_ty} = ${r.blood}; if clot_f { clot_o.broke(clotweb.beyond()) }; clot_v }; "
+            say(mut g, "clot_$name")
+            g.sent.push(SentArg { name, before, js })
+            return false
+        }
+        g.sent.push(SentArg { name, before: "", js })
+        say(mut g, r.blood)
+        return false
+    }
+    if is_path(text) {
+        g.p = end
+        g.sent.push(SentArg { name, before: "", js: "clotweb.js(mut clot_o, $text); " })
+        say(mut g, if kind_of_name(g, text) == .Expr { "$text.value" } else { text })
+        return false
+    }
+    let (value, f) = aside(mut g, { mut g => code(mut g, b, app, end, false)? })?
+    g.sent.push(SentArg { name: name.clone(), before: "let clot_$name: ${p.full_ty} = $value; ", js: "clotweb.js(mut clot_o, clot_$name); " })
+    say(mut g, "clot_$name")
+    f
+}
+
+/// `user` or `user.name`: something that can be written twice.
+priv fn is_path(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while true {
+        let e = word_end(b, i)
+        if e == i { return false }
+        if e == b.len() { return text != "true" && text != "false" }
+        if b[e] != '.' { return false }
+        i = e + 1
+    }
+    false
+}
+
+/// Every argument of a call in the order the component declares them, whether one of them can
+/// fail, and whether the content given to it can.
+priv fn arguments(mut g: Gen, b: [u8], app: App, sig: Sig, from: u64, end: u64, call: u64) -> (Vec<str>, bool, bool) fails { Bad } {
+    let given: Vec<Option<str>> = []
+    for _p in sig.params { given.push(.None) }
+    let can_fail = false
+    let content_fails = false
+    let k = skip_blank(b, from)
+    while k < end {
+        let e = word_end(b, k)
+        let colon = skip_blank(b, e)
+        if e == k || at(b, colon) != ':' || at(b, colon + 1) == ':' { break }
+        let name = text_of(b, k, e)
+        let which = find_param(sig, name) ?? fail Bad { at: k, message: "`${sig.name}` has no parameter `$name`. It takes ${param_list(sig)}" }
+        if given[which].is_some() { fail Bad { at: k, message: "`$name` is given twice" } }
+        let v = skip_blank(b, colon + 1)
+        let stop = argument_end(b, v, end)?
+        let (_f, t) = trimmed(b, v, stop)
+        g.p = v
+        let p = sig.params[which]
+        let (text, f) = aside(mut g, { mut g => argument(mut g, b, app, p, t)? })?
+        given[which] = .Some(if p.into.is_empty() { text } else { "${p.into}($text${if is_whole(text) { "i64" } else { "" }})" })
+        if p.kind == .Content { content_fails = content_fails || (f && !p.guarded) } else { can_fail = can_fail || f }
+        k = skip_blank(b, stop)
+        if at(b, k) == ',' && k < end { k = skip_blank(b, k + 1) }
+    }
+    if k < end {
+        let which = find_param(sig, "child") ?? fail Bad { at: k, message: "`${sig.name}` takes no content. It takes ${param_list(sig)}" }
+        g.p = k
+        let kept = sig.params[which].guarded
+        let (text, f) = aside(mut g, { mut g => content(mut g, b, app, end, kept)? })?
+        given[which] = .Some(text)
+        content_fails = content_fails || (f && !kept)
+    }
+    let out: Vec<str> = []
+    for i in 0..sig.params.len() {
+        match given[i] {
+            .Some(text) => out.push(text.clone())
+            .None => out.push(default_of(app, sig, sig.params[i], call)?)
+        }
+    }
+    (out, can_fail, content_fails)
+}
+
+/// Is this a bare whole number, which needs a type?
+priv fn is_whole(text: str) -> bool {
+    let b: [u8] = text.trim()
+    for c in b { if !is_digit(c) && c != '-' { return false } }
+    !b.is_empty()
+}
+priv fn find_param(sig: Sig, name: str) -> Option<u64> {
+    for i in 0..sig.params.len() { if sig.params[i].name == name { return .Some(i) } }
+    .None
+}
+priv fn param_list(sig: Sig) -> str {
+    if sig.params.is_empty() { return "nothing" }
+    std.text.join(sig.params.map { p => "`${p.name}`" }, ", ")
+}
+
+/// Nodes as a closure the component calls where it wants them. `kept` content doesn't fail itself.
+priv fn content(mut g: Gen, b: [u8], app: App, end: u64, kept: bool) -> bool fails { Bad } {
+    let sealed = std.mem.replace(mut g.sealed, true)
+    let (text, f) = aside(mut g, { mut g => nodes(mut g, b, app, .At(end), end)? })?
+    g.sealed = sealed
+    say(mut g, "{ mut clot_o => ${if kept && f { keeping(text) } else { text }}}")
+    f
+}
+/// Code that keeps a failure in the output instead of failing.
+priv fn keeping(code: str) -> str {
+    "try { ${code}clotweb.either()?; } catch { $KNOWN_ARM clot_o.broke($SAME_ERROR), _ => clot_o.broke(clotweb.internal_server_error()) } "
+}
+
+priv fn argument(mut g: Gen, b: [u8], app: App, p: Param, end: u64) -> bool fails { Bad } {
+    let v = g.p
+    let text = text_of(b, v, end)
+    if p.kind == .Sent { return sent_argument(mut g, b, app, p, end)? }
+    if p.kind == .Content {
+        if is_view(b, v) {
+            let open = skip_blank(b, v + 5)
+            g.p = open + 1
+            return content(mut g, b, app, skip_template(b, open)? - 1, p.guarded)?
+        }
+        if kind_of_name(g, text) == .Content {
+            let shown = show_content(mut g, text)
+            say(mut g, "{ mut clot_o => ${if p.guarded { keeping(shown) } else { shown }}}")
+            return true
+        }
+        let (value, f) = aside(mut g, { mut g => code(mut g, b, app, end, false)? })?
+        let shown = "clotweb.node(mut clot_o, $value); "
+        say(mut g, "{ mut clot_o => ${if p.guarded && f { keeping(shown) } else { shown }}}")
+        return f
+    }
+    // A component that takes the signal itself, rather than an expression of it.
+    if p.ty.starts_with("Signal<") && has(b, v, "$$(") && skip_group(b, v + 1)? == end {
+        let (from, to) = trimmed(b, v + 2, end - 1)
+        g.p = from
+        return code(mut g, b, app, to, false)?
+    }
+    if p.kind == .Expr && !has(b, v, "$$(") && !has(b, v, "expr!") && kind_of_name(g, text) != .Expr {
+        say(mut g, "clotweb.Expr.of(")
+        let f = code(mut g, b, app, end, false)?
+        say(mut g, ")")
+        return f
+    }
+    code(mut g, b, app, end, false)?
+}
+
+/// What a parameter gets when the call leaves it out.
+priv fn default_of(app: App, sig: Sig, p: Param, call: u64) -> str fails { Bad } {
+    let given = p.default ?? fail Bad { at: call, message: "`${sig.name}` needs `${p.name}`" }
+    if !given.is_empty() {
+        let value = elsewhere(given, space_of(sig))?
+        return if p.kind == .Expr { "clotweb.Expr.of($value)" } else { value }
+    }
+    zero_of(app, p.ty) ?? fail Bad { at: call, message: "`${p.ty}` has no default I know. Write `#[default(...)]` on `${p.name}` in `${sig.name}`, or `#[default]` on a variant of the enum" }
+}
+
+/// Names every Blood file may use as they are.
+priv const PRELUDE: [str; 6] = ["Vec", "Option", "Result", "Map", "Set", "Ordering"]
+
+/// `code` from namespace `space`, written so that it means the same in another file: a default is
+/// written beside the component and lands in every call that leaves the argument out.
+priv fn elsewhere(code: str, space: str) -> str fails { Bad } {
+    let b: [u8] = code
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        if !is_word_start(b[i]) {
+            let e = skip_token(b, i)?
+            out.push(text_of(b, i, e))
+            i = e
+            continue
+        }
+        let e = word_end(b, i)
+        let word = text_of(b, i, e)
+        let member = i > 0 && (b[i - 1] == '.' || is_digit(b[i - 1]))
+        let own = (b[i] >= 'A' && b[i] <= 'Z') || at(b, e) == '('
+        if word == STATIC_CLASS { out.push("str"); i = e; continue }
+        if !member && own && !one_of(PRELUDE, word) {
+            let known = known_name(word)
+            if !known.is_empty() { out.push(known); i = e; continue }
+            out.push(if one_of(ERRORS, word) { "clotweb." } else { "$space." })
+        }
+        out.push(word)
+        i = e
+    }
+    out
+}
+
+priv fn zero_of(app: App, ty: str) -> Option<str> {
+    if ty.starts_with("Child") || ty.starts_with("Slot") || ty == "impl View" { return .Some("{ mut _clot_o => }") }
+    if ty.starts_with("Expr<") { return .Some("clotweb.Expr.of(${zero_of(app, ty[5..ty.len() - 1]) ?? return .None})") }
+    if ty.starts_with("Option<") { return .Some(".None") }
+    if ty.starts_with("Vec<") || ty.starts_with("[") { return .Some("[]") }
+    match ty {
+        "str" | "StaticClass" => .Some("\"\"")
+        "bool" => .Some("false")
+        "i64" | "u64" | "i32" | "u32" | "i16" | "u16" | "i8" | "u8" => .Some("0")
+        "f64" | "f32" => .Some("0.0")
+        "Attributes" => .Some("clotweb.Attributes.new()")
+        "Class" => .Some("clotweb.Class.new()")
+        "View" => .Some("clotweb.View.new()")
+        _ => {
+            for (name, variant) in app.defaults { if name == ty || ty.ends_with(".$name") { return .Some(".$variant") } }
+            .None
+        }
+    }
+}
+
+/// `suspense(fallback: view! { ... }, slow(id: 3))`: the page is sent with the fallback in place,
+/// and the component is rendered after it and swapped in.
+priv fn suspense(mut g: Gen, b: [u8], app: App, open: u64, end: u64) -> bool fails { Bad } {
+    let k = g.p
+    let f = skip_blank(b, open + 1)
+    let colon = skip_blank(b, word_end(b, f))
+    if !is_the_word(b, f, "fallback") || at(b, colon) != ':' { fail Bad { at: f, message: "`suspense` starts with `fallback: view! { ... }`" } }
+    let v = skip_blank(b, colon + 1)
+    let stop = argument_end(b, v, end)?
+    let c = skip_blank(b, stop + 1)
+    let e = path_end(b, c)
+    if c >= end || at(b, e) != '(' || skip_blank(b, skip_template(b, e)?) != end {
+        fail Bad { at: if c < end { c } else { k }, message: "after its fallback, `suspense` takes one component. Move what's here into a component of its own" }
+    }
+    let which = find_sig(app, namespace_of(b), text_of(b, c, e).replace("::", "."), c)?
+    let sig = app.sigs[which]
+    if sig.role is .Shard(_) { fail Bad { at: c, message: "`${sig.name}` is a shard: put the `suspense` inside it, so the browser can ask for it again" } }
+    for p in sig.params {
+        if is_request(p.ty) { fail Bad { at: c, message: "`${sig.name}` is rendered after the page is sent, when the request is over. Pass it what it needs from `${p.name}` instead" } }
+        if p.kind != .Value { fail Bad { at: c, message: "`${sig.name}` is rendered after the page is sent, so `${p.name}` can't be ${if p.kind == .Content { "content" } else { "attributes or an expression" }}: only plain data can wait" } }
+    }
+    sync(mut g, k)
+    let id = site(mut g)
+    let (_n, _f) = trimmed(b, v, stop)
+    // The fallback comes first in the source and second in the output, so write it aside.
+    g.p = v
+    let shown = Param { name: "fallback", ty: "Child", kind: .Content, default: .None, mutable: false, at: v }
+    let (_s, t) = trimmed(b, v, stop)
+    let (fallback, fallback_fails) = aside(mut g, { mut g => argument(mut g, b, app, shown, t)? })?
+    let (args, can_fail, _c) = arguments(mut g, b, app, sig, e + 1, skip_template(b, e)? - 1, c)?
+    if !g.deferred.contains(which) { g.deferred.push(which) }
+    say(mut g, "clotweb.suspense(mut clot_o, $id, $which, ")
+    if !has_args(sig) { say(mut g, "\"\"") }
+    else {
+        say(mut g, "std.json.encode(${args_type(app, which)} { ")
+        for i in 0..args.len() {
+            say(mut g, "${sig.params[i].name}: ")
+            // The job outlives the page, so it keeps its own copy.
+            let word: [u8] = args[i]
+            let plain = word_end(word, 0) == word.len() && !word.is_empty() && args[i] != "true" && args[i] != "false"
+            say(mut g, if plain { "${args[i]}.clone()" } else { args[i].clone() })
+            say(mut g, ", ")
+        }
+        if takes_locale(sig) { say(mut g, "clot_locale: l10n.locale(), ") }
+        say(mut g, "})")
+    }
+    say(mut g, ", ")
+    say(mut g, fallback)
+    say(mut g, if fallback_fails { ")?; " } else { "); " })
+    g.p = end + 1
+    can_fail || fallback_fails
+}
+
+/// `error_boundary(fallback: |error| view! { ... }, ...)`: when anything in it fails, what it wrote is
+/// taken back and the fallback is shown instead. The fallback can fail too, with `fail error` for one it
+/// doesn't know, and the next boundary around it gets that.
+priv fn error_boundary(mut g: Gen, b: [u8], app: App, open: u64, end: u64) -> bool fails { Bad } {
+    let k = g.p
+    let f = skip_blank(b, open + 1)
+    let colon = skip_blank(b, word_end(b, f))
+    let bar = skip_blank(b, colon + 1)
+    if !is_the_word(b, f, "fallback") || at(b, colon) != ':' || at(b, bar) != '|' { fail Bad { at: f, message: "`error_boundary` starts with `fallback: |error| view! { ... }`" } }
+    let n = skip_blank(b, bar + 1)
+    let name = text_of(b, n, word_end(b, n))
+    let close = skip_blank(b, n + name.len())
+    if name.is_empty() || at(b, close) != '|' { fail Bad { at: n, message: "a fallback takes the error: `|error| view! { ... }`" } }
+    let body = skip_blank(b, close + 1)
+    let stop = argument_end(b, body, end)?
+    let (_t, shown_end) = trimmed(b, body, stop)
+    // The content, which may be named like that of a component.
+    let c = skip_blank(b, stop + 1)
+    let limit = end
+    if is_the_word(b, c, "child") && at(b, skip_blank(b, c + 5)) == ':' {
+        let v = skip_blank(b, skip_blank(b, c + 5) + 1)
+        if !is_view(b, v) { fail Bad { at: v, message: "write the content of an `error_boundary` after its fallback, or as `child: view! { ... }`" } }
+        let from = skip_blank(b, v + 5)
+        limit = skip_template(b, from)? - 1
+        c = from + 1
+    }
+    if c >= limit { fail Bad { at: k, message: "this `error_boundary` has nothing in it to watch over" } }
+    let known = g.bound.clone()
+    let waits = can_wait(g, app, b, c, limit)
+    let id = site(mut g)
+    // In the order of the source, so an error Blood reports is on the right line: the fallback comes
+    // first and runs second.
+    sync(mut g, k)
+    let watched = std.mem.replace(mut g.watch, true)
+    let used = std.mem.replace(mut g.used, [])
+    g.p = body
+    let (fallback, fallback_fails) = aside(mut g, { mut g => sync(mut g, body); code(mut g, b, app, shown_end, true)? })?
+    let taken = std.mem.replace(mut g.used, move used)
+    for w in taken { if watched && !g.used.contains(w) { g.used.push(w.clone()) } }
+    g.watch = watched
+    let kind = ".None"
+    if waits {
+        for w in known {
+            if taken.contains(w) && !rebound(b, body, shown_end, w) { fail Bad { at: body, message: "this fallback uses `$w`, but it may be shown after the page is sent, for something in a `suspense`. Only the error is there then: leave `$w` out, or put the boundary inside the component that waits" } }
+        }
+        kind = ".Some(${later_fallback(mut g, b, app, body, shown_end, name)?})"
+    }
+    let sealed = std.mem.replace(mut g.sealed, true)
+    g.p = c
+    let (inside, _f) = aside(mut g, { mut g => nodes(mut g, b, app, .At(limit), limit)? })?
+    g.sealed = sealed
+    say(mut g, "let clot_h = clot_o.hold($id, $kind); let clot_e: Option<clotweb.Error> = .None; for clot_t in 0..2 { if clot_t == 1 { if clot_o.release(clot_h, std.mem.replace(mut clot_e, .None)) is .Some(${if name == "_" { "_clot_error" } else { name }}) { ")
+    say(mut g, fallback)
+    say(mut g, " } } else { clot_e = try { ")
+    say(mut g, inside)
+    say(mut g, "clotweb.either()?; .None } catch { $KNOWN_ARM .Some($SAME_ERROR), _ => .Some(clotweb.internal_server_error()) } } }; ")
+    g.p = end + 1
+    fallback_fails
+}
+
+/// Is `name` bound again between two offsets?
+priv fn rebound(b: [u8], from: u64, to: u64, name: str) -> bool {
+    let g = new_gen(b, Known {})
+    let i = from
+    while i < to {
+        if is_the_word(b, i, "let") { bind_words(mut g, b, i + 3, '=') }
+        if is_the_word(b, i, "for") { bind_words(mut g, b, i + 3, ' ') }
+        if has(b, i, "=>") { bind_before(mut g, b, i) }
+        i += 1
+    }
+    g.bound.contains(name)
+}
+
+/// Can what is between two offsets hold a `suspense` or a `live!`, also through the components it uses and the content
+/// the function is given?
+priv fn can_wait(g: Gen, app: App, b: [u8], from: u64, to: u64) -> bool {
+    if waits(deep(app, calls_in(b, from, to))) { return true }
+    let own = for s in app.sigs { if s.full == g.func { break s.clone() } } else { return false }
+    let given = false
+    for i in 0..own.params.len() { if own.params[i].kind == .Content && own.params[i].guarded { given = true } }
+    if !given { return false }
+    for s in app.sigs {
+        let holds = match s.role {
+            .Page(path) => own.role is .Layout(at) && covers(at, path)
+            .Layout(path) => own.role is .Layout(at) && covers(at, path) && s.full != own.full
+            _ => false
+        }
+        if (holds || s.calls.contains(own.name)) && waits(deep(app, s.calls.clone())) { return true }
+    }
+    false
+}
+
+/// Compiles a fallback a second time, as a function of its own, and returns its number.
+priv fn later_fallback(mut g: Gen, b: [u8], app: App, from: u64, to: u64, name: str) -> u64 fails { Bad } {
+    let at = g.fallbacks.len()
+    let kind = g.first_fallback + at
+    let own = for s in app.sigs { if s.full == g.func { break s.clone() } } else { fail Bad { at: from, message: "an `error_boundary` only works in a component, page or layout" } }
+    let sig = Sig { name: "clot_fallback$kind", full: "${g.known.space}.clot_fallback$kind", role: .Component, params: [], needs: needs_later(app, own, b, from, to)?, fails: own.fails.clone(), stateful: false, calls: [] }
+    g.fallbacks.push(Fallback { sig: sig.clone(), text: "" })
+    let other = new_gen(b, g.known)
+    other.path = g.path.clone()
+    other.func = "${g.func} fallback $kind"
+    other.has_out = true
+    other.inside = true
+    other.first_fallback = kind + 1
+    other.p = from
+    let _ = code(mut other, b, app, to, true)?
+    flush(mut other)
+    for f in other.fallbacks { g.fallbacks.push(f.clone()) }
+    for d in other.deferred { if !g.deferred.contains(d) { g.deferred.push(d) } }
+    for r in other.rpc { if !g.rpc.contains(r) { g.rpc.push(r.clone()) } }
+    let body = other.out.to_str() ?? ""
+    let error = if name == "_" { "_clot_error" } else { name }
+    g.fallbacks[at].text = "\npub fn ${sig.name}(mut clot_o: clotweb.Out, move $error: clotweb.Error)${needs_clause(sig)} fails { ${fails_too(own, "")} } {\n    ${body.trim()}\n}\n"
+    kind
+}
+
+/// Escapes text for HTML. With `entities`, one already written as `&amp;` stays as it is.
+priv fn escape_text(s: str, entities: bool) -> str { escape_with(s, entities, false, true) }
+priv fn escape_attribute(s: str) -> str { escape_with(s, false, true, false) }
+priv fn escape_all(s: str) -> str { escape_with(s, false, true, true) }
+
+priv fn escape_with(s: str, entities: bool, quotes: bool, angles: bool) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '&' && !(entities && is_entity(b, i)) { out.push_str("&amp;") }
+        else if c == '"' && quotes { out.push_str("&quot;") }
+        else if c == '<' && angles { out.push_str("&lt;") }
+        else if c == '>' && angles { out.push_str("&gt;") }
+        else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_entity(b: [u8], i: u64) -> bool {
+    let k = i + 1
+    if at(b, k) == '#' { k += 1; if at(b, k) == 'x' || at(b, k) == 'X' { k += 1 } }
+    let from = k
+    while is_word(at(b, k)) && k < from + 32 { k += 1 }
+    k > from && at(b, k) == ';'
+}

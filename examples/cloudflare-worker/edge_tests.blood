@@ -1,0 +1,11 @@
+namespace edgedemo
+
+test "the form sends the browser on to the greeting" {
+    provide { std.sys.Stdio.Capture, edgedemo.clotapp.Live } {
+        let form = http.TestReq.post("/greet").header("Content-Type", "application/x-www-form-urlencoded").body_text("name=Ada+%26+Bob")
+        let sent = clotweb.ask(form)
+        assert sent.status == 303 && (sent.header("Location") ?? "") == "/greet?name=Ada%20%26%20Bob"
+        assert (clotweb.ask(http.TestReq.get("/greet?name=Ada%20%26%20Bob")).body_text()?).contains("<h1>Hello, Ada &amp; Bob!</h1>")
+        assert clotweb.ask(http.TestReq.get("/greet")).status == 400
+    }
+}

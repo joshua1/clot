@@ -1,0 +1,51 @@
+namespace contextdemo
+
+#[page("/")]
+fn home(req: Request) -> View needs { PageViews, Greeting } {
+    view! { greeting_page(path: current_path(req)) }
+}
+
+// Give the pages under /formal a different greeting.
+#[layer("/formal")]
+fn formal_layer(req: Request, next: Next<Greeting>) -> Response fails { Error } {
+    provide { Greeting.Formal } { next.run(req)? }
+}
+
+#[page("/formal")]
+fn formal(req: Request) -> View needs { PageViews, Greeting } {
+    view! { greeting_page(path: current_path(req)) }
+}
+
+fn current_path(req: Request) -> str { std.text.from_utf8_slice(req.path()) ?? "?" }
+
+// Both pages use this component. It gets its greeting from whatever is around the page.
+#[component]
+fn greeting_page(path: str) -> View needs { PageViews, Greeting } {
+    let views = PageViews.count()
+    view! {
+        <!DOCTYPE html>
+        <html>
+            <head><title>"Context"</title></head>
+            <body>
+                <h1>(Greeting.text())</h1>
+
+                <p>
+                    "path: "
+                    (path)
+                </p>
+
+                <p>
+                    "Pages have been viewed "
+                    (views)
+                    " times."
+                </p>
+
+                <nav>
+                    <a href=(href!(home))>"Casual"</a>
+                    " "
+                    <a href=(href!(formal))>"Formal"</a>
+                </nav>
+            </body>
+        </html>
+    }
+}

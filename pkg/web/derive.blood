@@ -1,0 +1,98 @@
+namespace clotweb
+
+// What `@derive(clotweb.Js)` writes for a struct. It runs while Blood compiles.
+
+/// Names the browser script keeps for itself, or that JavaScript gives a meaning.
+priv const TAKEN: [str; 10] = ["__proto__", "clone", "constructor", "dehydrate", "deref", "deref_mut", "then", "toJSON", "toString", "valueOf"]
+
+priv fn refuse(field: str, move reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason } }
+
+/// The deriver of [[Js]].
+@budget(max_steps: 2000000)
+pub fn derive_js(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { js_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn js_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Struct { fields, .. } = std.meta.def_info(s, s.target).shape else { fail refuse("", "only a struct with named fields can go to the browser") }
+    let text = std.meta.declared_use(s, "clotweb.internal.text")?
+    let record = std.meta.declared_use(s, "clotweb.internal.record")?
+    let read = std.meta.declared_use(s, "clotweb.internal.field")?
+    let unfit = std.meta.declared_use(s, "clotweb.Unfit")?
+    let cursor = std.meta.declared_use(s, "std.json.Cursor")?
+    let tr = s.trait_def
+    let b = std.meta.builder(s)
+
+    // json(v, mut b): the text between two fields is one constant.
+    let v = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let steps: Vec<std.meta.Step> = []
+    let before = "{&quot;t&quot;:&quot;Record&quot;,&quot;v&quot;:{"
+    // from_js(c)
+    let c = std.meta.param(mut b, 0)
+    let object = std.meta.local(mut b, "clot_object")
+    let made: Vec<std.meta.FieldInit> = []
+    // blank()
+    let empty: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        for t in TAKEN { if t == f.name { fail refuse(f.name, "the browser script uses this name itself") } }
+        // A refined type goes as the type it narrows, and its rule is checked on the way back.
+        let ty = match f.refined { .Some(r) => r.base, .None => f.ty }
+        before.push("${if i > 0 { "," } else { "" }}&quot;${f.name}&quot;:")
+        let known = std.meta.str_lit(mut b, before)
+        let value = std.meta.field_expr(mut b, v, f.name)
+        steps.push(.Do { expr: quote { $text(mut $out, $known) } })
+        steps.push(.Do { expr: quote { $tr.json::<$(ty)>($value, mut $out) } })
+        before = ""
+
+        let name = std.meta.str_lit(mut b, f.name)
+        let got = quote { $read::<$(ty)>($object, $name)? }
+        if f.refined is .Some(r) {
+            let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, f.ty) else { fail refuse(f.name, "this refined type needs a name") }
+            let broken = quote { fail $unfit {} }
+            got = std.meta.refine_guard(mut b, std.meta.numbered("clot_raw", i), def, r, got, broken)
+        }
+        made.push(std.meta.FieldInit { name: f.name.clone(), value: got })
+
+        let none = quote { $tr.blank::<$(ty)>()? }
+        if f.refined is .Some(r) {
+            let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, f.ty) else { fail refuse(f.name, "this refined type needs a name") }
+            let broken = quote { fail $unfit {} }
+            none = std.meta.refine_guard(mut b, std.meta.numbered("clot_none", i), def, r, none, broken)
+        }
+        empty.push(std.meta.FieldInit { name: f.name.clone(), value: none })
+    }
+    before.push("}}")
+    let last = std.meta.str_lit(mut b, before)
+    steps.push(.Do { expr: quote { $text(mut $out, $last) } })
+    let nothing = std.meta.unit(mut b)
+    let json = std.meta.seq(mut b, steps, nothing)
+
+    let count = std.meta.u64_lit(mut b, fields.len())
+    let whole = std.meta.quote_record(mut b, s.target, made)
+    let cursor_ty = std.meta.named_ty(mut b, cursor)
+    let opened = quote { $record($c, $count)? }
+    let from_js = std.meta.let_expr(mut b, "clot_object", cursor_ty, opened, whole)
+    let blank = std.meta.quote_record(mut b, s.target, empty)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "json", overflow: .Default, body: json },
+        std.meta.ImplFn { name: "from_js", overflow: .Default, body: from_js },
+        std.meta.ImplFn { name: "blank", overflow: .Default, body: blank },
+    ])
+}
+
+// What the derived code calls.
+pub fn clotweb.internal.text(mut b: std.bytes.Bytes, s: str) { b.push_str(s) }
+
+/// The fields of a record, which must be exactly `count`. Reading each by name then shows that they
+/// are the right ones.
+pub fn clotweb.internal.record(c: std.json.Cursor, count: u64) -> std.json.Cursor fails { Unfit } {
+    let v = tagged(c, "Record")?
+    let each = v
+    let n: u64 = 0
+    while (each.next_field() catch { std.json.Bad { .. } => fail Unfit {} }) is .Some(_) { n += 1 }
+    if n != count { fail Unfit {} }
+    v
+}
+pub fn clotweb.internal.field<T: Js>(object: std.json.Cursor, name: str) -> T fails { Unfit } { T.from_js(part(object, name)?)? }

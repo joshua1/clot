@@ -1,0 +1,380 @@
+namespace clotc
+
+// Reading Blood and template text byte by byte: where strings, comments and groups end. Every
+// function takes the whole file and an offset, and returns the offset after what it skipped.
+
+/// Something wrong in a `.clot` file, at a byte offset.
+priv struct Bad { priv at: u64, priv message: str }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn is_word(c: u8) -> bool { is_word_start(c) || is_digit(c) }
+
+/// The byte at `i`, or 0 past the end.
+@inline
+priv fn at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+priv fn has(b: [u8], i: u64, word: str) -> bool {
+    let w: [u8] = word
+    if i + w.len() > b.len() { return false }
+    for k in 0..w.len() { if b[i + k] != w[k] { return false } }
+    true
+}
+
+/// The end of the word starting at `i` (`i` itself if there is none).
+priv fn word_end(b: [u8], i: u64) -> u64 {
+    if !is_word_start(at(b, i)) { return i }
+    let e = i
+    while is_word(at(b, e)) { e += 1 }
+    e
+}
+
+/// Is the whole word at `i` exactly `word`?
+priv fn is_the_word(b: [u8], i: u64, word: str) -> bool {
+    has(b, i, word) && !is_word(at(b, i + word.len())) && (i == 0 || !is_word(at(b, i - 1)))
+}
+
+/// Skips white space and `//` comments.
+priv fn skip_blank(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        if is_space(b[i]) { i += 1 }
+        else if has(b, i, "//") { i = line_end(b, i) }
+        else { break }
+    }
+    i
+}
+
+priv fn line_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    i
+}
+
+/// Does a raw string (`r"..."`, `r#"..."#`) start at `i`?
+priv fn is_raw_string(b: [u8], i: u64) -> bool {
+    if at(b, i) != 'r' || (i > 0 && is_word(at(b, i - 1))) { return false }
+    let k = i + 1
+    while at(b, k) == '#' { k += 1 }
+    at(b, k) == '"'
+}
+
+/// Where the text of a raw string starts and ends, and the offset after it.
+priv fn raw_string(b: [u8], i: u64) -> (u64, u64, u64) fails { Bad } {
+    let hashes: u64 = 0
+    while at(b, i + 1 + hashes) == '#' { hashes += 1 }
+    let from = i + hashes + 2
+    let k = from
+    while k < b.len() {
+        if b[k] == '"' {
+            let h: u64 = 0
+            while h < hashes && at(b, k + 1 + h) == '#' { h += 1 }
+            if h == hashes { return (from, k, k + 1 + hashes) }
+        }
+        k += 1
+    }
+    fail Bad { at: i, message: "this string is never closed" }
+}
+
+/// Skips a Blood string, with the `${ }` holes inside it.
+priv fn skip_string(b: [u8], i: u64) -> u64 fails { Bad } {
+    let block = has(b, i, "\"\"\"")
+    let k = if block { i + 3 } else { i + 1 }
+    while k < b.len() {
+        let c = b[k]
+        if c == '\\' { k += 2 }
+        else if c == '$' && at(b, k + 1) == '$' { k += 2 }
+        else if c == '$' && at(b, k + 1) == '{' { k = skip_group(b, k + 1)? }
+        else if block && has(b, k, "\"\"\"") { return k + 3 }
+        else if !block && c == '"' { return k + 1 }
+        else { k += 1 }
+    }
+    fail Bad { at: i, message: "this string is never closed" }
+}
+
+/// The offset after a character literal at `i`, or `i` if the quote doesn't start one.
+priv fn skip_char(b: [u8], i: u64) -> u64 {
+    if at(b, i + 1) == '\\' {
+        let k = i + 3
+        while k < b.len() && b[k] != '\'' && b[k] != '\n' { k += 1 }
+        return if at(b, k) == '\'' { k + 1 } else { i }
+    }
+    let k = i + 1
+    // One character, which may take up to four bytes.
+    while k < b.len() && k <= i + 5 {
+        if b[k] == '\'' && k > i + 1 { return k + 1 }
+        if b[k] == '\n' || (b[k] < 128 && k > i + 1) { return i }
+        k += 1
+    }
+    i
+}
+
+/// Skips one token of Blood code. A bracket is one token here, not its group.
+priv fn skip_token(b: [u8], i: u64) -> u64 fails { Bad } {
+    let c = at(b, i)
+    if c == '"' { return skip_string(b, i)? }
+    if is_raw_string(b, i) { let (_f, _t, end) = raw_string(b, i)?; return end }
+    if c == '\'' {
+        let k = skip_char(b, i)
+        return if k == i { i + 1 } else { k }
+    }
+    if has(b, i, "//") { return line_end(b, i) }
+    if is_word(c) {
+        let k = i
+        while is_word(at(b, k)) { k += 1 }
+        return k
+    }
+    i + 1
+}
+
+priv fn closer(open: u8) -> u8 { if open == '(' { ')' } else if open == '[' { ']' } else { '}' } }
+
+/// Skips a bracketed group: `i` is at `(`, `[` or `{`, and the result is after its closer.
+priv fn skip_group(b: [u8], i: u64) -> u64 fails { Bad } {
+    let open: Vec<u64> = [i]
+    let k = i + 1
+    while k < b.len() {
+        let c = b[k]
+        if c == '(' || c == '[' || c == '{' { open.push(k); k += 1 }
+        else if c == ')' || c == ']' || c == '}' {
+            let last = open[open.len() - 1]
+            if closer(b[last]) != c {
+                fail Bad { at: last, message: "this `${quote_byte(b[last])}` is closed by a `${quote_byte(c)}`" }
+            }
+            open.truncate(open.len() - 1)
+            k += 1
+            if open.is_empty() { return k }
+        }
+        else if is_template(b, k) { k = skip_template(b, skip_blank(b, k + 5))? }
+        else { k = skip_token(b, k)? }
+    }
+    fail Bad { at: i, message: "this `${quote_byte(b[i])}` is never closed" }
+}
+
+/// Is there a `view! {` or an `emit! {` at `k`?
+priv fn is_template(b: [u8], k: u64) -> bool {
+    if b[k] != 'v' && b[k] != 'e' { return false }
+    (is_the_word(b, k, "view") || is_the_word(b, k, "emit")) && at(b, k + 4) == '!' && at(b, skip_blank(b, k + 5)) == '{'
+}
+
+/// Skips the `{ }` of a `view!`, or the `( )` of a component call in one. Text there isn't code:
+/// a quote or bracket in `Don't panic :)` closes nothing.
+priv fn skip_template(b: [u8], open: u64) -> u64 fails { Bad } {
+    let stack: Vec<u64> = [open]
+    let k = if b[open] == '(' { skip_named(b, open + 1)? } else { open + 1 }
+    // At the start of a node, where a quote opens a text.
+    let fresh = true
+    while k < b.len() {
+        let c = b[k]
+        if is_space(c) { if c == '\n' { fresh = true }; k += 1; continue }
+        if has(b, k, "//") && (fresh || is_space(b[k - 1])) { k = line_end(b, k); continue }
+        let top = b[stack[stack.len() - 1]]
+        if fresh && (c == '"' || is_raw_string(b, k)) { let (_t, end) = literal(b, k)?; k = end; continue }
+        if c == '<' && (at(b, k + 1) == '/' || at(b, k + 1) == '!' || at(b, k + 1) == '(' || is_word_start(at(b, k + 1))) { k = skip_tag(b, k)?; fresh = true; continue }
+        if c == '$' && at(b, k + 1) == '(' { k = skip_group(b, k + 1)?; fresh = true; continue }
+        if c == '#' && at(b, k + 1) == '[' { k = skip_group(b, k + 1)?; fresh = true; continue }
+        if c == '(' {
+            // After a name it's a component, with text inside. Otherwise it holds Blood.
+            if fresh || !is_word(b[k - 1]) { k = skip_group(b, k)? } else { stack.push(k); k = skip_named(b, k + 1)? }
+            fresh = true
+            continue
+        }
+        if c == '{' { stack.push(k); k += 1; fresh = true; continue }
+        if (c == '}' && top == '{') || (c == ')' && top == '(') {
+            stack.truncate(stack.len() - 1)
+            k += 1
+            fresh = true
+            if stack.is_empty() { return k }
+            continue
+        }
+        if c == '}' { fail Bad { at: stack[stack.len() - 1], message: "this `(` is never closed" } }
+        if fresh && is_word_start(c) {
+            if control_open(b, k)? is .Some(o) { k = o; fresh = true; continue }
+        }
+        if has(b, k, "=>") { k += 2; fresh = true; continue }
+        // `a, "..."` in a component's content.
+        fresh = top == '(' && c == ','
+        k += 1
+    }
+    fail Bad { at: open, message: "this `${quote_byte(b[open])}` is never closed" }
+}
+
+/// Skips the named arguments a call to a component starts with, such as `title: "Hi", item: Item { .. },`.
+/// They hold Blood.
+priv fn skip_named(b: [u8], from: u64) -> u64 fails { Bad } {
+    let k = from
+    while true {
+        let name = skip_blank(b, k)
+        let e = word_end(b, name)
+        let colon = skip_blank(b, e)
+        if e == name || at(b, colon) != ':' || at(b, colon + 1) == ':' { return k }
+        k = colon + 1
+        while k < b.len() && b[k] != ',' && b[k] != ')' {
+            if is_template(b, k) { k = skip_template(b, skip_blank(b, k + 5))? }
+            else if b[k] == '(' || b[k] == '[' || b[k] == '{' { k = skip_group(b, k)? }
+            else { k = skip_token(b, k)? }
+        }
+        if at(b, k) != ',' { return k }
+        k += 1
+    }
+    k
+}
+
+/// Skips a tag from its `<`, and the raw text of a script or style with it.
+priv fn skip_tag(b: [u8], i: u64) -> u64 fails { Bad } {
+    if has(b, i, "<!--") { return comment_end(b, i)? }
+    let k = i + 1
+    while k < b.len() && b[k] != '>' {
+        let c = b[k]
+        if c == '(' || c == '{' || c == '[' { k = skip_group(b, k)? }
+        else if c == '"' || c == '\'' { let (_t, end) = literal(b, k)?; k = end }
+        else if has(b, k, "//") && is_space(b[k - 1]) { k = line_end(b, k) }
+        else if is_word_start(c) && is_space(b[k - 1]) {
+            if control_open(b, k)? is .Some(o) { k = if at(b, o) == '{' { skip_group(b, o)? } else { o } } else { k = word_end(b, k) }
+        }
+        else { k += 1 }
+    }
+    if k >= b.len() { fail Bad { at: i, message: "this tag is never closed with `>`" } }
+    k += 1
+    for name in ["script", "style"] {
+        if is_the_word(b, i + 1, name) && b[k - 2] != '/' && is_raw_body(b, k) { return raw_end(b, k, name, i)? }
+    }
+    k
+}
+
+/// A script's or style's text is copied as it is, unless it starts with a quote or `(`.
+priv fn is_raw_body(b: [u8], from: u64) -> bool {
+    let k = skip_blank(b, from)
+    at(b, k) != '"' && at(b, k) != '('
+}
+priv fn raw_end(b: [u8], from: u64, name: str, open: u64) -> u64 fails { Bad } {
+    let k = from
+    while k < b.len() { if has(b, k, "</") && is_the_word(b, k + 2, name) { return k }; k += 1 }
+    fail Bad { at: open, message: "this `<$name>` is never closed" }
+}
+priv fn comment_end(b: [u8], i: u64) -> u64 fails { Bad } {
+    let k = i + 4
+    while k < b.len() { if has(b, k, "-->") { return k + 3 }; k += 1 }
+    fail Bad { at: i, message: "this comment is never closed" }
+}
+
+/// Whether the word at `k` starts control flow rather than text, and where its `{` is (for `let`,
+/// where its value starts). `if` in "tell me if you know" has no `{` after it, so it's text.
+priv fn control_open(b: [u8], k: u64) -> Option<u64> fails { Bad } {
+    let e = word_end(b, k)
+    let word = text_of(b, k, e)
+    if word != "if" && word != "for" && word != "match" && word != "let" { return .None }
+    let i = skip_blank(b, e)
+    // `for="email"` is an attribute.
+    if at(b, i) == '=' || !is_space(at(b, e)) { return .None }
+    let from = i
+    let seen_in = false
+    while i < b.len() {
+        let c = b[i]
+        if word == "let" && c == '=' { return if at(b, i + 1) == '=' { .None } else { .Some(i + 1) } }
+        if c == '{' { return if i == from || (word == "for" && !seen_in) { .None } else { .Some(i) } }
+        if c == '\n' {
+            let n = skip_blank(b, i)
+            if at(b, n) != '{' && at(b, n) != '&' && at(b, n) != '|' && at(b, n) != '.' { return .None }
+            i = n
+            continue
+        }
+        if c == ';' || c == '}' || c == ')' { return .None }
+        if c == '(' || c == '[' { i = skip_group(b, i)?; continue }
+        if c == '\'' { i = std.num.max(skip_char(b, i), i + 1); continue }
+        if is_the_word(b, i, "in") { seen_in = true }
+        i = skip_token(b, i)?
+    }
+    .None
+}
+
+priv fn quote_byte(c: u8) -> str {
+    let s = ""
+    if c < 128 { s.push_byte(c) }
+    s
+}
+
+priv fn text_of(b: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(b[from..to]) }
+
+/// `from..to` without the white space at both ends.
+priv fn trimmed(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let (f, t) = (from, to)
+    while f < t && is_space(b[f]) { f += 1 }
+    while t > f && is_space(b[t - 1]) { t -= 1 }
+    (f, t)
+}
+
+/// A quoted text in a template, decoded: `"..."` with Topcoat's escapes, or a raw string. A `$`
+/// is just a dollar, and an unknown escape keeps its backslash (`pattern="\d+"`).
+priv fn literal(b: [u8], i: u64) -> (str, u64) fails { Bad } {
+    if at(b, i) == 'r' {
+        let (f, t, end) = raw_string(b, i)?
+        return (text_of(b, f, t), end)
+    }
+    let quote = b[i]
+    let out = std.bytes.Bytes.new()
+    let k = i + 1
+    while k < b.len() {
+        let c = b[k]
+        if c == quote { return (out.into_str_lossy(), k + 1) }
+        if c == '\\' && k + 1 < b.len() {
+            let n = b[k + 1]
+            k += 2
+            match n {
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'r' => out.push_byte('\r')
+                '"' => out.push_byte('"')
+                '\'' => out.push_byte('\'')
+                '\\' => out.push_byte('\\')
+                '\n' => { while is_space(at(b, k)) { k += 1 } }
+                'u' if at(b, k) == '{' => {
+                    let v: u32 = 0
+                    let h = k + 1
+                    while h < b.len() && b[h] != '}' && h < k + 8 { v = v * 16 + hex_value(b[h]); h += 1 }
+                    if at(b, h) != '}' { fail Bad { at: k - 2, message: "write a Unicode character as `\\u{1f44b}`" } }
+                    let _ = out.push_scalar(v)
+                    k = h + 1
+                }
+                _ => { out.push_byte('\\'); out.push_byte(n) }
+            }
+        } else { out.push_byte(c); k += 1 }
+    }
+    fail Bad { at: i, message: "this text is never closed" }
+}
+
+priv fn hex_value(c: u8) -> u32 {
+    if is_digit(c) { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 }
+    else { 0 }
+}
+
+/// Writes `s` as a Blood string literal.
+priv fn push_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' || c == '\\' || c == '$' || c == '\n' || c == '\r' || c == '\t' {
+            out.push_bytes(b[from..i])
+            out.push_str(match c { '"' => "\\\"", '\\' => "\\\\", '$' => "$$$$", '\n' => "\\n", '\r' => "\\r", _ => "\\t" })
+            from = i + 1
+        }
+    }
+    out.push_bytes(b[from..b.len()])
+    out.push_byte('"')
+}
+
+priv fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_quoted(mut b, s)
+    b.into_str_lossy()
+}
+
+priv fn one_of(words: [str], word: str) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}

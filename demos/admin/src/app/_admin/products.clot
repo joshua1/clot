@@ -1,0 +1,327 @@
+namespace admin.shell.products
+
+messages!("{mod}/l10n/{locale}.ftl")
+
+const PER_PAGE: u64 = 20
+
+/// URL parameters for the initial list. Pagination clicks update a signal without
+/// changing the URL; opening a page link in a new tab uses these parameters.
+#[query_params(error = redirect("?"))]
+pub struct ProductsQuery {
+    q: Option<str>,
+    stock: Option<admin.StockLevel>,
+    sort: Option<admin.ProductSort>,
+    page: Option<u64>,
+}
+
+fn ProductsQuery.of(text: str, stock: Option<admin.StockLevel>, sort: admin.ProductSort) -> ProductsQuery {
+    ProductsQuery {
+        q: then_some(!text.is_empty(), text),
+        stock,
+        sort: then_some(sort != .Name, sort),
+        page: .None,
+    }
+}
+
+/// Marks the product pages as part of the products section.
+#[layout(with(admin.shell.Section.Products))]
+fn section(slot: Slot) -> View { view! { (slot) } }
+
+#[page]
+pub fn page(query: ProductsQuery) -> View needs { l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    let _ = admin.require_user()?
+    let initial_stock = if query.stock is .Some(level) { level.slug() } else { "" }
+    let initial_sort = (query.sort ?? .Name).slug()
+
+    let search = signal(query.q.clone() ?? "")
+    let stock = signal(initial_stock.clone())
+    let sort = signal(initial_sort.clone())
+    let page_number = signal(query.page ?? 1u64)
+    let search_id = element_id()
+    let stock_id = element_id()
+    let sort_id = element_id()
+
+    view! {
+        <section
+            class="overflow-hidden rounded-xl border border-border bg-card \
+                text-card-foreground shadow-xs"
+        >
+            <div class="flex flex-col gap-2 p-3 sm:flex-row sm:items-center">
+                <div class="relative sm:max-w-xs sm:flex-1">
+                    <label for=(search_id) class="sr-only">(t!(search))</label>
+                    icon(
+                        data: iconify_icon!("lucide:search"),
+                        attrs: attributes! {
+                            class="pointer-events-none absolute top-1/2 left-3 size-4 \
+                                -translate-y-1/2 text-muted-foreground"
+                        }
+                    )
+                    input(
+                        attrs: attributes! {
+                            id=(search_id)
+                            type="search"
+                            placeholder=(t!(search.placeholder))
+                            class="pl-9"
+                            :value=$(search.get())
+                            @input=$(|e: Event| {
+                                search.set(e.target.value)
+                                page_number.set(1)
+                            })
+                        }
+                    )
+                </div>
+                <div class="grid grid-cols-2 gap-2 sm:ml-auto sm:flex">
+                    <label for=(stock_id) class="sr-only">(t!(stock_filter))</label>
+                    select(
+                        attrs: attributes! {
+                            id=(stock_id)
+                            class="sm:w-40"
+                            :value=$(stock.get())
+                            @change=$(|e: Event| {
+                                stock.set(e.target.value)
+                                page_number.set(1)
+                            })
+                        },
+                        <option value="" selected=(initial_stock.is_empty())>
+                            (t!(stock_filter.all))
+                        </option>
+                        for option in admin.STOCK_LEVELS {
+                            <option
+                                value=(option.slug())
+                                selected=(initial_stock == option.slug())
+                            >
+                                (stock_label(option))
+                            </option>
+                        }
+                    )
+                    <label for=(sort_id) class="sr-only">(t!(sort))</label>
+                    select(
+                        attrs: attributes! {
+                            id=(sort_id)
+                            class="sm:w-40"
+                            :value=$(sort.get())
+                            @change=$(|e: Event| {
+                                sort.set(e.target.value)
+                                page_number.set(1)
+                            })
+                        },
+                        for option in admin.PRODUCT_SORTS {
+                            <option
+                                value=(option.slug())
+                                selected=(initial_sort == option.slug())
+                            >
+                                (sort_label(option))
+                            </option>
+                        }
+                    )
+                </div>
+            </div>
+
+            product_list(
+                search: $(search),
+                stock: $(stock),
+                sort: $(sort),
+                page_number: $(page_number)
+            )
+        </section>
+    }
+}
+
+#[shard]
+fn product_list(
+    search: Signal<str>,
+    stock: Signal<str>,
+    sort: Signal<str>,
+    page_number: Signal<u64>,
+) -> View needs { l10n.Here, Sessions, sql.Db, std.sys.Clock, Memo } fails { Error, sql.Error } {
+    // Shards can be requested without the page layout, so they need their own sign-in check.
+    let _ = admin.require_user()?
+
+    let selected = admin.StockLevel.parse(stock.get())
+    let sort = admin.ProductSort.parse(sort.get()) ?? .Name
+    let filter = admin.ProductSearch { stock: selected, text: search.get() }
+    let count = filter.count()?
+
+    let shown = admin.components.ListPage.of(count, PER_PAGE, page_number.get())
+
+    view! {
+        if count == 0 {
+            <div class="flex flex-col items-center gap-3 px-6 py-16 text-center">
+                <span
+                    class="flex size-10 items-center justify-center rounded-full \
+                        bg-foreground/5 text-muted-foreground"
+                >
+                    icon(data: iconify_icon!("lucide:package-search"))
+                </span>
+                <div class="flex flex-col gap-1">
+                    <p class="font-medium">(t!(no_results))</p>
+                    <p class="text-sm text-muted-foreground">
+                        (t!(no_results.description))
+                    </p>
+                </div>
+                button(
+                    variant: admin.ui.ButtonVariant.Outline,
+                    size: admin.ui.ButtonSize.Sm,
+                    attrs: attributes! {
+                        type="button"
+                        @click=$(|_e: Event| {
+                            search.set("")
+                            stock.set("")
+                            page_number.set(1)
+                        })
+                    },
+                    (t!(clear_filters))
+                )
+            </div>
+        } else {
+            suspense(
+                fallback: view! { product_rows_skeleton(rows: shown.items()) },
+                product_rows(filter: filter.clone(), sort: sort, number: shown.number)
+            )
+
+            list_pagination(
+                page: shown,
+                href: href!(page).query(ProductsQuery.of(filter.text, selected, sort)),
+                number: $(page_number)
+            )
+        }
+    }
+}
+
+#[component]
+fn product_rows(
+    filter: admin.ProductSearch,
+    sort: admin.ProductSort,
+    number: u64,
+) -> View needs { l10n.Here, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let products = filter.page(sort, number, PER_PAGE)?
+
+    view! {
+        table(
+            product_columns()
+            table_body(
+                for product in products {
+                    table_row(
+                        attrs: attributes! { class="relative" },
+                        table_cell(
+                            <div class="flex max-w-80 min-w-0 flex-col">
+                                link(
+                                    href: href!(products.id.page, product_id: product.id),
+                                    attrs: attributes! {
+                                        class="truncate font-medium after:absolute after:inset-0"
+                                    },
+                                    (product.name)
+                                )
+                                <span class="font-mono text-xs text-muted-foreground">
+                                    (product.sku)
+                                </span>
+                            </div>
+                        )
+                        table_cell(stock_badge(level: product.stock_level()))
+                        table_cell(
+                            attrs: attributes! {
+                                class="text-right text-muted-foreground tabular-nums"
+                            },
+                            (product.stock)
+                        )
+                        table_cell(
+                            attrs: attributes! {
+                                class="text-right font-medium tabular-nums"
+                            },
+                            (admin.common.money(product.price))
+                        )
+                    )
+                }
+            )
+        )
+    }
+}
+
+#[component]
+fn product_rows_skeleton(rows: u64) -> View needs { l10n.Here } {
+    view! {
+        table(
+            attrs: attributes! { aria-busy="true" },
+            product_columns()
+            table_body(
+                for _ in 0..rows {
+                    table_row(
+                        table_cell(
+                            <div class="flex max-w-80 min-w-0 flex-col">
+                                <div class="flex h-5 items-center">
+                                    skeleton(
+                                        attrs: attributes! { class="h-3.5 w-40 max-w-full" }
+                                    )
+                                </div>
+                                <div class="flex h-4 items-center">
+                                    skeleton(attrs: attributes! { class="h-3 w-16" })
+                                </div>
+                            </div>
+                        )
+                        table_cell(skeleton(attrs: attributes! { class="h-5.5 w-20" }))
+                        table_cell(
+                            skeleton(attrs: attributes! { class="ml-auto h-4 w-8" })
+                        )
+                        table_cell(
+                            skeleton(attrs: attributes! { class="ml-auto h-4 w-16" })
+                        )
+                    )
+                }
+            )
+        )
+    }
+}
+
+#[component]
+fn product_columns() -> View needs { l10n.Here } {
+    view! {
+        table_header(
+            table_row(
+                table_head(attrs: attributes! { class="w-full" }, (t!(column_product)))
+                table_head((t!(column_status)))
+                table_head(
+                    attrs: attributes! { class="text-right" },
+                    (t!(column_stock))
+                )
+                table_head(
+                    attrs: attributes! { class="text-right" },
+                    (t!(column_price))
+                )
+            )
+        )
+    }
+}
+
+#[component]
+fn stock_badge(level: admin.StockLevel) -> View needs { l10n.Here } {
+    let dot: str = match level {
+        .InStock => class!("bg-emerald-500"),
+        .Low => class!("bg-amber-500"),
+        .Out => class!("bg-rose-500"),
+    }
+
+    view! {
+        badge(
+            variant: admin.ui.BadgeVariant.Outline,
+            <span class=(class!("size-1.5 rounded-full", dot))></span>
+            (stock_label(level))
+        )
+    }
+}
+
+fn stock_label(level: admin.StockLevel) -> str needs { l10n.Here } {
+    match level {
+        .InStock => t!(stock_in_stock),
+        .Low => t!(stock_low),
+        .Out => t!(stock_out),
+    }
+}
+
+fn sort_label(sort: admin.ProductSort) -> str needs { l10n.Here } {
+    match sort {
+        .Name => t!(sort_name),
+        .HighestPrice => t!(sort_highest_price),
+        .LowestPrice => t!(sort_lowest_price),
+        .LowestStock => t!(sort_lowest_stock),
+    }
+}

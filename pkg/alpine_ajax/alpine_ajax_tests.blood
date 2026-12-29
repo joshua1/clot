@@ -1,0 +1,18 @@
+namespace alpine_ajax
+
+priv fn aimed(targets: str) -> http.Request fails { http.TestReqError, clotweb.Error } { clotweb.request_of(http.TestReq.get("/").header("X-Alpine-Target", targets))? }
+
+test "only `true` is a request of Alpine AJAX" {
+    assert ajax_request(clotweb.request_of(http.TestReq.get("/").header("X-Alpine-Request", "true"))?)
+    assert !ajax_request(clotweb.request_of(http.TestReq.get("/").header("X-Alpine-Request", "false"))?)
+    assert !ajax_request(clotweb.request_of(http.TestReq.get("/"))?)
+}
+test "the targets are ids with spaces in between" {
+    assert ajax_targets(aimed("comments comments_count")?) == ["comments", "comments_count"]
+    assert ajax_targets(aimed("  comments   count  ")?) == ["comments", "count"]
+    assert ajax_targets(aimed("")?).is_empty()
+    assert ajax_targets(clotweb.request_of(http.TestReq.get("/"))?).is_empty()
+    assert ajax_target(aimed("comments comments_count")?, "comments_count")
+    assert !ajax_target(aimed("comments comments_count")?, "sidebar")
+    assert !ajax_target(aimed("comments_count")?, "comments")
+}

@@ -1,0 +1,27 @@
+namespace harbor
+
+/// The largest number of items the cart counts.
+const CART_MAX: u32 = 999_999_999
+
+/// The number of items in the cart, shared by the header badge and the add-to-cart button.
+///
+/// Whoever calls this gets the same signal, because it's declared here. It starts with what the
+/// `cart_count` cookie says.
+fn cart_signal() -> Signal<u32> needs { Cookies } { signal(cart_count()) }
+
+/// What the `cart_count` cookie says. Without one, or with one that makes no sense, the cart is empty.
+fn cart_count() -> u32 needs { Cookies } {
+    if clotweb.cookies().get("cart_count") is .Some(cookie) { parse_cart_count(cookie.value) ?? 0 } else { 0 }
+}
+
+/// Reads 1 to 9 ASCII digits.
+fn parse_cart_count(value: str) -> Option<u32> {
+    if value.is_empty() || value.len() > 9 { return .None }
+    let count: u32 = 0
+    let raw: [u8] = value
+    for c in raw {
+        if !std.text.is_ascii_digit(c) { return .None }
+        count = count * 10 + (c - '0').to_u32()
+    }
+    .Some(count)
+}

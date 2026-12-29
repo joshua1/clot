@@ -1,0 +1,17 @@
+namespace harbor
+
+/// A page of products.
+@derive(std.Json)
+struct ProductPage { items: Vec<ProductSummary>, page: u64, page_count: u64, total: u64 }
+
+/// `GET /api/products`: the same query as the listing page, as JSON.
+#[route(GET)]
+fn list_products(asked: ListingParams) -> Json<ProductPage> needs { Shop } fails { Error } {
+    let current = Shop.listing(asked) catch { error => match error {
+        .CategoryNotFound => fail missing("category")
+        .PageNotFound => fail missing("page")
+        .InvalidSort => fail invalid("invalid sort")
+        .InvalidPage => fail invalid("invalid page")
+    } }
+    Json(ProductPage { items: Shop.products(current), page: current.page, page_count: current.page_count, total: current.total })
+}

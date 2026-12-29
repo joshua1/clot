@@ -1,0 +1,33 @@
+namespace contextdemo
+
+/// How often pages were viewed. Every request uses the same counter.
+pub service PageViews { fn count() -> u64; }
+pub layer PageViews.Counted: PageViews {
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn count() -> u64 { seen.fetch_add(1, std.sync.Ordering.Relaxed) + 1 }
+}
+
+/// How a page greets its visitor. The app gives one, and the layer in `formal.clot` another.
+pub service Greeting { fn text() -> str; }
+pub layer Greeting.Casual: Greeting { fn text() -> str { "Hi" } }
+pub layer Greeting.Formal: Greeting { fn text() -> str { "Good day" } }
+
+/// Who may see the pages for members. A real app would look this up in its database.
+pub service Members { fn named(token: str) -> Option<str>; }
+pub layer Members.Known: Members { fn named(token: str) -> Option<str> { if token == "ada-1815" { .Some("Ada") } else { .None } } }
+
+/// The member a request is from. Only the layer in `members.clot` gives one, so a page that needs it
+/// doesn't compile anywhere else.
+pub service CurrentMember { fn name() -> str; }
+pub layer CurrentMember.Is(member: str): CurrentMember { fn name() -> str { member.clone() } }
+
+/// The orders of the shop, which counts how often it's asked.
+pub service Orders { fn name(id: u64) -> Option<str>; fn asked() -> u64; }
+pub layer Orders.Few: Orders {
+    let times: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn name(id: u64) -> Option<str> {
+        let _ = times.fetch_add(1, std.sync.Ordering.Relaxed)
+        if id < 100 { .Some("Order $id") } else { .None }
+    }
+    fn asked() -> u64 { times.load(std.sync.Ordering.Relaxed) }
+}

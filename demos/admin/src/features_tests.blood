@@ -1,0 +1,188 @@
+namespace admin
+
+fn cents(n: i64) -> Money { Money { cents: n } }
+fn read(text: str) -> Option<Money> { (try Money.parse(text)).ok() }
+
+test "dollars are grouped in thousands" {
+    assert "${cents(123_456_789)}" == "$$1,234,567.89"
+    assert "${cents(100_000)}" == "$$1,000.00"
+    assert "${cents(99_999)}" == "$$999.99"
+}
+test "cents keep their leading zero" { assert "${cents(5)}" == "$$0.05" }
+test "the sign comes before the currency" { assert "${cents(-150_000)}" == "-$$1,500.00" }
+test "decimal amounts are read back" {
+    for n in [0i64, 5, 2_499, 99_999, 123_456_789, -150_000] { assert read(cents(n).decimal()) == .Some(cents(n)) }
+}
+test "an amount can leave out some of its cents" {
+    assert read("24") == .Some(cents(2_400))
+    assert read("24.5") == .Some(cents(2_450))
+}
+test "a decimal comma works like a decimal point" {
+    assert read("24,99") == .Some(cents(2_499))
+    assert read("$$24,5") == .Some(cents(2_450))
+}
+test "text that isn't an amount is turned away" {
+    for text in ["", "$$", "-", ".50", "1.", "1.999", "1.2.3", "1,234", "1.234,50", "$$1,234.50", "12a", "1.a", "99999999999999999999"] {
+        assert read(text) == .None
+    }
+}
+
+fn tote() -> Product { Product { id: 1, name: "Canvas Tote Bag", sku: "BAG-001", price: cents(2_450), stock: 12 } }
+fn form(name: str, sku: str, price: str, stock: str) -> ProductForm {
+    ProductForm { name: name.clone(), sku: sku.clone(), price: price.clone(), stock: stock.clone() }
+}
+
+test "a product's own form is valid" {
+    let f = ProductForm.of(tote())
+    assert (try f.valid_name()) == .Ok("Canvas Tote Bag")
+    assert (try f.valid_sku()) == .Ok("BAG-001")
+    assert (try f.valid_price()) == .Ok(cents(2_450))
+    assert (try f.valid_stock()) == .Ok(12)
+}
+test "names and SKUs are tidied" {
+    let f = form("  Canvas Tote Bag ", " bag-001 ", "", "")
+    assert (try f.valid_name()) == .Ok("Canvas Tote Bag")
+    assert (try f.valid_sku()) == .Ok("BAG-001")
+}
+test "invalid fields are turned away" {
+    let blank = form(" ", " ", " ", " ")
+    assert (try blank.valid_name()) == .Err(.NameMissing)
+    assert (try blank.valid_sku()) == .Err(.SkuMissing)
+    assert (try blank.valid_price()) == .Err(.PriceMissing)
+    assert (try blank.valid_stock()) == .Err(.StockMissing)
+
+    let long = form(std.text.repeat("a", MAX_NAME + 1), std.text.repeat("A", MAX_SKU + 1), "0", "-1")
+    assert (try long.valid_name()) == .Err(.NameTooLong { max: 80 })
+    assert (try long.valid_sku()) == .Err(.SkuTooLong { max: 20 })
+    assert (try long.valid_price()) == .Err(.PriceNotPositive)
+    assert (try long.valid_stock()) == .Err(.StockInvalid)
+
+    let malformed = form("Tote", "BAG 001", "-5.00", "1.5")
+    assert (try malformed.valid_sku()) == .Err(.SkuInvalid)
+    assert (try malformed.valid_price()) == .Err(.PriceNotPositive)
+    assert (try malformed.valid_stock()) == .Err(.StockInvalid)
+}
+test "the length of a name is counted in characters" { let f = form(std.text.repeat("ä", MAX_NAME), "", "", ""); assert (try f.valid_name()).is_ok() }
+
+/// Midnight UTC of some day.
+const MIDNIGHT: i64 = 20_000 * DAY
+
+test "sales only grow during a day" {
+    let before = SalesStats.at(MIDNIGHT).today
+    let second = MIDNIGHT
+    while second < MIDNIGHT + DAY {
+        let today = SalesStats.at(second).today
+        assert today.orders >= before.orders && today.revenue >= before.revenue
+        before = today
+        second += 3_599
+    }
+    assert before.orders > 0
+}
+test "sales start over at midnight" {
+    let before = SalesStats.at(MIDNIGHT - 1).today
+    let after = SalesStats.at(MIDNIGHT).today
+    assert after.orders <= 1 && after.revenue < before.revenue
+}
+test "the minutes add up to the day" {
+    let second = MIDNIGHT + 3 * 60 * MINUTE + 17
+    let stats = SalesStats.at(second)
+    let recent: i64 = 0
+    for sales in stats.by_minute { recent += sales.orders }
+    let earlier = Sales.between(MIDNIGHT, second - 17 - (SALES_HISTORY - 1) * MINUTE)
+    assert earlier.orders + recent == stats.today.orders
+}
+test "there are always visitors" {
+    let second = MIDNIGHT
+    while second < MIDNIGHT + DAY { assert visitors(second) > 0; second += 13 }
+}
+
+test "a password fits its own hash, and nothing else does" {
+    provide { std.sys.Random.Live } {
+        let hash = hash_password("backroom")?
+        assert hash.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert password_matches("backroom", hash)
+        assert !password_matches("Backroom", hash)
+        // Every hash has a salt of its own.
+        assert hash != hash_password("backroom")?
+    }
+    // Made with the reference implementation, for the same settings.
+    for broken in ["", "backroom", "$$argon2id$$v=19$$m=19456,t=2,p=1$$c2FsdA", "$$argon2i$$v=19$$m=8,t=1,p=1$$c2FsdHNhbHQ$$aGFzaA"] {
+        assert !password_matches("backroom", broken)
+    }
+}
+test "initials are the first letters of two words" {
+    assert initials("Ada Lovelace") == "AL"
+    assert initials("Ada") == "A"
+    assert initials("Émile  van der Berg") == "Év"
+    assert initials("") == ""
+}
+
+test "the sample store" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        seed()?
+        let anything = OrderSearch { status: .None, text: " " }
+        assert anything.count()? == 400
+        assert ProductSearch { stock: .None, text: "" }.count()? == 40
+        assert CustomerSearch { text: "" }.count()? == 80
+        // What is there already stays as it is.
+        seed()?
+        assert anything.count()? == 400
+
+        // An order's total is what its items cost.
+        for order in anything.page(.HighestTotal, 1, 20)? {
+            let total: i64 = 0
+            let units: u64 = 0
+            for item in OrderItem.of_order(order.id)? { total += item.subtotal().cents; units += item.quantity.to_u64() }
+            assert total == order.total.cents && units == order.units
+        }
+    }
+}
+test "orders are found and moved on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        seed_store()?
+        let all = OrderSearch { status: .None, text: "" }
+        let newest = all.page(.Newest, 1, 20)?
+        assert newest.len() == 20 && newest[0].id == 400
+        assert all.page(.Newest, 2, 20)?[0].id == 380 && all.page(.Oldest, 0, 3)?[2].id == 3
+        assert OrderSearch { status: .None, text: "#12" }.page(.Oldest, 1, 20)?[0].id == 12
+        // A percent sign is looked for as it is.
+        assert OrderSearch { status: .None, text: "%" }.count()? == 0
+        let delivered = OrderSearch { status: .Some(.Delivered), text: "example.com" }
+        for order in delivered.page(.LowestTotal, 1, 50)? { assert order.status == .Delivered }
+
+        let open = Order.awaiting_action(6)?
+        assert open.len() == 6 && open[0].placed_at <= open[5].placed_at
+        let order = open[0].clone()
+        assert !order.advance(.Delivered)?
+        let next = order.status.next()[0]
+        assert order.advance(next)? && Order.find(order.id)?.map({ move o => o.status }) == .Some(next)
+        // Somebody who still sees the old status can't move it again.
+        assert !order.advance(next)?
+        assert Order.find(9_999)? == .None
+    }
+}
+test "products are found and edited" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        seed_store()?
+        assert ProductSearch { stock: .None, text: "bag-0" }.count()? == 3
+        let levels: u64 = 0
+        for level in STOCK_LEVELS { levels += ProductSearch { stock: .Some(level), text: "" }.count()? }
+        assert levels == 40
+        let bag = Product.find(1)? ?? fail sql.Error.NotFound
+        assert bag.edit(form("Tote", "cap-001", "x", "3"))? == .Some(ProductErrors { sku: .Some(.SkuTaken), price: .Some(.PriceInvalid) })
+        assert Product.find(1)? == .Some(bag.clone())
+        assert bag.edit(form(" Tote ", "bag-001", "24,5", "3"))? == .None
+        assert Product.find(1)? == .Some(Product { id: 1, name: "Tote", sku: "BAG-001", price: cents(2_450), stock: 3 })
+    }
+}
+test "what a customer spent leaves out what was cancelled or refunded" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        seed_store()?
+        let everyone = CustomerSearch { text: "" }
+        for customer in everyone.page(.Newest, 1, 5)? {
+            let spending = Spending.of(Order.of_customer(customer.id)?)
+            assert spending.orders == customer.orders && spending.spent == customer.spent
+        }
+    }
+    assert Spending.of([]).average_order() == .None
+}

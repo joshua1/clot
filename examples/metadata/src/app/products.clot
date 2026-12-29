@@ -1,0 +1,17 @@
+namespace metadatademo.products
+
+#[page(with(Metadata.new().title("Products")))]
+fn products() -> View {
+    view! {
+        <h1>"Products"</h1>
+        <ul>
+            for product in product_id.PRODUCTS {
+                <li>
+                    <a href=(href!(product_id.page, product_id: product.id))>
+                        (product.name)
+                    </a>
+                </li>
+            }
+        </ul>
+    }
+}

@@ -1,0 +1,11 @@
+namespace admin
+
+/// Brings the database up to date, adds the sample data if it's empty, and starts the app.
+pub fn main() fails { sql.Error, std.sys.IoError, std.os.Errno, std.crypto.Argon2Error, http.RouteConflict } {
+    // The file is made in the folder the app is started from. Delete it to start over.
+    provide { std.sys.Host, std.tasks.PoolTasks, clotweb.Stacks.Small, clotweb.Topics.Memory, clotweb.SessionOptions.Usual, sql.sqlite.Open("data.db", readers: 4), admin.clotapp.Live } {
+        sql.migrate(migrations())?
+        seed()?
+        clotweb.start(4960)?
+    }
+}

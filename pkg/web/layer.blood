@@ -1,0 +1,46 @@
+namespace clotweb
+
+// Layers: functions that go around pages, routes, shards and procedures. The compiler turns
+// `next.run(req)` into a direct call of whatever is inside, so nothing is looked up while serving.
+
+/// What a layer goes around. `next.run(req)` runs it, and gives its answer.
+pub struct Next { pub id: u64, pub args: Sent = Sent {} }
+
+/// Tells the server that an answer a layer gives back is still the page's own, whose regions follow.
+priv const PAGE_MARK: str = "X-Clot-Page"
+
+/// The page written to `o`, with the status and headers it asked for.
+priv fn page_response(mut o: Out) -> http.Response {
+    let body = std.mem.replace(mut o.buf, std.bytes.Bytes.new())
+    let r = http.Response.bytes(if o.status == 0 { 200 } else { o.status }, std.bytes.Bytes.into_vec(move body)).with_content_type(HTML_TYPE)
+    let all = if o.headers.is_empty() { r } else { with_headers(move r, o.headers) }
+    all.with_added_header("Vary", "Accept")
+}
+/// The page written to `o`, for the layer around it.
+pub fn paged(mut o: Out) -> http.Response {
+    if std.mem.replace(mut o.fault, .None) is .Some(why) { return respond(why) }
+    page_response(mut o).with_added_header(PAGE_MARK, "1")
+}
+/// What the procedure that wrote to `o` returned, for the browser script.
+pub fn called(mut o: Out) -> http.Response { http.Response.bytes(200, plain_json(o.buf)).with_content_type("application/json") }
+
+/// Takes [[PAGE_MARK]] off again. `false` when the layer answered with something of its own.
+priv fn unmark(mut r: http.Response) -> bool {
+    let own = true
+    let kept = ""
+    for line in r.headers.split("\r\n") {
+        if line.starts_with(PAGE_MARK) { own = false } else if !line.is_empty() { kept.push(line); kept.push("\r\n") }
+    }
+    if !own { r.headers = kept }
+    !own
+}
+/// The start of an answer that is sent in parts.
+priv fn head_of(r: http.Response) -> http.ResponseHead {
+    let head = http.ResponseHead.new(r.status)
+    head.headers.append("Content-Type", r.content_type) ?? ()
+    for line in r.headers.split("\r\n") {
+        let colon = line.find(":") catch { std.NotFound { .. } => continue }
+        head.headers.append(line[0..colon].clone(), line[colon + 1..line.len()].trim()) ?? ()
+    }
+    head
+}

@@ -1,0 +1,9 @@
+/// Topcoat's `cookie` example.
+Package {
+    name: "cookiedemo"
+    entry: "cookiedemo.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

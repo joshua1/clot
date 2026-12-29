@@ -1,0 +1,169 @@
+namespace mail
+
+// The conversation with an SMTP server (RFC 5321). Adapted from vein, https://github.com/igbanam/vein at commit b4f1add,
+// Copyright (c) 2026 Owajigbanam Ogbuluijah, MIT (`LICENSE-vein`).
+
+/// The connection, as the conversation sees it. Tests have one that follows a script.
+priv service Wire {
+    fn send(bytes: [u8]) fails { Error }
+    /// A reply starts here. Its lines share one time limit, so a server can't hold it up by sending a line at a time.
+    /// The answer to a whole mail may take ten minutes (RFC 5321, 4.5.3.2).
+    fn begin_reply(to_mail: bool)
+    /// One line of the reply, without its end.
+    fn line() -> str fails { Error }
+    /// Turns the connection into a TLS one, with a server that proves to be `host`.
+    fn secure(host: str) fails { Error }
+    fn is_secure() -> bool
+}
+
+priv fn not_sent(why: str, later: bool = true) -> Error { .NotSent { why: why.clone(), later } }
+
+/// What a server says: a code, and lines.
+priv struct Reply { priv code: u16, priv lines: Vec<str> }
+/// What a server can do. `size` is 0 when it names no limit.
+@derive(Copy, Eq, Show)
+priv struct Offers { priv starttls: bool = false, priv plain: bool = false, priv login: bool = false, priv eight: bool = false, priv utf8: bool = false, priv size: u64 = 0 }
+
+/// The longest line of a reply, and the most lines.
+priv const REPLY_LINE: u64 = 4096
+priv const REPLY_LINES: u64 = 100
+/// Adds a line, `250-text` or `250 text`. `true` when it's the last.
+priv fn Reply.add(mut r: Reply, line: str) -> bool fails { Error } {
+    let b: [u8] = line
+    let n = b.len()
+    if r.lines.len() >= REPLY_LINES || n > REPLY_LINE || n < 3 { fail not_sent("the server answered with something that isn't SMTP") }
+    for i in 0u64..3 { if b[i] < '0' || b[i] > '9' { fail not_sent("the server answered with something that isn't SMTP") } }
+    let code: u16 = (b[0] - '0').to_u16() * 100 + (b[1] - '0').to_u16() * 10 + (b[2] - '0').to_u16()
+    if code < 200 || code > 599 || (n > 3 && b[3] != ' ' && b[3] != '-') || (!r.lines.is_empty() && r.code != code) { fail not_sent("the server answered with something that isn't SMTP") }
+    r.code = code
+    r.lines.push(if n > 4 { line[4..].clone() } else { "" })
+    n == 3 || b[3] == ' '
+}
+priv fn read_reply(to_mail: bool = false) -> Reply needs { Wire } fails { Error } {
+    let r = Reply { code: 0, lines: [] }
+    Wire.begin_reply(to_mail)
+    while !r.add(Wire.line()?)? {}
+    r
+}
+/// The reply, if it has `code`. What a server says when it refuses is worth knowing, so it's in the error.
+priv fn expect(code: u16, to_mail: bool = false) -> Reply needs { Wire } fails { Error } {
+    let r = read_reply(to_mail)?
+    if r.code != code && !(code == 250 && r.code == 251) { fail not_sent("the server answered `${printable("${r.code} ${std.text.join(r.lines, " ")}")}`", r.code < 500) }
+    r
+}
+priv fn offers_of(r: Reply) -> Offers {
+    let o = Offers {}
+    // The first line only greets.
+    for i in 1..r.lines.len() {
+        let words = std.text.ascii_upper_str(r.lines[i].clone()).replace("=", " ").split(" ")
+        match words[0] {
+            "STARTTLS" => o.starttls = true
+            "8BITMIME" => o.eight = true
+            "SMTPUTF8" => o.utf8 = true
+            "SIZE" => o.size = std.num.parse_u64(words.get_cloned(1) ?? "") ?? 0
+            "AUTH" => for w in words { if w == "PLAIN" { o.plain = true }; if w == "LOGIN" { o.login = true } }
+            _ => {}
+        }
+    }
+    o
+}
+
+/// Sends a line. None can have a line end inside, which would make two of it.
+priv fn command(line: str) needs { Wire } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 2)
+    // It may be a password.
+    defer out.zeroize()
+    let b: [u8] = line
+    for c in b { if c == 13 || c == 10 || c == 0 { fail not_sent("a line for the server has a line end in it", false) } }
+    out.push_str(line)
+    out.push_str("\r\n")
+    Wire.send(out.view_of())?
+}
+priv fn hello() -> Offers needs { Wire } fails { Error } {
+    // No name of this machine is one that a server could look up.
+    command("EHLO [127.0.0.1]")?
+    offers_of(expect(250)?)
+}
+/// From the first byte to where mails can be sent.
+priv fn greet(s: Smtp) -> Offers needs { Wire } fails { Error } {
+    if s.secure == .AtOnce { Wire.secure(s.host)? }
+    let _ = expect(220)?
+    let offers = hello()?
+    if s.secure == .Asked {
+        if !offers.starttls { fail not_sent("the server doesn't offer TLS (STARTTLS)", false) }
+        command("STARTTLS")?
+        let _ = expect(220)?
+        Wire.secure(s.host)?
+        // Anyone could have said what came before (RFC 3207, 4.2).
+        offers = hello()?
+    }
+    if !s.username.is_empty() { log_in(s, offers)? }
+    offers
+}
+priv fn log_in(s: Smtp, offers: Offers) needs { Wire } fails { Error } {
+    if s.secure != .Never && !Wire.is_secure() { fail not_sent("the password is only for a connection with TLS", false) }
+    if offers.plain {
+        let token = std.bytes.Bytes.new()
+        defer token.zeroize()
+        token.push_byte(0)
+        token.push_str(s.username)
+        token.push_byte(0)
+        token.push_str(s.password.expose())
+        command("AUTH PLAIN ${std.enc.base64_str(token.view_of(), .Standard)}")?
+    } else if offers.login {
+        command("AUTH LOGIN")?
+        let _ = expect(334)?
+        command(std.enc.base64_str(std.bytes.of_str(s.username), .Standard))?
+        let _ = expect(334)?
+        command(std.enc.base64_str(std.bytes.of_str(s.password.expose()), .Standard))?
+    } else { fail not_sent("the server offers no way to log in that this knows (PLAIN or LOGIN)", false) }
+    let _ = expect(235)?
+}
+
+/// Hands over one mail.
+priv fn hand_over(m: Mail, data: str, offers: Offers) needs { Wire } fails { Error } {
+    if offers.size > 0 && data.len() > offers.size { fail not_sent("it has ${data.len()} bytes, and the server takes ${offers.size}", false) }
+    let from = wire_address(m.from)
+    let to = m.recipients()
+    let more = ""
+    if !is_ascii(from) || to.any({ one => !is_ascii(one) }) {
+        if !offers.utf8 { fail not_sent("an address has letters that the server doesn't take (SMTPUTF8)", false) }
+        more.push(" SMTPUTF8")
+    }
+    if !is_ascii(data) {
+        if !offers.eight { fail not_sent("a header has letters that the server doesn't take (8BITMIME)", false) }
+        more.push(" BODY=8BITMIME")
+    }
+    command("MAIL FROM:<$from>$more")?
+    let _ = expect(250)?
+    for one in to {
+        command("RCPT TO:<$one>")?
+        let _ = expect(250)?
+    }
+    command("DATA")?
+    let _ = expect(354)?
+    let out = with_dots(data)
+    let all = out.view_of()
+    let at: u64 = 0
+    while at < all.len() {
+        // Each piece has a time limit of its own, so a slow line can take a large mail.
+        let end = std.num.min(at + 65536, all.len())
+        Wire.send(all[at..end])?
+        at = end
+    }
+    let _ = expect(250, true)?
+}
+priv fn is_ascii(s: str) -> bool { let b: [u8] = s; for c in b { if c > 127 { return false } }; true }
+/// A line with only a `.` ends a mail, so a line that starts with one gets another (RFC 5321, 4.5.2).
+priv fn with_dots(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 64 + 8)
+    let starts = true
+    for c in data {
+        if starts && c == '.' { out.push_byte('.') }
+        out.push_byte(c)
+        starts = c == 10
+    }
+    if !starts { out.push_str("\r\n") }
+    out.push_str(".\r\n")
+    out
+}

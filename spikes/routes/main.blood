@@ -1,0 +1,13 @@
+namespace p4
+
+@derive(clot.Pages)
+pub service Site {
+    @clot.page(path: "/")
+    fn home() -> str;
+    @clot.page(path: "/posts/{id}")
+    fn post(id: u64) -> str;
+}
+
+test "the deriver reads the attributes at compile time" {
+    assert Site.table() == ["/ -> home", "/posts/{id} -> post"]
+}
