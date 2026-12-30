@@ -161,6 +161,12 @@ priv fn kind_of(ty: str) -> ParamKind {
 
 /// Reads a function from its `pub` or `fn`.
 priv fn head(b: [u8], from: u64) -> Head fails { Bad } {
+    let h = signature(b, from)?
+    h.end = skip_group(b, h.body)?
+    h
+}
+/// The same up to its `{`, for a function whose body may not be finished. Its `end` is there too.
+priv fn signature(b: [u8], from: u64) -> Head fails { Bad } {
     let i = from
     let public = is_the_word(b, i, "pub")
     if public { i = skip_blank(b, i + 3) }
@@ -234,7 +240,7 @@ priv fn head(b: [u8], from: u64) -> Head fails { Bad } {
         } else { k = skip_blank(b, if w > k { w } else { k + 1 }) }
     }
     if k >= b.len() { fail Bad { at: from, message: "`$name` has no body" } }
-    Head { public, name, params, returns, needs, fails, body: k, end: skip_group(b, k)? }
+    Head { public, name, params, returns, needs, fails, body: k, end: k }
 }
 
 /// The namespace a file starts with.

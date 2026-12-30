@@ -1,0 +1,222 @@
+namespace clotc
+
+// What an app's files declare, for editors. While someone types, a file seldom compiles, so this reads each
+// declaration by itself: one that isn't finished doesn't hide those after it, and nothing in here fails.
+
+/// What something is, for the picture an editor shows beside it.
+@derive(Copy, Eq, Show)
+pub enum Sort {
+    Component, Shard, Page, Layout, Procedure, Route, Function, Layer, Service, Struct, Enum, Trait, Constant
+    Parameter, Tag, Attribute, Event, Keyword, Macro, Mark, Word
+}
+
+/// Something that a file declares. All places are offsets in bytes.
+pub struct Symbol {
+    pub name: str
+    /// The name other files call it by.
+    pub full: str
+    pub sort: Sort
+    /// The file it's in, relative to `src`. It's empty for what clot itself provides.
+    pub path: str
+    /// From its comment or its first attribute to its end.
+    pub from: u64
+    pub to: u64
+    pub name_from: u64
+    /// The declaration without its body.
+    pub head: str
+    /// The `///` comment above it.
+    pub about: str
+    priv params: Vec<Param>
+}
+
+/// The words a declaration starts with, after `pub` or `priv`.
+priv const DECLARES: [str; 8] = ["fn", "struct", "enum", "layer", "service", "trait", "const", "type"]
+
+/// Does something new start at `i`, the start of a line? Declarations stand at the start of theirs, and what is in
+/// them doesn't.
+priv fn starts_item(b: [u8], i: u64) -> bool {
+    if has(b, i, "///") || at(b, i) == '@' { return true }
+    if has(b, i, "#[") { return !is_the_word(b, skip_blank(b, i + 2), "key") }
+    let k = i
+    for word in ["pub", "priv"] { if is_the_word(b, i, word) { k = skip_blank(b, i + word.len()) } }
+    let word = text_of(b, k, word_end(b, k))
+    one_of(DECLARES, word) || word == "namespace" || word == "test" || word == "impl"
+}
+/// The start of the first line after `from` where something new starts, or the end of the file.
+priv fn next_item(b: [u8], from: u64) -> u64 {
+    let i = line_end(b, from) + 1
+    while i < b.len() {
+        if starts_item(b, i) { return i }
+        i = line_end(b, i) + 1
+    }
+    b.len()
+}
+/// The start of the last line up to `i` where something new starts, or 0.
+priv fn item_before(b: [u8], i: u64) -> u64 {
+    let k = std.num.min(i, b.len())
+    while true {
+        while k > 0 && b[k - 1] != '\n' { k -= 1 }
+        if k == 0 || starts_item(b, k) { return k }
+        k -= 1
+    }
+    0
+}
+
+/// Everything `file` declares, in its order.
+pub fn outline(file: Source) -> Vec<Symbol> {
+    let b: [u8] = file.text
+    let space = namespace_of(b)
+    let all: Vec<Symbol> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if starts_item(b, i) {
+            if declared(b, i, space, file.path) is .Some(s) {
+                i = std.num.max(s.to, i + 1)
+                // To the start of the next line, unless this is one.
+                if b[i - 1] != '\n' { i = line_end(b, i) + 1 }
+                all.push(s.clone())
+                continue
+            }
+        }
+        i = line_end(b, i) + 1
+    }
+    all
+}
+
+/// The declaration whose comment, attributes or first word is at `from`.
+priv fn declared(b: [u8], from: u64, space: str, path: str) -> Option<Symbol> {
+    let (role, marks): (str, Vec<str>) = ("", [])
+    let about: Vec<str> = []
+    let k = from
+    while true {
+        while is_space(at(b, k)) { k += 1 }
+        if has(b, k, "//") {
+            let e = line_end(b, k)
+            if has(b, k, "///") { about.push(text_of(b, k + 3, e).trim().clone()) } else { about = [] }
+            k = e
+            continue
+        }
+        if has(b, k, "#[") {
+            let read: Option<(str, str, u64)> = (try attribute(b, k)).ok()
+            let .Some((word, _args, end)) = read else { return .None }
+            if role.is_empty() { role = word }
+            marks.push(one_line(text_of(b, k, end)))
+            k = end
+            continue
+        }
+        if at(b, k) == '@' {
+            k += 1
+            while is_word(at(b, k)) || at(b, k) == '.' { k += 1 }
+            if at(b, k) == '(' { k = (try skip_group(b, k)).ok() ?? return .None }
+            continue
+        }
+        break
+    }
+    let start = k
+    let public = is_the_word(b, k, "pub")
+    if public || is_the_word(b, k, "priv") { k = skip_blank(b, word_end(b, k)) }
+    let what = text_of(b, k, word_end(b, k))
+    if !one_of(DECLARES, what) { return .None }
+    let name_from = skip_blank(b, k + what.len())
+    let name_to = path_end(b, name_from)
+    if name_to == name_from { return .None }
+    let name = text_of(b, name_from, name_to)
+    // Whatever the brackets say, it ends before the next one starts.
+    let limit = next_item(b, name_to)
+    let (body, params): (u64, Vec<Param>) = (0, [])
+    if what == "fn" {
+        let read: Option<Head> = (try signature(b, if public { start } else { k })).ok()
+        if read is .Some(h) { if h.body < limit { body = h.body; params = h.params.clone() } }
+    } else if what != "const" && what != "type" {
+        let i = name_to
+        while i < limit && b[i] != '{' { i += 1 }
+        // `needs { Db }` of a layer comes before its body.
+        while i < limit && b[i] == '{' && follows_needs(b, i) {
+            i = (try skip_group(b, i)).ok() ?? limit
+            while i < limit && b[i] != '{' { i += 1 }
+        }
+        if i < limit { body = i }
+    }
+    let end = if body > 0 { std.num.min((try skip_group(b, body)).ok() ?? limit, limit) } else { std.num.min(line_end(b, name_to), limit) }
+    let head_end = if body > 0 { body } else { end }
+    marks.push(one_line(text_of(b, start, head_end)).trim().clone())
+    let sort: Sort = match what {
+        "fn" => match role {
+            "component" => .Component, "shard" => .Shard, "page" => .Page, "layout" => .Layout, "procedure" => .Procedure, "route" => .Route
+            "layer" => .Layer, _ => .Function
+        }
+        "struct" => .Struct, "enum" => .Enum, "layer" => .Layer, "service" => .Service, "trait" => .Trait, "const" => .Constant, _ => .Struct
+    }
+    .Some(Symbol {
+        full: "$space.$name", name, sort, path: path.clone(), from, to: trimmed(b, from, end).1, name_from
+        head: std.text.join(marks, "\n"), about: std.text.join(about, "\n"), params
+    })
+}
+/// Is the `{` at `i` that of `needs { }` or `fails { }`?
+priv fn follows_needs(b: [u8], i: u64) -> bool {
+    let k = i
+    while k > 0 && is_space(b[k - 1]) { k -= 1 }
+    k >= 5 && (is_the_word(b, k - 5, "needs") || is_the_word(b, k - 5, "fails"))
+}
+
+/// What an app's files declare, ready to be asked about.
+pub struct Index {
+    /// What a view can call, as the compiler looks it up. `called` has the symbol of each.
+    priv app: App
+    priv called: Vec<Symbol>
+    /// The rest.
+    priv others: Vec<Symbol>
+}
+
+/// Reads `files`, and adds the components clot provides.
+pub fn index(files: Vec<Source>) -> Index {
+    let app = App { sigs: builtins(), defaults: [], extras: Extras {} }
+    for s in meta_builtins() { app.sigs.push(s.clone()) }
+    for (name, fallback) in [("suspense", "Child"), ("error_boundary", "|Error| -> View")] {
+        let param = Param { name: "fallback", ty: fallback.clone(), kind: .Content, default: .None, mutable: false, at: 0 }
+        app.sigs.push(Sig { name: name.clone(), full: "clotweb.$name", role: .Component, params: [param.clone(), Param { name: "child", ty: "Child", ..param }], needs: "", fails: "", stateful: false, calls: [] })
+    }
+    let called = app.sigs.map { s => Symbol {
+        name: s.name.clone(), full: s.full.clone(), sort: .Component, path: "", from: 0, to: 0, name_from: 0, head: built_in_head(s), about: about_built_in(s.name), params: s.params.clone()
+    } }
+    let others: Vec<Symbol> = []
+    for f in files {
+        for s in outline(f) {
+            if s.sort != .Component && s.sort != .Shard { others.push(s.clone()); continue }
+            app.sigs.push(Sig { name: s.name.clone(), full: s.full.clone(), role: .Component, params: s.params.clone(), needs: "", fails: "", stateful: false, calls: [] })
+            called.push(s.clone())
+        }
+    }
+    Index { app, called, others }
+}
+priv fn built_in_head(s: Sig) -> str {
+    let params = s.params.map { p => "${if p.default.is_some() { "#[default] " } else { "" }}${p.name}: ${p.ty}" }
+    "fn ${s.name}(${std.text.join(params, ", ")}) -> View"
+}
+priv fn about_built_in(name: str) -> str {
+    match name {
+        "runtime.script" => "Loads clot's browser runtime, which `$$(...)`, signals and shards need. It goes in `<head>`."
+        "dev.script" => "Brings open pages up to date while `clot dev` runs. It goes in `<head>`."
+        "icon" => "An icon, such as `icon(data: feather.TRASH_2, label: \"Delete\")`."
+        "font.link" => "Loads a font. It goes in `<head>`."
+        "link" => "A link that changes pages without loading everything again."
+        "suspense" => "Sends the page with a fallback first, and the component when it's ready."
+        "error_boundary" => "Shows a fallback when what is in it fails."
+        "metadata.tags" => "The title and the other metadata of the page. It goes in `<head>`."
+        _ => "One of the page's metadata tags. `metadata.tags()` writes them all."
+    }.clone()
+}
+
+/// The component a call in `space` names, as a number in [[Index.called]].
+priv fn called_as(ix: Index, space: str, path: str) -> Option<u64> { (try find_sig(ix.app, space, path.replace("::", "."), 0)).ok() }
+/// The shortest name that means component `n` in `space`.
+priv fn call_name(ix: Index, space: str, n: u64) -> str {
+    let s = ix.called[n]
+    if s.path.is_empty() { return s.name.clone() }
+    let parts = s.full.split(".")
+    for i in 1..=parts.len() {
+        let name = std.text.join(parts.slice(parts.len() - i, parts.len()), ".")
+        if called_as(ix, space, name) == .Some(n) { return name }
+    }
+    s.full.clone()
+}

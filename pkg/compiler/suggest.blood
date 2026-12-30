@@ -1,0 +1,291 @@
+namespace clotc
+
+// What an editor shows: what could be written at the cursor, what a word means, and where that is declared.
+
+/// Something that could come next.
+pub struct Suggestion {
+    pub label: str
+    pub sort: Sort
+    /// A few words beside the label, such as a type.
+    pub detail: str
+    pub about: str
+    /// What to write, as a snippet of the Language Server Protocol: `$1` is where the cursor goes first.
+    pub snippet: str
+}
+pub struct Suggestions {
+    /// What belongs at the cursor.
+    pub wants: Wants
+    /// Where the word starts that a suggestion takes the place of. It ends at the cursor.
+    pub from: u64
+    pub items: Vec<Suggestion>
+}
+
+/// Text in a snippet that stands for itself.
+priv fn plain(s: str) -> str { s.replace("\\", "\\\\").replace("$", "\\$").replace("}", "\\}") }
+/// A suggestion that is only a word.
+priv fn word_for(label: str, sort: Sort, detail: str = "") -> Suggestion { Suggestion { label: label.clone(), sort, detail: detail.clone(), about: "", snippet: plain(label) } }
+
+/// What could be written at the offset `cursor` of `file`.
+pub fn suggest(ix: Index, file: Source, cursor: u64) -> Suggestions {
+    let b: [u8] = file.text
+    let s = surroundings(b, cursor)
+    let items: Vec<Suggestion> = []
+    let space = namespace_of(b)
+    // With its brackets there already, a call only needs its name.
+    let bare = at(b, cursor) == '('
+    match s.spot {
+        .Nothing => {}
+        .Code => add_words(mut items, ix, file, space, s)
+        .Mark => {
+            let on = marks_go_on(s.frames)
+            for (name, place, snippet, about) in MARKS { if place == on { items.push(Suggestion { label: name.clone(), sort: .Mark, detail: "", about: about.clone(), snippet: snippet.clone() }) } }
+        }
+        .Node => add_nodes(mut items, ix, space, bare)
+        .TagName => for name in ELEMENTS.split(" ") {
+            // With the rest of its tag there already, only its name is missing.
+            let whole = one_of(VOID, name) || at(b, cursor) == '>' || (at(b, cursor) == ' ' && !is_space(at(b, cursor + 1)))
+            items.push(Suggestion { snippet: if whole { name.clone() } else { "$name$$1>$$0</$name>" }, ..word_for(name, .Tag) })
+        }
+        .EndTag => {
+            // The innermost first: it's the one to close.
+            let i = s.frames.len()
+            while i > 1 && s.frames[i - 1].level == .Element {
+                i -= 1
+                let name = s.frames[i].name.clone()
+                if !name.is_empty() { items.push(Suggestion { snippet: if at(b, cursor) == '>' { name.clone() } else { "$name>" }, ..word_for(name, .Tag) }) }
+            }
+        }
+        .Attr => add_attributes(mut items, s, at(b, cursor) == '=')
+        .Arg => {
+            let call = top(s)
+            if called_as(ix, space, call.name) is .Some(n) {
+                let content = false
+                for p in ix.called[n].params {
+                    if p.name == "child" { content = true }
+                    if call.given.contains(p.name) || p.name == "child" { continue }
+                    let detail = "${p.ty}${if p.default.is_some() { "?" } else { "" }}"
+                    items.push(Suggestion { snippet: argument_snippet(p, 1), ..word_for("${p.name}:", .Parameter, detail) })
+                }
+                if content { add_nodes(mut items, ix, space, bare) }
+            }
+        }
+    }
+    Suggestions { wants: s.spot, from: s.from, items }
+}
+
+/// What the attribute that is being written stands on.
+priv fn marks_go_on(frames: Vec<Frame>) -> On {
+    // The last frame is the attribute's own.
+    let i = frames.len() - 1
+    if i == 0 { return .Item }
+    let around = frames[i - 1]
+    if in_view(around.level) { return .Loop }
+    if i == 1 { return .Item }
+    // Code in brackets: the parameters of a function, or the variants of an enum.
+    .Parameter
+}
+
+/// `name: ` and a place for its value. `n` is the number of that place.
+priv fn argument_snippet(p: Param, n: u64) -> str {
+    let hole = "$$$n"
+    let value = if p.ty == "str" { "\"$hole\"" }
+        else if p.ty.starts_with("|") || p.ty.starts_with("(") { "|$${$n:error}| view! { }" }
+        else if p.kind == .Content { "view! { $hole }" }
+        else if p.kind == .Expr || p.kind == .Sent || p.ty.starts_with("Signal<") { "\\$$($hole)" }
+        else { hole }
+    "${p.name}: $value"
+}
+
+/// A call with the arguments it can't do without.
+priv fn call_snippet(name: str, params: Vec<Param>) -> str {
+    let (args, content): (Vec<str>, bool) = ([], false)
+    for p in params {
+        if p.default.is_some() || p.kind == .Next { continue }
+        if p.name == "child" { content = true; continue }
+        args.push(argument_snippet(p, args.len() + 1))
+    }
+    let given = std.text.join(args, ", ")
+    if content { "$name(\n\t${if given.is_empty() { "" } else { "$given,\n\t" }}$$0\n)" } else { "$name($given)$$0" }
+}
+
+/// What can stand between elements.
+priv fn add_nodes(mut items: Vec<Suggestion>, ix: Index, space: str, bare: bool) {
+    for n in 0..ix.called.len() {
+        let c = ix.called[n]
+        let name = call_name(ix, space, n)
+        items.push(Suggestion {
+            label: name.clone(), sort: c.sort, detail: if c.path.is_empty() { "clot" } else { c.path.clone() }, about: "```clot\n${c.head}\n```\n\n${c.about}"
+            snippet: if bare { plain(name) } else { call_snippet(name, c.params) }
+        })
+    }
+    for (name, snippet, about) in [
+        ("if", "if $${1:condition} {\n\t$$0\n}", "Shows what is in it when the condition holds.")
+        ("if let", "if let Some($${2:value}) = $${1:option} {\n\t$$0\n}", "Shows what is in it when there is a value.")
+        ("for", "for $${1:item} in $${2:items} {\n\t$$0\n}", "Shows what is in it for each item.")
+        ("match", "match $${1:value} {\n\t$$0\n}", "Shows one of its arms, such as `.Some(x) => <p>(x)</p>`.")
+        ("let", "let $${1:name} = $${2:value};$$0", "Names a value, up to the end of the element it's in.")
+    ] { items.push(Suggestion { label: name.clone(), sort: .Keyword, detail: "", about: about.clone(), snippet: snippet.clone() }) }
+}
+
+/// What can stand in a tag.
+priv fn add_attributes(mut items: Vec<Suggestion>, s: Surroundings, bare: bool) {
+    let (tag, given): (str, Vec<str>) = ("", [])
+    let i = s.frames.len()
+    while i > 0 && (s.frames[i - 1].level == .Block || s.frames[i - 1].level == .Tag) {
+        i -= 1
+        also(mut given, s.frames[i].given)
+        if s.frames[i].level == .Tag { tag = s.frames[i].name.clone(); break }
+    }
+    let names: Vec<str> = []
+    for (name, own) in OWN { if name == tag { also(mut names, own.split(" ")) } }
+    also(mut names, EVERYWHERE.split(" "))
+    let switches = SWITCHES.split(" ")
+    for name in names {
+        if given.contains(name) { continue }
+        items.push(Suggestion { snippet: if bare || switches.contains(name) { name.clone() } else { "$name=\"$$1\"" }, ..word_for(name, .Attribute) })
+    }
+    let asking = ASKING.split(" ")
+    for name in EVENTS.split(" ") {
+        let event = "@$name"
+        if given.contains(event) { continue }
+        let handler = if asking.contains(name) { "|e: Event| " } else { "|_e| " }
+        items.push(Suggestion { label: event.clone(), sort: .Event, detail: "event", about: "Runs in the browser.", snippet: if bare { event } else { "$event=\\$$($handler$$1)" } })
+    }
+    for name in BOUND.split(" ") {
+        let bound = ":$name"
+        if given.contains(bound) { continue }
+        items.push(Suggestion { label: bound.clone(), sort: .Attribute, detail: "follows its signals", about: "Kept up to date in the browser.", snippet: if bare { bound } else { "$bound=\\$$($$1)" } })
+    }
+}
+
+/// What can stand in Blood code: clot's macros, what the app's files declare, and the words of this file. What
+/// comes after a dot needs Blood's own language server, so there it's only words.
+priv fn add_words(mut items: Vec<Suggestion>, ix: Index, file: Source, space: str, s: Surroundings) {
+    let b: [u8] = file.text
+    let member = s.from > 0 && b[s.from - 1] == '.'
+    let seen: std.Set<str> = std.Set.new()
+    if !member {
+        for (name, snippet, about) in MACROS { let _ = seen.insert(name.clone()); items.push(Suggestion { label: name.clone(), sort: .Macro, detail: "", about: about.clone(), snippet: snippet.clone() }) }
+        for o in ix.others {
+            if o.name.contains(".") || o.sort == .Page || o.sort == .Layout || o.sort == .Route { continue }
+            // Its short name only means something in its own namespace.
+            let name = if o.full == "$space.${o.name}" { o.name.clone() } else { o.full.clone() }
+            if !seen.insert(name.clone()) { continue }
+            items.push(Suggestion { about: "```clot\n${o.head}\n```\n\n${o.about}", ..word_for(name, o.sort, o.path) })
+        }
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let e = word_end(b, i)
+        if e == i { i += 1; continue }
+        // Not the one that is being written.
+        if i != s.from && e - i > 2 {
+            let w = text_of(b, i, e)
+            if seen.insert(w.clone()) { items.push(word_for(w, .Word)) }
+        }
+        i = e
+    }
+}
+
+/// What a word means.
+pub struct Explained {
+    /// Markdown.
+    pub text: str
+    /// Where the word is.
+    pub from: u64
+    pub to: u64
+}
+/// Where something is declared.
+pub struct Declaration { pub path: str, pub from: u64, pub to: u64 }
+
+/// What the word at an offset is.
+priv enum Meant { Symbol(Symbol), Param { of: Symbol, param: Param }, Known { head: str, about: str } }
+priv struct Meaning { priv what: Meant, priv from: u64, priv to: u64 }
+
+priv fn find(ix: Index, file: Source, offset: u64) -> Option<Meaning> {
+    let b: [u8] = file.text
+    if offset > b.len() { return .None }
+    let from = word_before(b[0..offset])
+    let to = from
+    while is_word(at(b, to)) { to += 1 }
+    if to == from || !is_word_start(b[from]) { return .None }
+    let word = text_of(b, from, to)
+    let s = surroundings(b, from)
+    let space = namespace_of(b)
+    let level = top(s).level
+    // A clot attribute: `#[page]`.
+    if top(s).name == "#" && s.spot == .Mark {
+        let on = marks_go_on(s.frames)
+        for (name, place, _s, about) in MARKS { if name == word && place == on { return .Some(Meaning { what: .Known { head: "#[$name]", about: about.clone() }, from, to }) } }
+        return .None
+    }
+    // The whole path the word is in. Its start is `ui` in `ui.card`.
+    let first = from
+    while first > 1 && b[first - 1] == '.' && is_word(b[first - 2]) { first -= 1; while first > 0 && is_word(b[first - 1]) { first -= 1 } }
+    if at(b, to) == '!' {
+        let whole = "${text_of(b, first, to)}!"
+        for (name, _s, about) in MACROS { if name == whole || name == "$word!" { return .Some(Meaning { what: .Known { head: name.clone(), about: about.clone() }, from, to }) } }
+        return .None
+    }
+    if level == .Call && at(b, skip_blank(b, to)) == ':' {
+        let n = called_as(ix, space, top(s).name) ?? return .None
+        let of = ix.called[n]
+        for p in of.params { if p.name == word { return .Some(Meaning { what: .Param { of: of.clone(), param: p.clone() }, from, to }) } }
+        return .None
+    }
+    if (in_view(level) || level == .Call) && at(b, to) == '(' {
+        let n = called_as(ix, space, text_of(b, first, to)) ?? return .None
+        return .Some(Meaning { what: .Symbol(ix.called[n].clone()), from: first, to })
+    }
+    if level != .Code && level != .Value { return .None }
+    // A member of something else, unless its whole path is known.
+    let path = text_of(b, first, to)
+    let same: Vec<Symbol> = []
+    for n in 0..ix.others.len() + ix.called.len() {
+        let o = if n < ix.others.len() { ix.others[n].clone() } else { ix.called[n - ix.others.len()].clone() }
+        if o.path.is_empty() { continue }
+        if o.full == path || o.full == "$space.$path" { return .Some(Meaning { what: .Symbol(o), from: first, to }) }
+        if first == from && o.name == path { same.push(o) }
+    }
+    if same.len() == 1 { .Some(Meaning { what: .Symbol(same[0].clone()), from: first, to }) } else { .None }
+}
+
+/// What the word at `offset` means, for an editor to show beside it.
+pub fn explain(ix: Index, file: Source, offset: u64) -> Option<Explained> {
+    let found = find(ix, file, offset) ?? return .None
+    let (head, about) = match found.what {
+        .Symbol(s) => (s.head.clone(), s.about.clone())
+        .Param { of, param } => ("${param.name}: ${param.ty}", match param.default {
+            .None => "An argument of `${of.name}`."
+            .Some(d) => if d.is_empty() { "An argument of `${of.name}` that can be left out." } else { "An argument of `${of.name}`. It's `$d` when it's left out." }
+        })
+        .Known { head, about } => (head.clone(), about.clone())
+    }
+    .Some(Explained { text: "```clot\n$head\n```${if about.is_empty() { "" } else { "\n\n$about" }}", from: found.from, to: found.to })
+}
+
+/// Where the word at `offset` is declared, when that is in one of the app's `.clot` files.
+pub fn definition(ix: Index, file: Source, offset: u64) -> Option<Declaration> {
+    let found = find(ix, file, offset) ?? return .None
+    match found.what {
+        .Symbol(s) => if s.path.is_empty() { .None } else { .Some(Declaration { path: s.path.clone(), from: s.name_from, to: s.name_from + s.name.len() }) }
+        .Param { of, param } => if of.path.is_empty() { .None } else { .Some(Declaration { path: of.path.clone(), from: param.at, to: param.at + param.name.len() }) }
+        .Known { .. } => .None
+    }
+}
+
+/// What to underline for a mistake: from where it is to the end of the word, tag or bracket there.
+pub fn extent(file: Source, p: Problem) -> (u64, u64) {
+    let b: [u8] = file.text
+    let from: u64 = 0
+    for _ in 1..p.line { from = std.num.min(line_end(b, from) + 1, b.len()) }
+    from = std.num.min(from + p.column - 1, b.len())
+    let to = from
+    if at(b, to) == '<' || at(b, to) == '#' || at(b, to) == '@' || at(b, to) == ':' || at(b, to) == '`' { to += 1 }
+    if at(b, to) == '/' || at(b, to) == '[' { to += 1 }
+    while to < b.len() && is_name_byte(b[to]) { to += 1 }
+    // A `:` or `.` at the end isn't part of the name.
+    while to > from + 1 && (b[to - 1] == ':' || b[to - 1] == '.') { to -= 1 }
+    if to == from { to = std.num.min(from + 1, b.len()); while to < b.len() && b[to] >= 128 && b[to] < 192 { to += 1 } }
+    (from, to)
+}

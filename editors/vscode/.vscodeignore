@@ -1,0 +1,10 @@
+**
+!package.json
+!README.md
+!LICENSE
+!icon.png
+!language-configuration.json
+!dist/extension.js
+!dist/LICENSES.txt
+!syntaxes/clot.tmLanguage.json
+!syntaxes/LICENSE-blood

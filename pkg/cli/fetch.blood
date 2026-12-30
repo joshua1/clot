@@ -72,11 +72,13 @@ priv fn asset_for(folder: str, ask: clotc.AssetAsk) -> clotc.Asset needs { std.s
     clotc.bring(ask, file_at(folder, ask.path)?) catch { clotc.Unlike { why } => fail Trouble { message: why }, _ => ? }
 }
 /// What is in the file at `path`, which starts at `folder` unless it's a whole one.
-priv fn file_at(folder: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+priv fn file_at(folder: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble, std.sys.IoError } { std.sys.Fs.read(whole_path(folder, path)?)? }
+/// The whole path of that file, which has to be there.
+priv fn whole_path(folder: str, path: str) -> str needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
     let full = if path.starts_with("/") { path.clone() } else { std.path.join(folder, path) }
     if !std.sys.Fs.exists(full)? { fail Trouble { message: "there is no file $full" } }
     if std.sys.Fs.stat(full)?.kind == .Dir { fail Trouble { message: "$full is a folder" } }
-    std.sys.Fs.read(full)?
+    full
 }
 
 priv fn hex(bytes: [u8]) -> str {
