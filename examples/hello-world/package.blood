@@ -1,4 +1,5 @@
-/// Topcoat's `hello-world` example: the smallest app, with a page and a component.
+/// A greeting for the name you type and a small todo list, with clot's UI components.
+/// It grew out of Topcoat's `hello-world` example.
 Package {
     name: "hello"
     entry: "hello.main"

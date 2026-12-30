@@ -127,7 +127,7 @@ blood run uidemo.main            # the UI components, on http://127.0.0.1:4720
 | [mail](examples/mail) | `maildemo.main` | 4940 | A welcome mail with a picture and an attachment, written to a file |
 | [l10n](examples/l10n) | `l10ndemo.main` | 4950 | A page in three languages |
 | [cloudflare-worker](examples/cloudflare-worker) | `edgedemo.main` | 4970 | An app that runs in a Cloudflare Worker, compiled to WebAssembly |
-| [hello-world](examples/hello-world) | `hello.main` | 4980 | The smallest app |
+| [hello-world](examples/hello-world) | `hello.main` | 4980 | A good first read: a greeting for the name you type and a small todo list, with UI components |
 | [manual-router](examples/manual-router) | `manual.main` | 4990 | Every address written out |
 | [routerless](examples/routerless) | `routerless.main` | | Views made into text, without a server |
 

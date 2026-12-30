@@ -1,0 +1,32 @@
+namespace hello
+
+pub struct Todo {
+    pub id: i64
+    pub title: str
+    pub done: bool
+}
+
+/// The todo list. `main.blood` decides where it is kept.
+pub service Todos {
+    /// Every todo, oldest first.
+    fn list() -> Vec<Todo>;
+    fn add(title: str);
+    fn set_done(id: i64, done: bool);
+    fn remove(id: i64);
+}
+
+/// Keeps one list for every visitor, until the app stops.
+pub layer Todos.InMemory: Todos {
+    let todos: std.sync.Mutex<Vec<Todo>> = std.sync.Mutex.new<Vec<Todo>>([])
+
+    fn list() -> Vec<Todo> { todos.with { mut all => all.clone() } }
+    fn add(title: str) {
+        todos.with { mut all =>
+            let last: i64 = 0
+            for t in all { last = std.num.max(last, t.id) }
+            all.push(Todo { id: last + 1, title: title.clone(), done: false })
+        }
+    }
+    fn set_done(id: i64, done: bool) { todos.with { mut all => for i in 0..all.len() { if all[i].id == id { all[i].done = done } } } }
+    fn remove(id: i64) { todos.with { mut all => all = all.filter { t => t.id != id } } }
+}

@@ -3,29 +3,201 @@ namespace hello
 // The folders and files below `src` give pages, layouts and routes their addresses.
 module_router!()
 
+const GEIST: Font = fontsource_font!(GEIST, weight: [400, 500, 600], style: Normal, host: Asset)
+
 #[page]
-fn home() -> View {
+fn home() -> View needs { Todos } {
     view! {
         <!DOCTYPE html>
-        <html>
+        <html lang="en">
             <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
                 <title>"Hello world"</title>
+                font.link(font: GEIST)
+                <link rel="stylesheet" href=(tailwind.stylesheet!())>
+                runtime.script()
 
                 // Reloads the browser when `clot dev` rebuilds the app.
                 dev.script()
             </head>
-            <body>hello(name: "World")</body>
+            <body>
+                <main class="mx-auto flex max-w-md flex-col gap-10 px-4 py-12 sm:py-20">
+                    hello()
+                    todos()
+                </main>
+            </body>
         </html>
     }
 }
 
+/// Greets the visitor by the name they type.
 #[component]
-fn hello(name: str) -> View {
+fn hello() -> View {
+    // Lives in the browser: the greeting follows it without asking the server.
+    let name = signal("")
+    let field_id = element_id()
+
     view! {
-        <h1>
-            "Hello, "
-            (name)
-            "!"
-        </h1>
+        <header class="flex flex-col gap-6">
+            <h1 class="text-4xl font-semibold tracking-tight text-balance break-words">
+                "Welcome "
+                $(name.get())
+            </h1>
+            ui.field(
+                ui.field_label(attrs: attributes! { for=(field_id) }, "Your name")
+                ui.input(
+                    attrs: attributes! {
+                        id=(field_id)
+                        class="max-sm:text-base"
+                        type="text"
+                        autocomplete="given-name"
+                        maxlength="40"
+                        :value=$(name.get())
+                        @input=$(|e: Event| name.set(e.target.value))
+                    }
+                )
+            )
+        </header>
     }
 }
+
+/// The form that adds a todo, and the list below it.
+#[component]
+fn todos() -> View needs { Todos } {
+    let title = signal("")
+    // Goes up after every change, so the list is rendered again.
+    let changes = signal(0u32)
+    let heading = element_id()
+    let field_id = element_id()
+
+    view! {
+        <section aria-labelledby=(heading)>
+            ui.card(
+                ui.card_header(
+                    <h2 id=(heading) class="text-base leading-none font-semibold">
+                        "Todo list"
+                    </h2>
+                )
+                ui.card_content(
+                    <form
+                        aria-labelledby=(heading)
+                        @submit=$(async |e: Event| {
+                            e.prevent_default();
+                            add_todo(title.get()).await;
+                            title.set("");
+                            changes.increment();
+                        })
+                    >
+                        ui.field(
+                            ui.field_label(
+                                attrs: attributes! { for=(field_id) },
+                                "What needs doing?"
+                            )
+                            <div class="flex gap-2">
+                                ui.input(
+                                    attrs: attributes! {
+                                        id=(field_id)
+                                        class="max-sm:text-base"
+                                        type="text"
+                                        autocomplete="off"
+                                        enterkeyhint="done"
+                                        maxlength="100"
+                                        required=""
+                                        :value=$(title.get())
+                                        @input=$(|e: Event| title.set(e.target.value))
+                                    }
+                                )
+                                ui.button(attrs: attributes! { type="submit" }, "Add")
+                            </div>
+                        )
+                    </form>
+                    todo_list(changes: changes)
+                )
+            )
+        </section>
+    }
+}
+
+/// The list, which the server renders again whenever `changes` does.
+#[shard]
+fn todo_list(changes: Signal<u32>) -> View needs { Todos } {
+    let _ = changes.get()
+    let todos = Todos.list()
+    let done = todos.filter { t => t.done }.len()
+
+    view! {
+        <p role="status" class="mt-6 text-sm text-muted-foreground">
+            if todos.is_empty() {
+                "Nothing to do yet."
+            } else {
+                (done)
+                " of "
+                (todos.len())
+                " done"
+            }
+        </p>
+        <ul class="mt-2 flex flex-col">
+            for todo in todos {
+                let id = todo.id
+                let checkbox_id = "done-$id"
+                // With an id of its own, a row stays the same element when another one goes.
+                <li
+                    id=("todo-$id")
+                    class="flex items-center gap-3 border-t border-border py-1"
+                >
+                    ui.checkbox(
+                        attrs: attributes! {
+                            id=(checkbox_id)
+                            checked=(todo.done)
+                            @change=$(async |e: Event| {
+                                set_done(id, e.target.checked).await;
+                                changes.increment();
+                            })
+                        }
+                    )
+                    <label
+                        for=(checkbox_id)
+                        class=(class!(
+                            "min-w-0 flex-1 py-2 text-sm break-words",
+                            "text-muted-foreground line-through" if todo.done,
+                        ))
+                    >
+                        (todo.title)
+                    </label>
+                    ui.button(
+                        variant: ui.ButtonVariant.Ghost,
+                        size: ui.ButtonSize.Icon,
+                        attrs: attributes! {
+                            type="button"
+                            @click=$(async |_e| {
+                                remove_todo(id).await;
+                                changes.increment();
+                            })
+                        },
+                        icon(
+                            data: iconify_icon!("lucide:trash-2"),
+                            label: "Delete ${todo.title}"
+                        )
+                    )
+                </li>
+            }
+        </ul>
+    }
+}
+
+// Procedures run on the server when the browser calls them. Anyone can send them anything, so they check
+// what they get.
+
+/// Adds a todo, unless its title is blank or longer than the input's 100 characters can be, in bytes.
+#[procedure]
+fn add_todo(title: str) needs { Todos } {
+    let title = title.trim()
+    if !title.is_empty() && title.len() <= 400 { Todos.add(title) }
+}
+
+#[procedure]
+fn set_done(id: i64, done: bool) needs { Todos } { Todos.set_done(id, done) }
+
+#[procedure]
+fn remove_todo(id: i64) needs { Todos } { Todos.remove(id) }
