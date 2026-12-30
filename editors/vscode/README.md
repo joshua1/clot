@@ -22,5 +22,8 @@ code --install-extension clot.vsix
 
 - `src/extension.ts` starts `clot lsp`. What that knows is in `pkg/cli/lsp.blood` and `pkg/compiler/suggest.blood`.
 - `scripts/grammar.mjs` makes the grammar out of Blood's own and the rules for what Clot adds. To take over a newer one of Blood, replace `syntaxes/blood.tmLanguage.json`.
+- `icon.png` is drawn from `icon.svg`, at 256 by 256 pixels.
 
-Blood's grammar is © 2026 Anomaly, under the MIT licence in `syntaxes/LICENSE-blood`.
+## Licence
+
+MIT, in `LICENSE`. Blood's grammar is © 2026 Anomaly, also MIT (`syntaxes/LICENSE-blood`). The licences of the packages in the built extension are in `dist/LICENSES.txt`.

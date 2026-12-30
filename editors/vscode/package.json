@@ -3,9 +3,10 @@
   "displayName": "Clot",
   "description": "Highlighting, mistakes, suggestions and formatting for Clot's .clot files.",
   "version": "0.1.0",
-  "publisher": "clot",
+  "publisher": "ShiftLabs",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "icon": "icon.png",
   "repository": { "type": "git", "url": "https://github.com/joshua1/clot.git", "directory": "editors/vscode" },
   "engines": { "vscode": "^1.91.0" },
   "categories": ["Programming Languages", "Formatters"],
@@ -47,10 +48,10 @@
     }
   },
   "scripts": {
-    "build": "node scripts/grammar.mjs && esbuild src/extension.ts --bundle --platform=node --target=node20 --external:vscode --minify --outfile=dist/extension.js",
+    "build": "node scripts/grammar.mjs && esbuild src/extension.ts --bundle --platform=node --target=node20 --external:vscode --minify --metafile=dist/meta.json --outfile=dist/extension.js && node scripts/licences.mjs",
     "check": "tsc --noEmit",
     "test": "node scripts/grammar.mjs && node --test test/*.test.mjs",
-    "package": "npm run check && npm test && npm run build && vsce package --no-dependencies --skip-license --out clot.vsix"
+    "package": "npm run check && npm test && npm run build && vsce package --no-dependencies --out clot.vsix"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

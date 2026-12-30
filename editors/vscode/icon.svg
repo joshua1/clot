@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- A drop in the shape of a C, and the clot that closes it. -->
+  <rect width="256" height="256" rx="56" fill="#c8102e"/>
+  <path d="M171.7 120.2 L127.9 42.7Q123 34 118.1 42.7 L71.6 125.0A59 59 0 0 0 160.1 199.9" fill="none" stroke="#ffffff" stroke-width="29" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="181.4" cy="162.2" r="22" fill="#3d0510"/>
+</svg>
