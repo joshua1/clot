@@ -3,7 +3,7 @@
   "displayName": "Clot",
   "description": "Highlighting, mistakes, suggestions and formatting for Clot's .clot files.",
   "version": "0.1.0",
-  "publisher": "ShiftLabs",
+  "publisher": "ShiftLabsEngineering",
   "private": true,
   "license": "MIT",
   "icon": "icon.png",
