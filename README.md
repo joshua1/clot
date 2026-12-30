@@ -1,4 +1,9 @@
-# Clot
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/logo-dark.svg">
+    <img alt="Clot" src="docs/logo/logo-light.svg" height="80">
+  </picture>
+</h1>
 
 Clot is a web framework for [Blood](https://blood-lang.org), modelled on [Topcoat](https://github.com/tokio-rs/topcoat). You write HTML directly in Blood, and clot compiles it ahead of time.
 
@@ -147,3 +152,7 @@ An app with something live provides `clotweb.Stacks.Threads` and `clotweb.Topics
 ## Credits
 
 The browser script and the UI components come from Topcoat (MIT, © 2026 Julien Scholz; [licence](pkg/web/LICENSE-topcoat)). The extra themes come from shadcn/ui by way of [bloodcn](https://github.com/dazacode/bloodcn) (MIT; the notice is in each theme file). The SMTP client is adapted from [vein](https://github.com/igbanam/vein) (MIT; [licence](pkg/mail/LICENSE-vein)). What `l10n` knows about languages, numbers and dates is from the Unicode CLDR, by way of ICU4X ([licence](pkg/l10n/LICENSE-UNICODE)). The VS Code extension's grammar builds on Blood's (MIT, © 2026 Anomaly; [licence](editors/vscode/syntaxes/LICENSE-blood)).
+
+## Licence
+
+[MIT](LICENSE). What comes from others keeps its own licence, which is next to it and named under Credits.

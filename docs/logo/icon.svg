@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Clot">
+  <!-- A drop in the shape of a C, and the clot that closes it. -->
+  <rect width="256" height="256" rx="56" fill="#131010"/>
+  <rect x="2" y="2" width="252" height="252" rx="54" fill="none" stroke="#2b2424" stroke-width="4"/>
+  <path d="M159.1 114L126.5 49.2Q124.1 44.6 121.8 49.2L82.7 126.9A46.4 46.4 0 0 0 143.7 189.9" fill="none" stroke="#e01e32" stroke-width="34.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="174.9" cy="156.7" r="20.6" fill="#f3efe6"/>
+</svg>
