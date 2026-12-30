@@ -150,16 +150,19 @@ test "a file that stops anywhere is reported and doesn't end the compiler" {
     let whole = "$CARDS\n${everything()}"
     let names: Vec<str> = []
     for n in FORMATTED { names.push(n.clone()) }
+    let reported: u64 = 0
     for i in 0..=whole.len() {
         if !whole.is_char_boundary(i) { continue }
         let text: str = whole[0..i].clone()
         let file = Source { path: "a.clot", text: text.clone() }
         if compile([Source { path: "a.clot", text }]) is .Err(problems) {
+            reported += 1
             assert !problems.is_empty()
             for p in problems { let (from, to) = extent(file, p); assert from <= to && to <= i }
         }
         let _ = format(file, names)
     }
+    assert reported > 0
 }
 test "a file that ends after a macro's name says so" {
     for text in ["namespace a\nmodule_router!", "namespace a\nmodule_param!", "namespace a\n#[page(\"/\")]\nfn a() -> View { view! { <img src=(asset!", "namespace a\n#[rpc]\npub layer A: B needs "] {
