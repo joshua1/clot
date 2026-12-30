@@ -1,4 +1,5 @@
-/// Topcoat's `live` example: parts of a page that update themselves.
+/// Topcoat's `live` example: parts of a page that update themselves. The todo list is the one of `hello-world`, shared
+/// by everyone who has it open.
 Package {
     name: "livedemo"
     entry: "livedemo.main"

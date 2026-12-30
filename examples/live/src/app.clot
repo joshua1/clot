@@ -20,7 +20,8 @@ fn layout(slot: Slot) -> View {
                 runtime.script()
             </head>
             <body>
-                <nav>
+                // The classes are for the page of the todo list, the only one with a stylesheet.
+                <nav class="p-2 [&_a]:underline">
                     <a href=(href!(suspense.page))>"Suspense"</a>
                     " | "
                     <a href=(href!(progress.page))>"Progress"</a>
@@ -28,6 +29,8 @@ fn layout(slot: Slot) -> View {
                     <a href=(href!(error_handling.page))>"Error handling"</a>
                     " | "
                     <a href=(href!(chat.page))>"Chat"</a>
+                    " | "
+                    <a href=(href!(todos.page))>"Todos"</a>
                 </nav>
                 (slot)
             </body>

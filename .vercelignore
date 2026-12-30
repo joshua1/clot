@@ -1,0 +1,20 @@
+# What the website is built from, and nothing else.
+/*
+!/Dockerfile.vercel
+!/LICENSE
+!/README.md
+!/docs
+!/package.lock
+!/pkg
+!/registry
+!/scripts
+!/site
+!/templates
+!/vercel.json
+!/workspace.blood
+# Made again by the build.
+/pkg/cli/library.blood
+/scripts/l10n-data
+/site/gen
+.blood
+.DS_Store

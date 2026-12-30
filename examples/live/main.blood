@@ -1,5 +1,5 @@
 namespace livedemo
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, std.tasks.PoolTasks, clotweb.Stacks.Small, clotweb.Topics.Memory, livedemo.Chat.InMemory, livedemo.clotapp.Live } { clotweb.start(4830)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, clotweb.Stacks.Small, clotweb.Topics.Memory, livedemo.Chat.InMemory, livedemo.Todos.InMemory, livedemo.clotapp.Live } { clotweb.start(4830)? }
 }

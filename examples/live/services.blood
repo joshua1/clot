@@ -18,3 +18,43 @@ pub layer Chat.InMemory: Chat needs { clotweb.Topics } {
         clotweb.Topics.publish("chat")
     }
 }
+
+pub struct Todo {
+    pub id: i64
+    pub title: str
+    pub done: bool
+}
+
+/// Keeps one todo list for everyone, and notifies whoever waits when it changes.
+pub service Todos {
+    /// Every todo, oldest first.
+    fn list() -> Vec<Todo>;
+    /// Call before reading the list, to miss no change between the two.
+    fn subscribe() -> clotweb.Subscription;
+    fn add(title: str);
+    fn set_done(id: i64, done: bool);
+    fn remove(id: i64);
+}
+
+pub layer Todos.InMemory: Todos needs { clotweb.Topics } {
+    let todos: std.sync.Mutex<Vec<Todo>> = std.sync.Mutex.new<Vec<Todo>>([])
+
+    fn list() -> Vec<Todo> { todos.with { mut all => all.clone() } }
+    fn subscribe() -> clotweb.Subscription { clotweb.Topics.subscribe("todos") }
+    fn add(title: str) {
+        todos.with { mut all =>
+            let last: i64 = 0
+            for t in all { last = std.num.max(last, t.id) }
+            all.push(Todo { id: last + 1, title: title.clone(), done: false })
+        }
+        clotweb.Topics.publish("todos")
+    }
+    fn set_done(id: i64, done: bool) {
+        todos.with { mut all => for i in 0..all.len() { if all[i].id == id { all[i].done = done } } }
+        clotweb.Topics.publish("todos")
+    }
+    fn remove(id: i64) {
+        todos.with { mut all => all = all.filter { t => t.id != id } }
+        clotweb.Topics.publish("todos")
+    }
+}

@@ -14,6 +14,7 @@
 /examples/cloudflare-worker/build/
 /examples/mail/outbox/
 .wrangler/
+.vercel/
 __pycache__/
 data.db*
 .DS_Store

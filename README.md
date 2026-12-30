@@ -87,7 +87,7 @@ clot add l10n mail               # copies them and names them in package.blood
 
 **Look and text:** [UI components](docs/ui.md) · [Tailwind CSS](docs/tailwind.md) · [icons](docs/icon.md) · [fonts](docs/font.md) · [files and images](docs/asset.md) · [titles and link previews](docs/metadata.md) · [translations](docs/l10n.md) · [mail](docs/mail.md)
 
-The same guides are a website with a search, in [site](site). After `scripts/dev.sh`, `blood run site.main` shows it on http://127.0.0.1:4700.
+The same guides are a website with a search: <https://clot-docs.vercel.app>. It is written in Clot too, in [site](site). After `scripts/dev.sh`, `blood run site.main` shows it on http://127.0.0.1:4700.
 
 For coding agents, [llms.txt](llms.txt) has the whole API on one page.
 
@@ -113,7 +113,7 @@ blood run uidemo.main            # the UI components, on http://127.0.0.1:4720
 | [session](examples/session) | `sessiondemo.main` | 4800 | Signing in and out |
 | [metadata](examples/metadata) | `metadatademo.main` | 4810 | Titles, descriptions and link previews |
 | [sql-todo](examples/sql-todo) | `sqltodo.main` | 4820 | A todo list in a SQLite database |
-| [live](examples/live) | `livedemo.main` | 4830 | A chat that updates in every open tab, and progress shown as it happens |
+| [live](examples/live) | `livedemo.main` | 4830 | A chat and a todo list that update in every open tab, and progress shown as it happens |
 | [sse](examples/sse) | `ssedemo.main` | 4840 | Events sent to the browser, which goes on where it left off |
 | [websocket](examples/websocket) | `websocketdemo.main` | 4850 | A WebSocket that sends back what it gets |
 | [asset](examples/asset) | `assetdemo.main` | 4860 | An image built into the program |

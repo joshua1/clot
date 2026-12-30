@@ -1,0 +1,25 @@
+# The documentation website as a container. Vercel builds it from this file: `vercel deploy --prod` in this folder.
+# To try it here: docker build --platform linux/amd64 -f Dockerfile.vercel -t clot-docs . && docker run --rm -p 4701:80 clot-docs
+FROM debian:trixie-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git lld python3 rsync
+# The same Blood as in workspace.blood.
+ARG BLOOD=0.0.23
+ARG BLOOD_SHA256=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+RUN curl -fsSLo /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz" \
+    && echo "$BLOOD_SHA256  /tmp/blood.tar.gz" | sha256sum -c - \
+    && mkdir /opt/blood && tar -xzf /tmp/blood.tar.gz -C /opt/blood && rm /tmp/blood.tar.gz
+ENV PATH="/opt/blood:$PATH"
+WORKDIR /clot
+COPY . .
+# Only the examples use SQLite, and they aren't here. Blood doesn't load a permission or a locked package that nothing uses.
+RUN sed -i '/"bsqlite"/d' workspace.blood && blood pkg lock
+RUN scripts/dev.sh site && blood build site.main --release -o /site
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends nginx-light && rm -rf /var/lib/apt/lists/*
+COPY site/nginx.conf /etc/nginx/nginx.conf
+COPY --from=build /site /site
+# Vercel sends requests to port 80, where nginx listens. It starts once the website answers, and when either of the two
+# ends, so does the container.
+EXPOSE 80
+CMD ["/bin/bash", "-c", "trap 'exit 0' TERM; PORT=4700 /site & until (: < /dev/tcp/127.0.0.1/4700) 2> /dev/null; do sleep 0.02; done; nginx & wait -n; exit 1"]

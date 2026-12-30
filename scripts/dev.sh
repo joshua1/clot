@@ -3,6 +3,8 @@
 #
 # They are members of the workspace, and Blood can't load one whose views haven't been
 # compiled, so the command is built from a copy that holds only the compiler and the command.
+#
+# `scripts/dev.sh site` leaves out the examples, demos and benchmarks.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -13,6 +15,7 @@ mkdir -p "$stage/pkg"
 rsync -a --delete pkg/compiler pkg/cli pkg/fluent "$stage/pkg/"
 printf 'Workspace {\n    members: ["pkg/*"]\n    toolchain: "%s"\n}\n' "$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)" > "$stage/workspace.blood"
 (cd "$stage" && blood build clotcli.main -o ../bin/clot)
+if [ "${1:-}" = site ]; then exec ./bin/clot build --in site; fi
 # The demos keep the components of the registry, except for what they changed themselves.
 ./bin/clot ui update --in demos/admin
 cmp registry/themes/neutral.css demos/admin/styles.css || echo "demos/admin/styles.css isn't the registry's neutral theme any more"

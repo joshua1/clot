@@ -4,7 +4,7 @@ priv fn seen(path: str) -> str needs { clotweb.Pages, std.sys.Stdio } { clotweb.
 
 // In a test nothing is sent bit by bit, so a page has what its `live!` shows first.
 test "pages answer with their first `emit!`" {
-    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, std.sys.Clock.Live, clotweb.Topics.Memory, livedemo.Chat.InMemory, livedemo.clotapp.Live } {
+    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, std.sys.Clock.Live, clotweb.Topics.Memory, livedemo.Chat.InMemory, livedemo.Todos.InMemory, livedemo.clotapp.Live } {
         assert seen("/suspense").contains("<h1>Suspense</h1><p>Loading...</p></body>")
         assert seen("/progress").contains("<h1>Progress</h1><p>Working... 0%</p></body>")
         assert seen("/error-handling").contains("<p>Loading...</p>")
@@ -12,9 +12,28 @@ test "pages answer with their first `emit!`" {
     }
 }
 test "the chat shows what was said, and asks for a connection" {
-    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, std.sys.Clock.Live, clotweb.Topics.Memory, livedemo.Chat.InMemory, livedemo.clotapp.Live } {
+    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, std.sys.Clock.Live, clotweb.Topics.Memory, livedemo.Chat.InMemory, livedemo.Todos.InMemory, livedemo.clotapp.Live } {
         assert seen("/chat").contains("<!--::topcoat::connect--><ul></ul>")
         assert livedemo.chat.send("hi <b>")
         assert seen("/chat").contains("<ul><li>hi &lt;b&gt;</li></ul>")
+    }
+}
+test "todos are added, ticked and removed, and the list asks for a connection" {
+    provide { std.sys.Stdio.Capture, clotweb.Stacks.Threads, std.sys.Clock.Live, clotweb.Topics.Memory, livedemo.Chat.InMemory, livedemo.Todos.InMemory, livedemo.clotapp.Live } {
+        let page = seen("/todos")
+        assert page.contains("<!--::topcoat::connect-->") && page.contains("Nothing to do yet.") && !page.contains("<li ")
+
+        livedemo.todos.add_todo(" Buy <milk> ")
+        livedemo.todos.add_todo("Water the plants")
+        livedemo.todos.add_todo("   ")
+        livedemo.todos.add_todo("x".repeat(401))
+        page = seen("/todos")
+        assert page.split("<li ").len() == 3 && page.contains(">Buy &lt;milk&gt;</label>")
+
+        livedemo.todos.set_done(1, true)
+        livedemo.todos.set_done(9, true)
+        assert livedemo.Todos.list()[0].done && !livedemo.Todos.list()[1].done
+        livedemo.todos.remove_todo(1)
+        assert livedemo.Todos.list().len() == 1 && livedemo.Todos.list()[0].title == "Water the plants"
     }
 }

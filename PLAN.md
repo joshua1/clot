@@ -609,7 +609,7 @@ These are in Topcoat and not in clot:
 
 What could come next: Brotli, and a `suspense` that gives its thread to others while it waits.
 
-Planned for later: putting the website with the guides, [site](site), online, hosted on Vercel.
+The website with the guides, [site](site), is at <https://clot-docs.vercel.app>. Vercel builds it from [Dockerfile.vercel](Dockerfile.vercel): `vercel deploy --prod --project clot-docs` in this folder puts the current state online.
 
 ## 8. Risks
 

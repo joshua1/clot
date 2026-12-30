@@ -1,0 +1,155 @@
+namespace livedemo.todos
+
+const GEIST: Font = fontsource_font!(GEIST, weight: [400, 500, 600], style: Normal, host: Asset)
+
+#[page]
+pub fn page() -> View needs { livedemo.Todos, Topics } {
+    let title = signal("")
+    let heading = element_id()
+    let field_id = element_id()
+
+    view! {
+        // Only this page is styled, so its stylesheet isn't in the layout.
+        font.link(font: GEIST)
+        <link rel="stylesheet" href=(tailwind.stylesheet!())>
+
+        <main class="mx-auto flex max-w-md flex-col gap-4 px-4 py-12 sm:py-20">
+            ui.card(
+                ui.card_header(
+                    <h1 id=(heading) class="text-base leading-none font-semibold">
+                        "Todo list"
+                    </h1>
+                )
+                ui.card_content(
+                    <form
+                        aria-labelledby=(heading)
+                        @submit=$(async |e: Event| {
+                            e.prevent_default();
+                            add_todo(title.get()).await;
+                            title.set("");
+                        })
+                    >
+                        ui.field(
+                            ui.field_label(
+                                attrs: attributes! { for=(field_id) },
+                                "What needs doing?"
+                            )
+                            <div class="flex gap-2">
+                                ui.input(
+                                    attrs: attributes! {
+                                        id=(field_id)
+                                        class="max-sm:text-base"
+                                        type="text"
+                                        autocomplete="off"
+                                        enterkeyhint="done"
+                                        maxlength="100"
+                                        required=""
+                                        :value=$(title.get())
+                                        @input=$(|e: Event| title.set(e.target.value))
+                                    }
+                                )
+                                ui.button(attrs: attributes! { type="submit" }, "Add")
+                            </div>
+                        )
+                    </form>
+                    todo_list()
+                )
+            )
+            <p class="px-1 text-sm text-muted-foreground">
+                "Hint: open this page in two browsers. What you change in one shows in the other."
+            </p>
+        </main>
+    }
+}
+
+// Every open page keeps a connection, over which this renders the list again whenever anyone changes it.
+// So nothing in the page has to ask for the list after a change of its own.
+#[shard]
+fn todo_list() -> View needs { livedemo.Todos, Topics } {
+    live! {
+        let changed = livedemo.Todos.subscribe()
+        while true {
+            emit! { rows(todos: livedemo.Todos.list()) }
+            if !connected() { break }
+            wait_for(mut changed)
+        }
+    }
+}
+
+#[component]
+fn rows(todos: Vec<livedemo.Todo>) -> View {
+    let done = todos.filter { t => t.done }.len()
+    // `checked=(...)` is only how a box starts: once the visitor has clicked it, the browser leaves it alone.
+    // A bound `:checked` follows the list after that too, and stays in the page only if it reads a signal.
+    let follows = signal(true)
+
+    view! {
+        <p role="status" class="mt-6 text-sm text-muted-foreground">
+            if todos.is_empty() {
+                "Nothing to do yet."
+            } else {
+                (done)
+                " of "
+                (todos.len())
+                " done"
+            }
+        </p>
+        <ul class="mt-2 flex flex-col">
+            for todo in todos {
+                let id = todo.id
+                let ticked = todo.done
+                let checkbox_id = "done-$id"
+                // With an id of its own, a row stays the same element when another one goes.
+                <li
+                    id=("todo-$id")
+                    class="flex items-center gap-3 border-t border-border py-1"
+                >
+                    ui.checkbox(
+                        attrs: attributes! {
+                            id=(checkbox_id)
+                            :checked=$(if follows.get() { ticked } else { false })
+                            @change=$(async |e: Event| { set_done(id, e.target.checked).await; })
+                        }
+                    )
+                    <label
+                        for=(checkbox_id)
+                        class=(class!(
+                            "min-w-0 flex-1 py-2 text-sm break-words",
+                            "text-muted-foreground line-through" if todo.done,
+                        ))
+                    >
+                        (todo.title)
+                    </label>
+                    ui.button(
+                        variant: livedemo.ui.ButtonVariant.Ghost,
+                        size: livedemo.ui.ButtonSize.Icon,
+                        attrs: attributes! {
+                            type="button"
+                            @click=$(async |_e| { remove_todo(id).await; })
+                        },
+                        icon(
+                            data: iconify_icon!("lucide:trash-2"),
+                            label: "Delete ${todo.title}"
+                        )
+                    )
+                </li>
+            }
+        </ul>
+    }
+}
+
+// Procedures run on the server when the browser calls them. Anyone can send them anything, so they check
+// what they get.
+
+/// Adds a todo, unless its title is blank or longer than the input's 100 characters can be, in bytes.
+#[procedure]
+pub fn add_todo(title: str) needs { livedemo.Todos } {
+    let title = title.trim()
+    if !title.is_empty() && title.len() <= 400 { livedemo.Todos.add(title) }
+}
+
+#[procedure]
+pub fn set_done(id: i64, done: bool) needs { livedemo.Todos } { livedemo.Todos.set_done(id, done) }
+
+#[procedure]
+pub fn remove_todo(id: i64) needs { livedemo.Todos } { livedemo.Todos.remove(id) }
