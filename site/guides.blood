@@ -1,0 +1,268 @@
+/// The guides of `docs/`, read once when the site starts. The README says how they are grouped and what they are called.
+namespace site
+
+pub const REPOSITORY: str = "https://github.com/joshua1/clot"
+
+pub struct Heading { pub id: str, pub text: str, pub deep: bool }
+/// What a guide says below one of its headings, for the search. `low` is all of it in small letters.
+pub struct Part { pub id: str, pub heading: str, pub text: str, pub low: str }
+pub struct Guide {
+    /// Where it is below `docs/`, without its `.md`: `router/page`.
+    pub path: str
+    /// What the lists call it, with code in backquotes.
+    pub name: str
+    pub title: str
+    pub summary: str
+    pub html: str
+    pub headings: Vec<Heading>
+    pub parts: Vec<Part>
+}
+/// A guide in a list. `below` says that it goes with the one before it, as `font/font` goes with `font`.
+pub struct Entry { pub path: str, pub name: str, pub below: bool }
+pub struct Group { pub name: str, pub entries: Vec<Entry> }
+pub struct Hit { pub path: str, pub title: str, pub id: str, pub heading: str, pub before: str, pub found: str, pub after: str }
+
+pub struct Library {
+    pub groups: Vec<Group>
+    pub guides: Map<str, Guide>
+    /// Parts of the README that the home page shows.
+    pub features: str
+    pub start: str
+}
+
+pub shareable service Guides {
+    fn groups() -> Vec<Group>;
+    fn guide(path: str) -> Option<Guide>;
+    fn search(query: str) -> Vec<Hit>;
+    fn features() -> str;
+    fn start() -> str;
+}
+pub layer Guides.Ready(all: Library): Guides {
+    fn groups() -> Vec<Group> { all.groups.clone() }
+    fn guide(path: str) -> Option<Guide> { all.guides.lookup(path) }
+    fn search(query: str) -> Vec<Hit> { found(all, query) }
+    fn features() -> str { all.features.clone() }
+    fn start() -> str { all.start.clone() }
+}
+
+/// Everything the site shows, from the files that `texts.clot` put into the program.
+pub fn library() -> Library {
+    let readme = site.texts.readme()
+    let guides: Map<str, Guide> = Map.new()
+    let paths: Vec<str> = []
+    for (path, text) in site.texts.guides() {
+        paths.push(path.clone())
+        guides.insert(path.clone(), guide_of(path, text))
+    }
+    let groups: Vec<Group> = []
+    for line in section(readme, "Guides").split("\n") {
+        if !line.starts_with("**") { continue }
+        let name = between(line, "**", ":**") ?? continue
+        let entries: Vec<Entry> = []
+        for item in line.split(" · ") {
+            let path = between(item, "](docs/", ".md)") ?? continue
+            // `[` starts the link, and a name such as `#[component]` has its own.
+            let from = (item.find("[") ?? 0) + 1
+            let label = item[from..item.find("](docs/") ?? from].clone()
+            entries.push(Entry { path: path.clone(), name: capital(label), below: false })
+            let own: Vec<str> = []
+            for p in paths { if p.starts_with("$path/") && !readme.contains("(docs/$p.md)") { own.push(p.clone()) } }
+            own.sort()
+            for p in own { if guides.lookup(p) is .Some(g) { entries.push(Entry { path: p.clone(), name: g.name.clone(), below: true }) } }
+        }
+        groups.push(Group { name, entries })
+    }
+    for g in groups { for e in g.entries { if guides.lookup(e.path) is .Some(guide) { guide.name = e.name.clone(); guides.insert(e.path.clone(), guide) } } }
+    let nothing: Vec<Heading> = []
+    let parts: Vec<Part> = []
+    let features = finished(md.to_html(section(readme, "What it has")), "", mut nothing, mut parts)
+    let start = finished(md.to_html(section(readme, "Start an app")), "", mut nothing, mut parts)
+    Library { groups, guides, features, start }
+}
+
+/// What a Markdown text says between the heading `name` and the next one like it.
+priv fn section(text: str, name: str) -> str {
+    let from = (text.find("\n## $name\n") ?? return "") + name.len() + 5
+    let to = std.text.find_from(text, "\n## ", from) ?? text.len()
+    text[from..to].clone()
+}
+priv fn between(text: str, open: str, close: str) -> Option<str> {
+    let from = (text.find(open) ?? return .None) + open.len()
+    let to = std.text.find_from(text, close, from) ?? return .None
+    .Some(text[from..to].clone())
+}
+priv fn capital(name: str) -> str {
+    let c = if name.is_empty() { ' ' } else { name.byte(0) }
+    // These write their own names small.
+    if c < 'a' || c > 'z' || name == "htmx" || name == "blood-rpc" { name.clone() } else { "${upper(c)}${name[1..]}" }
+}
+priv fn upper(c: u8) -> str { std.text.from_scalar(c.to_u32() - 32) }
+
+pub fn guide_of(path: str, text: str) -> Guide {
+    let headings: Vec<Heading> = []
+    let parts: Vec<Part> = []
+    let folder = if (try path.rfind("/")) is .Ok(i) { path[0..i].clone() } else { "" }
+    let html = finished(md.to_html(without_comments(text)), "docs/$folder", mut headings, mut parts)
+    let title = if parts.len() > 1 { parts[1].heading.clone() } else { path.clone() }
+    let summary = ""
+    if between(html, "<p>", "</p>") is .Some(p) { summary = plain(p) }
+    Guide { path: path.clone(), name: title.clone(), title, summary, html, headings, parts }
+}
+/// Leaves out the comments for `scripts/check_docs.py`. In a block of code a comment is part of what is shown.
+priv fn without_comments(text: str) -> str {
+    let out = ""
+    let (code, comment) = (false, false)
+    for line in text.split("\n") {
+        if comment { if line == "-->" { comment = false }; continue }
+        if line.trim_start().starts_with("```") { code = !code }
+        if !code && line.starts_with("<!-- ") { comment = !line.ends_with("-->"); continue }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+/// The text of a piece of HTML.
+priv fn plain(html: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < html.len() {
+        let next = std.text.find_from(html, "<", i) ?? html.len()
+        out.push(html[i..next])
+        i = if next < html.len() { (std.text.find_from(html, ">", next) ?? (html.len() - 1)) + 1 } else { next }
+    }
+    unescaped_text(out)
+}
+priv fn unescaped_text(s: str) -> str { s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&") }
+
+/// Finishes the HTML of a text in `folder`: colours its code, leads its links to this site or to GitHub, and makes its
+/// headings links to themselves. Adds what the list of headings and the search need.
+priv fn finished(html: str, folder: str, mut headings: Vec<Heading>, mut parts: Vec<Part>) -> str {
+    let out = ""
+    let said = ""
+    let (id, heading) = ("", "")
+    let blocks: u64 = 0
+    let i: u64 = 0
+    while i < html.len() {
+        let next = std.text.find_from(html, "<", i) ?? html.len()
+        out.push(html[i..next])
+        said.push(html[i..next])
+        i = next
+        if i >= html.len() { break }
+        let rest: view str = html[i..]
+        if rest.starts_with("<pre><code") {
+            let open = std.text.find_from(html, ">", i + 5) ?? break
+            let end = std.text.find_from(html, "</code></pre>", i) ?? break
+            let info = between(html[i..open + 1].clone(), "class=\"language-", "\"") ?? ""
+            let code = unescaped_text(html[open + 1..end].clone())
+            blocks += 1
+            out.push(block(code.trim_end(), info, blocks))
+            said.push(" ${escaped(code)} ")
+            i = end + 13
+            continue
+        }
+        let close = (std.text.find_from(html, ">", i) ?? break) + 1
+        if rest.starts_with("<h1") || rest.starts_with("<h2 id=\"") || rest.starts_with("<h3 id=\"") {
+            let level = html.byte(i + 2)
+            let end = std.text.find_from(html, "</h", close) ?? break
+            let inside = html[close..end].clone()
+            parts.push(part(id, heading, said))
+            said = ""
+            id = if level == '1' { "" } else { between(html[i..close].clone(), "id=\"", "\"") ?? "" }
+            heading = plain(inside)
+            if level == '1' { out.push("<h1>$inside</h1>") } else {
+                headings.push(Heading { id: id.clone(), text: heading.clone(), deep: level == '3' })
+                out.push("<h${level - '0'} id=\"$id\" tabindex=\"-1\"><a href=\"#$id\">$inside</a></h${level - '0'}>")
+            }
+            i = end + 5
+            continue
+        }
+        if rest.starts_with("<a href=\"") {
+            let to = between(html[i..close].clone(), "href=\"", "\"") ?? ""
+            out.push("<a href=\"${led(to, folder)}\">")
+        } else if rest.starts_with("<table>") { out.push("<div class=\"wide\"><table>") } else if rest.starts_with("</table>") { out.push("</table></div>") } else { out.push(html[i..close]) }
+        if !rest.starts_with("<code") && !rest.starts_with("</code") && !rest.starts_with("<a") && !rest.starts_with("</a") && !rest.starts_with("<strong") && !rest.starts_with("</strong") { said.push(" ") }
+        i = close
+    }
+    parts.push(part(id, heading, said))
+    out
+}
+priv fn part(id: str, heading: str, said: str) -> Part {
+    // One blank between words, so that a line that ends doesn't end a match.
+    let text = ""
+    for word in unescaped_text(said).replace("\n", " ").split(" ") { if !word.is_empty() { if !text.is_empty() { text.push(" ") }; text.push(word) } }
+    let low = std.text.ascii_lower_str(text)
+    Part { id: id.clone(), heading: heading.clone(), text, low }
+}
+/// A block of code with its button.
+priv fn block(code: str, info: str, number: u64) -> str {
+    // `blood view` is what goes into a `view!`: it starts with a tag.
+    let words = info.split(" ")
+    let view_only = words.len() > 1 && words[1] == "view" || (words[0] == "blood" && code.starts_with("<"))
+    let what = match words[0] { "blood" => "Blood code", "sh" => "commands", "html" => "HTML", _ => "text" }
+    "<div class=\"code\"><span class=\"copy\"><button type=\"button\" command=\"--copy\" commandfor=\"code-$number\" aria-label=\"Copy $what\"></button><span class=\"tip\" role=\"status\"></span></span><pre><code id=\"code-$number\">${coloured(code, words[0], view_only)}</code></pre></div>"
+}
+/// The places in the README that the home page has too, with the same names.
+const ON_HOME: Vec<str> = ["", "#what-it-has", "#start-an-app", "#guides"]
+
+/// Where a link of a text in `folder` leads.
+pub fn led(to: str, folder: str) -> str {
+    if to.contains(":") || to.starts_with("#") || to.starts_with("/") { return to.clone() }
+    let (file, mark) = if (try to.find("#")) is .Ok(i) { (to[0..i].clone(), to[i..].clone()) } else { (to.clone(), "") }
+    let whole = std.path.normalize(if folder.is_empty() { file.clone() } else { std.path.join(folder, file) })
+    if whole == "README.md" && ON_HOME.contains(mark) { return "/$mark" }
+    if whole.starts_with("docs/") && whole.ends_with(".md") { return "/$whole$mark".replace(".md", "") }
+    "$REPOSITORY/blob/main/$whole$mark"
+}
+
+/// The places that have every word of `query`, the best first.
+priv fn found(all: Library, query: str) -> Vec<Hit> {
+    let words: Vec<str> = []
+    for w in std.text.ascii_lower_str(query).split(" ") { if !w.is_empty() && words.len() < 6 { words.push(w.clone()) } }
+    if words.is_empty() || query.len() > 200 { return [] }
+    let hits: Vec<(u64, Hit)> = []
+    for group in all.groups {
+        for entry in group.entries {
+            let guide = all.guides.get_view(entry.path) ?? continue
+            let title = std.text.ascii_lower_str("${guide.title} ${guide.name}")
+            let best: Vec<(u64, Hit)> = []
+            for p in guide.parts {
+                let heading = std.text.ascii_lower_str(p.heading)
+                let score: u64 = 0
+                let every = true
+                // Whether the part itself has one of the words, and not only the title above it.
+                let own = false
+                for w in words {
+                    let points: u64 = if p.id.is_empty() && title.contains(w) { if title.starts_with(w) { 60 } else { 40 } } else if heading.contains(w) { 20 } else if p.low.contains(w) { 2 } else { 0 }
+                    if points == 0 && !title.contains(w) { every = false; break }
+                    if points > 0 { own = true }
+                    score += if points < 15 && title.contains(w) { 15 } else { points }
+                }
+                if every && own { best.push((score, hit(guide, p, words[0]))) }
+            }
+            best.sort_by { a, b => b.0.cmp(a.0) }
+            for i in 0..std.num.min(best.len(), 3) { hits.push(best[i].clone()) }
+        }
+    }
+    hits.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<Hit> = []
+    for h in hits { if out.len() < 12 { out.push(h.1.clone()) } }
+    out
+}
+priv fn hit(guide: Guide, p: Part, word: str) -> Hit {
+    let h = Hit { path: guide.path.clone(), title: guide.title.clone(), id: p.id.clone(), heading: if p.id.is_empty() { "" } else { p.heading.clone() }, before: "", found: "", after: "" }
+    let at = p.low.find(word) ?? { h.before = up_to(p.text, 0, 110); return h }
+    // From a blank before the word, so that no word is cut.
+    let from = p.text.floor_char_boundary(if at > 40 { at - 40 } else { 0 })
+    if from > 0 { from = std.num.min((std.text.find_from(p.text, " ", from) ?? at) + 1, at) }
+    h.before = if from > 0 { "… ${p.text[from..at]}" } else { p.text[from..at].clone() }
+    h.found = p.text[at..at + word.len()].clone()
+    h.after = up_to(p.text, at + word.len(), 80)
+    h
+}
+/// About `most` bytes of `text` from `from`, up to the end of a word.
+priv fn up_to(text: str, from: u64, most: u64) -> str {
+    if text.len() <= from + most { return text[from..].clone() }
+    let to = from + most
+    while to > from && text.byte(to) != ' ' { to -= 1 }
+    "${text[from..to]} …"
+}

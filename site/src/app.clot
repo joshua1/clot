@@ -1,0 +1,400 @@
+namespace site
+
+iconify.include!("lucide")
+
+const SANS: Font = fontsource_font!(
+    ATKINSON_HYPERLEGIBLE_NEXT,
+    weight: [400, 600, 700],
+    style: Normal,
+    subset: Latin,
+    host: Asset,
+)
+const MONO: Font = fontsource_font!(
+    ATKINSON_HYPERLEGIBLE_MONO,
+    weight: 400,
+    style: Normal,
+    subset: Latin,
+    host: Asset,
+)
+
+#[layout("/", with(
+    Metadata.new()
+        .title("Clot, a web framework for Blood")
+        .description("Clot is a web framework for Blood. You write HTML directly in Blood, and clot compiles it ahead of time.")
+))]
+fn shell(slot: Slot) -> View needs { Guides } fails { Error } {
+    view! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+                metadata.tags()
+                <meta name="color-scheme" content="light dark">
+                <link
+                    rel="icon"
+                    type="image/svg+xml"
+                    href=(asset!("../../docs/logo/icon.svg"))
+                >
+                font.link(font: SANS)
+                font.link(font: MONO, preload: false)
+                <link rel="stylesheet" href=(asset!("./site.css"))>
+                dev.script()
+                runtime.script()
+                <script type="module" src=(asset!("./site.js"))></script>
+            </head>
+            <body>
+                <a class="skip" href="#the-text">"Skip to the text"</a>
+                error_boundary(
+                    fallback: |error| {
+                        if error.status != StatusCode.NOT_FOUND { fail error }
+                        view! {
+                            (error.status)
+                            header_bar(path: "")
+                            <main id="the-text" class="lost">
+                                <h1>"There is no page here"</h1>
+                                <p>
+                                    "The address may have a mistake in it, or the page has moved. Search the guides, or start from "
+                                    link(href: href!(home), "the home page")
+                                    "."
+                                </p>
+                            </main>
+                        }
+                    },
+                    (slot)
+                )
+                footer_bar()
+            </body>
+        </html>
+    }
+}
+not_found!()
+
+#[component]
+fn header_bar(path: str) -> View needs { Guides } {
+    let query = signal("")
+    view! {
+        <header class="top">
+            <button
+                type="button"
+                class="plain menu"
+                command="show-modal"
+                commandfor="menu"
+                aria-label="Open the list of guides"
+            >
+                icon(data: lucide.MENU, size: 22)
+            </button>
+            <a class="logo" (link_attrs(href!(home), .Intent)) aria-label="Clot, home">
+                <picture>
+                    <source
+                        media="(prefers-color-scheme: dark)"
+                        srcset=(asset!("../../docs/logo/logo-dark.svg"))
+                    >
+                    <img
+                        src=(asset!("../../docs/logo/logo-light.svg"))
+                        alt=""
+                        width="85"
+                        height="36"
+                    >
+                </picture>
+            </a>
+            <button type="button" class="find" command="show-modal" commandfor="search">
+                icon(data: lucide.SEARCH, size: 16)
+                <span>"Search the guides"</span>
+                <kbd>"/"</kbd>
+            </button>
+            <nav aria-label="Site">
+                link(href: href!(guide, path: ["getting_started"]), "Guides")
+                <a href=(REPOSITORY)>"GitHub"</a>
+            </nav>
+        </header>
+        <dialog
+            id="search"
+            class="search"
+            aria-label="Search the guides"
+            closedby="any"
+        >
+            <div class="field">
+                icon(data: lucide.SEARCH, size: 20)
+                <input
+                    type="search"
+                    aria-label="Search the guides"
+                    placeholder="Search the guides"
+                    autocomplete="off"
+                    spellcheck="false"
+                    maxlength="100"
+                    autofocus
+                    :value=$(query.get())
+                    @input=$(|e: Event| query.set(e.target.value))
+                >
+                <button
+                    type="button"
+                    class="plain"
+                    command="close"
+                    commandfor="search"
+                    aria-label="Close the search"
+                >
+                    icon(data: iconify_icon!("lucide:x"), size: 20)
+                </button>
+            </div>
+            results(query: $(query.get()))
+        </dialog>
+        <dialog id="menu" class="drawer" aria-label="Guides" closedby="any">
+            <button
+                type="button"
+                class="plain"
+                command="close"
+                commandfor="menu"
+                aria-label="Close the list"
+            >
+                icon(data: iconify_icon!("lucide:x"), size: 22)
+            </button>
+            <nav aria-label="All guides">guide_list(path: path)</nav>
+        </dialog>
+    }
+}
+
+#[component]
+fn footer_bar() -> View {
+    view! {
+        <footer class="bottom">
+            <p>
+                "Clot is an experimental port of "
+                <a href="https://topcoat.rs">"topcoat.rs"</a>
+                " to "
+                <a href="https://blood-lang.org">"blood-lang"</a>
+                ". It is early work on a pre-alpha language. "
+                <a href="https://github.com/joshua1/clot/blob/main/PLAN.md">
+                    "What is done, and what is next"
+                </a>
+            </p>
+            <p>
+                <a href="https://github.com/joshua1/clot/blob/main/LICENSE">
+                    "MIT licence"
+                </a>
+            </p>
+        </footer>
+    }
+}
+
+/// A name with its code between backquotes.
+#[component]
+fn label(name: str) -> View {
+    let parts = name.split("`")
+    view! {
+        for i in 0..parts.len() {
+            if i % 2 == 1 {
+                <code>(parts[i])</code>
+            } else {
+                (parts[i])
+            }
+        }
+    }
+}
+
+fn current(yes: bool) -> Option<str> { if yes { .Some("page") } else { .None } }
+
+#[component]
+fn guide_list(path: str) -> View needs { Guides } {
+    view! {
+        for group in Guides.groups() {
+            <h2>(group.name)</h2>
+            <ul>
+                for entry in group.entries {
+                    <li class=(class!("below" if entry.below))>
+                        <a
+                            (link_attrs(href!(guide, path: entry.path.split("/")), .Intent))
+                            aria-current=(current(entry.path == path))
+                        >
+                            label(name: entry.name.clone())
+                        </a>
+                    </li>
+                }
+            </ul>
+        }
+    }
+}
+
+/// What the search finds. Anyone can ask for it with any text.
+#[shard("/search")]
+fn results(query: str) -> View needs { Guides } {
+    let hits = Guides.search(query)
+    view! {
+        <div class="results" role="status">
+            if query.trim().is_empty() {
+                <p>
+                    "Type a word or two, such as "
+                    <kbd>"layout"</kbd>
+                    " or "
+                    <kbd>"cookie key"</kbd>
+                    "."
+                </p>
+            } else if hits.is_empty() {
+                <p>
+                    "No guide has all of these words. Try fewer, or the beginning of one."
+                </p>
+            } else {
+                <ul>
+                    for hit in hits {
+                        <li>
+                            <a (link_attrs(address(hit.path, hit.id), .Never))>
+                                <strong>
+                                    (hit.title)
+                                    if !hit.heading.is_empty() {
+                                        <span>(hit.heading)</span>
+                                    }
+                                </strong>
+                                <small>
+                                    (hit.before)
+                                    <mark>(hit.found)</mark>
+                                    (hit.after)
+                                </small>
+                            </a>
+                        </li>
+                    }
+                </ul>
+            }
+        </div>
+    }
+}
+fn address(path: str, id: str) -> Href {
+    let to = href!(guide, path: path.split("/"))
+    if id.is_empty() { to } else { to.fragment(id) }
+}
+
+#[page("/")]
+fn home() -> View needs { Guides } {
+    view! {
+        header_bar(path: "")
+        <main id="the-text" class="home">
+            <div class="opening">
+                <h1>"Write HTML in Blood"</h1>
+                <p>
+                    "Clot is a web framework for "
+                    <a href="https://blood-lang.org">"Blood"</a>
+                    ". Pages are rendered on the server and checked when you build. What moves in the browser is Blood too."
+                </p>
+                <p class="actions">
+                    <a
+                        class="button"
+                        (link_attrs(href!(guide, path: ["getting_started"]), .Intent))
+                    >
+                        "Get started"
+                    </a>
+                    <a href=(REPOSITORY)>"See the code on GitHub"</a>
+                </p>
+            </div>
+            <figure class="demo">
+                <pre>
+                    <code>
+                        (unescaped(coloured(site.texts.demo().trim_end(), "blood", false)))
+                    </code>
+                </pre>
+                <div class="live">site.demo.tea_shop()</div>
+                <figcaption>
+                    "The file on the page, and what it does. As you type, the server renders the list again. The cups are counted in your browser."
+                </figcaption>
+            </figure>
+            <section class="features" aria-labelledby="what-it-has">
+                <h2 id="what-it-has">"What it has"</h2>
+                (unescaped(Guides.features()))
+            </section>
+            <section class="start prose" aria-labelledby="start-an-app">
+                <h2 id="start-an-app">"Start an app"</h2>
+                (unescaped(Guides.start()))
+            </section>
+            <section class="index" aria-labelledby="guides">
+                <h2 id="guides">"All guides"</h2>
+                <div>
+                    for group in Guides.groups() {
+                        <section>
+                            <h3>(group.name)</h3>
+                            <ul>
+                                for entry in group.entries {
+                                    if !entry.below {
+                                        <li>
+                                            link(
+                                                href: href!(guide, path: entry.path.split("/")),
+                                                label(name: entry.name.clone())
+                                            )
+                                        </li>
+                                    }
+                                }
+                            </ul>
+                        </section>
+                    }
+                </div>
+            </section>
+        </main>
+    }
+}
+
+#[page("/docs")]
+fn docs() -> View fails { Error } { fail redirect(href!(guide, path: ["getting_started"])) }
+
+#[page("/docs/{*path}", with({
+    // Without a guide the page itself fails, inside the layout, which has a page for that.
+    if Guides.guide(std.text.join(path, "/")) is .Some(g) {
+        Metadata.new().title("${g.title} - Clot").description(g.summary)
+    } else {
+        Metadata.new().title("There is no page here - Clot")
+    }
+}))]
+fn guide(path: Vec<str>) -> View needs { Guides } fails { Error } {
+    let here = std.text.join(path, "/")
+    let g = Guides.guide(here) ?? fail not_found()
+    let (before, after) = beside(here)
+    view! {
+        header_bar(path: here)
+        <div class="guide">
+            <nav class="side" aria-label="Guides">guide_list(path: here)</nav>
+            <main id="the-text">
+                <article class="prose">(unescaped(g.html))</article>
+                <nav class="beside" aria-label="Before and after">
+                    if let Some(e) = before {
+                        <a
+                            rel="prev"
+                            (link_attrs(href!(guide, path: e.path.split("/")), .Intent))
+                        >
+                            icon(data: lucide.ARROW_LEFT, size: 18)
+                            <span>label(name: e.name.clone())</span>
+                        </a>
+                    }
+                    if let Some(e) = after {
+                        <a
+                            rel="next"
+                            (link_attrs(href!(guide, path: e.path.split("/")), .Intent))
+                        >
+                            <span>label(name: e.name.clone())</span>
+                            icon(data: lucide.ARROW_RIGHT, size: 18)
+                        </a>
+                    }
+                </nav>
+                <p class="edit">
+                    <a href=("$REPOSITORY/edit/main/docs/$here.md")>
+                        "Improve this page on GitHub"
+                    </a>
+                </p>
+            </main>
+            if g.headings.len() > 1 {
+                <nav class="toc" aria-labelledby="toc">
+                    <h2 id="toc">"On this page"</h2>
+                    <ul>
+                        for h in g.headings {
+                            <li class=(class!("below" if h.deep))>
+                                <a href=("#${h.id}")>(h.text)</a>
+                            </li>
+                        }
+                    </ul>
+                </nav>
+            }
+        </div>
+    }
+}
+/// The guides before and after this one in the list.
+fn beside(path: str) -> (Option<Entry>, Option<Entry>) needs { Guides } {
+    let all: Vec<Entry> = []
+    for g in Guides.groups() { for e in g.entries { all.push(e.clone()) } }
+    for i in 0..all.len() {
+        if all[i].path == path { return (if i > 0 { all.get_cloned(i - 1) } else { .None }, all.get_cloned(i + 1)) }
+    }
+    (.None, .None)
+}

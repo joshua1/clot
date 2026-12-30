@@ -4,6 +4,7 @@
 /pkg/cli/library.blood
 /examples/*/gen/
 /demos/*/gen/
+/site/gen/
 /benchmarks/apps/*/gen/
 
 # Made by building, testing and running

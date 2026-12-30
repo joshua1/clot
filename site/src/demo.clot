@@ -1,0 +1,37 @@
+namespace site.demo
+
+const TEAS: Vec<str> = [
+    "Assam", "Ceylon", "Darjeeling", "Earl Grey"
+    "Genmaicha", "Matcha", "Oolong", "Sencha"
+]
+
+#[component]
+pub fn tea_shop() -> View {
+    let query = signal("")
+    let cups = signal(1)
+    view! {
+        <label for="tea">"Find a tea"</label>
+        <input id="tea" @input=$(|e: Event| query.set(e.target.value))>
+        // Rendered on the server again when `query` changes.
+        teas(query: $(query.get()))
+        // Runs in the browser alone.
+        <button @click=$(|_e| cups.increment())>
+            "Cups: "
+            $(cups.get())
+        </button>
+    }
+}
+
+#[shard]
+fn teas(query: str) -> View {
+    let wanted = std.text.ascii_lower_str(query)
+    view! {
+        <ul>
+            for tea in TEAS {
+                if std.text.ascii_lower_str(tea).contains(wanted) {
+                    <li>(tea)</li>
+                }
+            }
+        </ul>
+    }
+}

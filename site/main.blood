@@ -1,0 +1,5 @@
+namespace site
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, site.Guides.Ready(library()), site.clotapp.Live } { clotweb.start(4700)? }
+}

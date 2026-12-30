@@ -4,7 +4,7 @@ In VS Code, an extension colours `.clot` files and knows what can go where. Othe
 
 ## VS Code
 
-You need Node.js 22 or later, and `clot` on your `PATH`, as in [getting started](getting_started.md#get-the-command). The extension isn't in the Marketplace yet, so build it from this repository:
+You need Node.js 22 or later, and `clot` on your `PATH`, as in [getting started](getting_started.md#get-the-command). The extension isn't in the Marketplace yet, so build it in clot's repository:
 
 ```sh
 cd editors/vscode

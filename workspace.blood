@@ -2,7 +2,7 @@
 /// certificate files, directly and through blood-rpc, and let its SQLite package read and write
 /// database files; nothing else in here gets them.
 Workspace {
-    members: ["pkg/*", "examples/*", "demos/*", "benchmarks/apps/*"]
+    members: ["pkg/*", "examples/*", "demos/*", "benchmarks/apps/*", "site"]
     toolchain: "0.0.23"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

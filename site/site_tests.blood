@@ -1,0 +1,125 @@
+namespace site
+
+priv fn names_in(folder: str, below: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(folder)? {
+        if e.kind == .Dir { names_in("$folder/${e.name}", "$below${e.name}/", mut out)? } else if e.name.ends_with(".md") { out.push("$below${e.name}".replace(".md", "")) }
+    }
+}
+test "every guide is in the program and in a list" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = []
+        names_in("docs", "", mut files)?
+        assert files.len() > 50
+        let listed: Vec<str> = []
+        for g in library().groups { for e in g.entries { listed.push(e.path.clone()) } }
+        files.sort()
+        listed.sort()
+        assert files == listed
+    }
+}
+
+/// What the `href`s of a piece of HTML say.
+priv fn links(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in html.split("href=\"") { if let_through(piece) { out.push(piece[0..piece.find("\"") ?? 0].clone()) } }
+    out
+}
+priv fn let_through(piece: str) -> bool { piece.starts_with("/") || piece.starts_with("#") || piece.starts_with("http") }
+test "every link between the guides leads to a page and a heading that are there" {
+    let all = library()
+    let wrong: Vec<str> = []
+    let seen: u64 = 0
+    let texts: Vec<(str, str)> = [("", all.features.clone()), ("", all.start.clone())]
+    for g in all.groups { for e in g.entries { if all.guides.lookup(e.path) is .Some(guide) { texts.push((e.path.clone(), guide.html)) } } }
+    for (path, html) in texts {
+        for to in links(html) {
+            if to.starts_with("http") || to.starts_with("/#") { continue }
+            seen += 1
+            let whole = if to.starts_with("#") { "/docs/$path$to" } else { to.clone() }
+            let parts = whole.split("#")
+            let there = if all.guides.lookup(parts[0].replace("/docs/", "")) is .Some(guide) { parts.len() == 1 || guide.headings.any { h => h.id == parts[1] } } else { false }
+            if !there { wrong.push("$path: $to") }
+        }
+    }
+    if !wrong.is_empty() { dbg(wrong.clone()) }
+    assert seen > 300 && wrong.is_empty()
+}
+test "links out of docs lead to GitHub" {
+    assert led("page.md", "docs/router") == "/docs/router/page"
+    assert led("../view.md#text", "docs/router") == "/docs/view#text"
+    assert led("../../README.md#guides", "docs/cli") == "/#guides"
+    assert led("../../README.md#tests", "docs/cli") == "$REPOSITORY/blob/main/README.md#tests"
+    assert led("../examples/rpc", "docs/") == "$REPOSITORY/blob/main/examples/rpc"
+    assert led("https://blood-lang.org", "docs/") == "https://blood-lang.org"
+}
+test "what is only for the checker isn't shown" {
+    for g in library().groups { for e in g.entries {
+        let guide = library_guide(e.path)
+        assert !guide.html.contains("&lt;!-- hidden") && !guide.html.contains("&lt;!-- file") && !guide.html.contains("&lt;!-- clot")
+        assert !guide.title.is_empty() && !guide.summary.is_empty()
+    } }
+}
+priv fn library_guide(path: str) -> Guide {
+    for (p, text) in site.texts.guides() { if p == path { return guide_of(p, text) } }
+    guide_of("", "")
+}
+
+test "no heading has a name that the site uses itself" {
+    let all = library()
+    let used: Vec<str> = ["the-text", "search", "menu", "toc"]
+    for g in all.groups { for e in g.entries {
+        let guide = all.guides.get(e.path)?
+        for i in 0..guide.headings.len() {
+            assert !used.contains(guide.headings[i].id)
+            for j in 0..i { assert guide.headings[j].id != guide.headings[i].id }
+        }
+    } }
+}
+
+test "colours change nothing in the code" {
+    let blocks: u64 = 0
+    for (_path, text) in site.texts.guides() {
+        let pieces = text.split("```")
+        for i in 0..pieces.len() {
+            if i % 2 == 0 { continue }
+            let language = pieces[i].split("\n")[0].split(" ")[0].clone()
+            for markup in [false, true] { assert plain(coloured(pieces[i], language, markup)) == pieces[i] }
+            blocks += 1
+        }
+    }
+    assert blocks > 300
+}
+test "Blood goes on after a view, and a view after Blood" {
+    let html = coloured("fn a() -> View { view! { <p class=(x)>\"for\" for b in c { <b>(b)</b> }</p> } }\nlet n = 1", "blood", false)
+    assert html.contains("<i class=\"g\">&lt;p</i> <i class=\"a\">class</i>=(x)<i class=\"g\">&gt;</i>")
+    assert html.contains("<i class=\"s\">&quot;for&quot;</i> <i class=\"k\">for</i> b <i class=\"k\">in</i> c {")
+    assert html.ends_with("<i class=\"k\">let</i> n = <i class=\"n\">1</i>")
+    // An element in the arguments of a component, and Blood after it.
+    assert coloured("view! { card(title: \"A\", <p>Sign in for it</p>, open: true) }", "blood", false).contains("&lt;/p&gt;</i>, open: <i class=\"k\">true</i>)")
+}
+
+test "the search finds words in titles, headings and text" {
+    let all = library()
+    assert found(all, "layouts")[0].path == "router/layout"
+    assert found(all, "  VIEW! ")[0].path == "view/view"
+    let hits = found(all, "cookie key")
+    assert hits[0].path == "cookie" && hits[0].id == "the-key" && hits.len() <= 12
+    for h in hits { assert h.after.is_empty() || h.after.ends_with("…") || h.after.ends_with(".") || h.after.len() < 90 }
+    assert found(all, "").is_empty() && found(all, "qwertyuiop").is_empty() && found(all, std.text.repeat("a ", 500)).is_empty()
+}
+test "pages answer" {
+    provide { std.sys.Stdio.Capture, site.Guides.Ready(library()), site.clotapp.Live } {
+        for path in ["/", "/docs/getting_started", "/docs/router/content/sse", "/docs/font/fontsource/fontsource_font"] {
+            let res = clotweb.ask(http.TestReq.get(path))
+            assert res.status == 200
+        }
+        let home = clotweb.ask(http.TestReq.get("/")).body_text()?
+        for mark in ON_HOME { assert mark.is_empty() || home.contains("id=\"${mark[1..]}\"") }
+        assert clotweb.ask(http.TestReq.get("/docs/router/page")).body_text()?.contains("<title>Pages - Clot</title>")
+        for path in ["/docs/nothing", "/docs/router", "/nothing"] {
+            let res = clotweb.ask(http.TestReq.get(path))
+            assert res.status == if path == "/docs/router" { 200 } else { 404 }
+            assert res.body_text()?.contains("There is no page here") == (path != "/docs/router")
+        }
+    }
+}

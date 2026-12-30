@@ -1,0 +1,278 @@
+/// Colours for the code in the guides: Blood with clot's macros, HTML and shell commands.
+namespace site
+
+/// What the text at some place is. `Head` is what stands between `if`, `for` or `match` and its `{`.
+@derive(Copy, Eq)
+priv enum In { Code, Args, Head, Markup, Tag }
+/// Something that isn't closed yet. `close` ends it, and `open` counts the elements of a markup that ends with its last one.
+@derive(Copy)
+priv struct Frame { mode: In, close: u8, open: u64 = 0 }
+
+priv const WORDS: Vec<str> = [
+    "as", "break", "bundle", "catch", "const", "continue", "defer", "else", "enum", "fail", "fails", "false", "fn", "for", "if", "impl", "in", "is", "layer", "let"
+    "linear", "loop", "match", "move", "mut", "namespace", "needs", "priv", "provide", "pub", "return", "service", "shareable", "struct", "test", "trait", "true", "try", "type", "while", "async", "assert"
+]
+priv const VOID: Vec<str> = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn numeral(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+priv fn byte_at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+priv fn word_end(b: [u8], from: u64) -> u64 { let i = from; while i < b.len() && (letter(b[i]) || numeral(b[i])) { i += 1 }; i }
+priv fn line_end(b: [u8], from: u64) -> u64 { let i = from; while i < b.len() && b[i] != '\n' { i += 1 }; i }
+
+/// Text as HTML shows it.
+pub fn escaped(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+/// Adds `text` in the colour of `class`.
+priv fn paint(mut out: str, class: str, text: str) {
+    if text.is_empty() { return }
+    if class.is_empty() { out.push(escaped(text)) } else { out.push("<i class=\"$class\">${escaped(text)}</i>") }
+}
+
+/// The code as HTML. `language` is the word after the three backquotes, and `view` says that it's what goes into a `view!`.
+pub fn coloured(code: str, language: str, view_only: bool) -> str {
+    match language {
+        "blood" => clot(code, view_only)
+        "html" => clot(code, true)
+        "sh" => commands(code)
+        _ => escaped(code)
+    }
+}
+
+priv fn commands(code: str) -> str {
+    let out = ""
+    let first = true
+    for line in code.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        let b: [u8] = line
+        let i: u64 = 0
+        let command = true
+        while i < b.len() {
+            let from = i
+            if blank(b[i]) { i += 1; paint(mut out, "", line[from..i]) } else if b[i] == '#' && (i == 0 || blank(b[i - 1])) { i = b.len(); paint(mut out, "c", line[from..i]) } else if b[i] == '"' || b[i] == '\'' {
+                let quote = b[i]
+                i += 1
+                while i < b.len() && b[i] != quote { i += 1 }
+                i = std.num.min(i + 1, b.len())
+                paint(mut out, "s", line[from..i])
+                command = false
+            } else {
+                while i < b.len() && !blank(b[i]) && b[i] != '"' && b[i] != '\'' { i += 1 }
+                let word = line[from..i].clone()
+                // `HOST=0.0.0.0 clot dev`: the command comes after what it's given.
+                if command && !word.contains("=") { paint(mut out, "f", word); command = false } else { paint(mut out, if word.starts_with("-") { "a" } else { "" }, word) }
+                if word == "|" || word == "&&" { command = true }
+            }
+        }
+    }
+    out
+}
+
+priv fn clot(code: str, markup: bool) -> str {
+    let b: [u8] = code
+    let n = b.len()
+    let out = ""
+    let at: Vec<Frame> = [Frame { mode: if markup { .Markup } else { .Code }, close: 0 }]
+    let i: u64 = 0
+    // The last byte that isn't blank, and the element whose tag is being read.
+    let before: u8 = '\n'
+    let element = ""
+    while i < n {
+        let from = i
+        let c = b[i]
+        let top = at[at.len() - 1]
+        let code_like = top.mode == .Code || top.mode == .Args || top.mode == .Head
+        if blank(c) {
+            while i < n && blank(b[i]) { i += 1 }
+            out.push(code[from..i])
+            continue
+        }
+        if top.close != 0 && c == top.close {
+            i += 1
+            at.truncate(at.len() - 1)
+            paint(mut out, if top.mode == .Tag && c == '>' { "g" } else { "" }, code[from..i])
+            if top.mode == .Head { at.push(Frame { mode: .Markup, close: '}' }) }
+            if top.mode == .Tag && c == '>' {
+                if b[from - 1] == '/' || VOID.contains(element) { shut(mut at) } else if element == "script" || element == "style" {
+                    // What is in there is another language.
+                    let end = std.text.find_from(code, "</$element", i) ?? n
+                    paint(mut out, "", code[i..end])
+                    i = end
+                }
+            }
+            before = c
+            continue
+        }
+        if c == '/' && byte_at(b, i + 1) == '/' && (code_like || i == 0 || blank(b[i - 1])) {
+            i = line_end(b, i)
+            paint(mut out, "c", code[from..i])
+            continue
+        }
+        if top.mode == .Markup && code[i..].starts_with("<!--") {
+            i = if (try std.text.find_from(code, "-->", i)) is .Ok(end) { end + 3 } else { n }
+            paint(mut out, "c", code[from..i])
+            continue
+        }
+        if c == '<' && byte_at(b, i + 1) == '!' && top.mode == .Markup {
+            while i < n && b[i] != '>' { i += 1 }
+            i = std.num.min(i + 1, n)
+            paint(mut out, "g", code[from..i])
+            before = '>'
+            continue
+        }
+        // `</p>`, and `<p` where an expression couldn't have a "less than".
+        if c == '<' && byte_at(b, i + 1) == '/' && (top.mode == .Markup || top.mode == .Args) {
+            while i < n && b[i] != '>' { i += 1 }
+            i = std.num.min(i + 1, n)
+            paint(mut out, "g", code[from..i])
+            shut(mut at)
+            before = '>'
+            continue
+        }
+        if c == '<' && letter(byte_at(b, i + 1)) && (top.mode == .Markup || (top.mode == .Args && !letter(before) && !numeral(before))) {
+            i += 1
+            while i < n && (letter(b[i]) || numeral(b[i]) || b[i] == '-' || b[i] == ':' || b[i] == '.') { i += 1 }
+            element = code[from + 1..i].clone()
+            paint(mut out, "g", code[from..i])
+            if top.mode == .Args { at.push(Frame { mode: .Markup, close: 0, open: 1 }) } else { let last = at.len() - 1; at[last].open += 1 }
+            at.push(Frame { mode: .Tag, close: '>' })
+            before = 'a'
+            continue
+        }
+        if c == '"' {
+            i = quoted(b, i)
+            if code_like { text_with_values(mut out, code[from..i]) } else { paint(mut out, "s", code[from..i]) }
+            before = '"'
+            continue
+        }
+        if c == '\'' && code_like {
+            i += if byte_at(b, i + 1) == '\\' { 3 } else { 2 }
+            while i < n && b[i] != '\'' && b[i] != '\n' { i += 1 }
+            i = std.num.min(i + 1, n)
+            paint(mut out, "s", code[from..i])
+            before = '\''
+            continue
+        }
+        if c == '$' && byte_at(b, i + 1) == '(' {
+            i += 2
+            paint(mut out, "m", code[from..i])
+            at.push(Frame { mode: .Code, close: ')' })
+            before = '('
+            continue
+        }
+        if c == '#' && byte_at(b, i + 1) == '[' {
+            i = word_end(b, i + 2)
+            paint(mut out, "m", code[from..i])
+            at.push(Frame { mode: .Code, close: ']' })
+            before = 'a'
+            continue
+        }
+        if c == '@' && top.mode != .Tag && letter(byte_at(b, i + 1)) {
+            i = word_end(b, i + 1)
+            paint(mut out, "m", code[from..i])
+            before = 'a'
+            continue
+        }
+        if top.mode == .Tag && (letter(c) || c == ':' || c == '@') {
+            while i < n && (letter(b[i]) || numeral(b[i]) || b[i] == ':' || b[i] == '@' || b[i] == '-' || b[i] == '.') { i += 1 }
+            paint(mut out, if before == '=' { "s" } else { "a" }, code[from..i])
+            before = 'a'
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' {
+            i += 1
+            out.push(code[from..i])
+            let close: u8 = if c == '(' { ')' } else if c == '[' { ']' } else { '}' }
+            let called = c == '(' && from > 0 && (letter(b[from - 1]) || numeral(b[from - 1]))
+            let mode: In = if top.mode == .Tag { if c == '{' { .Tag } else { .Code } } else if top.mode == .Markup { if c == '{' { .Markup } else if called { .Args } else { .Code } } else if top.mode == .Args && called { .Args } else { .Code }
+            at.push(Frame { mode, close })
+            before = c
+            continue
+        }
+        if numeral(c) && code_like {
+            i = word_end(b, i)
+            if byte_at(b, i) == '.' && numeral(byte_at(b, i + 1)) { i = word_end(b, i + 1) }
+            paint(mut out, "n", code[from..i])
+            before = '0'
+            continue
+        }
+        if letter(c) {
+            i = word_end(b, i)
+            let word = code[from..i].clone()
+            // `view!`, and `sql` in `sql"..."`.
+            if byte_at(b, i) == '!' && byte_at(b, i + 1) != '=' && (code_like || top.mode == .Markup) {
+                let k = i + 1
+                while k < n && blank(b[k]) { k += 1 }
+                let open = byte_at(b, k)
+                if open == '(' || open == '{' || open == '[' {
+                    i += 1
+                    paint(mut out, "m", code[from..i])
+                    if open == '{' && (word == "view" || word == "emit" || word == "attributes") {
+                        out.push(code[i..k + 1])
+                        i = k + 1
+                        at.push(Frame { mode: if word == "attributes" { .Tag } else { .Markup }, close: '}' })
+                        before = '{'
+                    } else { before = 'a' }
+                    continue
+                }
+            }
+            if code_like && byte_at(b, i) == '"' { paint(mut out, "m", word); before = 'a'; continue }
+            if top.mode == .Markup {
+                // `for` is also a word of the text. It starts Blood where a text couldn't have begun before it.
+                let starts = !letter(before) && !numeral(before) && before != '.' && before != ',' && before != ':' && before != ';'
+                if starts && (word == "if" || word == "for" || word == "match") { paint(mut out, "k", word); at.push(Frame { mode: .Head, close: '{' }) } else if starts && word == "else" { paint(mut out, "k", word) } else if starts && word == "let" {
+                    paint(mut out, "k", word)
+                    at.push(Frame { mode: .Code, close: ';' })
+                } else { paint(mut out, if byte_at(b, i) == '(' { "f" } else { "" }, word) }
+            } else {
+                let big = c >= 'A' && c <= 'Z'
+                let class = if WORDS.contains(word) && before != '.' { "k" } else if big { "t" } else if byte_at(b, i) == '(' { "f" } else { "" }
+                paint(mut out, class, word)
+            }
+            before = 'a'
+            continue
+        }
+        // Anything else, one letter at a time.
+        i += 1
+        while i < n && b[i] >= 128 && b[i] < 192 { i += 1 }
+        paint(mut out, "", code[from..i])
+        before = c
+    }
+    out
+}
+
+/// An element has ended. When it was the first in the arguments of a component, their Blood goes on.
+priv fn shut(mut at: Vec<Frame>) {
+    let last = at.len() - 1
+    if at[last].mode != .Markup || at[last].open == 0 { return }
+    at[last].open -= 1
+    if at[last].open == 0 && at[last].close == 0 && last > 0 { at.truncate(last) }
+}
+/// The end of a text that starts at `from` with its quote.
+priv fn quoted(b: [u8], from: u64) -> u64 {
+    let long = byte_at(b, from + 1) == '"' && byte_at(b, from + 2) == '"'
+    let i = from + if long { 3 } else { 1 }
+    while i < b.len() {
+        if b[i] == '\\' { i += 2; continue }
+        if b[i] == '"' && (!long || (byte_at(b, i + 1) == '"' && byte_at(b, i + 2) == '"')) { return std.num.min(i + if long { 3 } else { 1 }, b.len()) }
+        i += 1
+    }
+    b.len()
+}
+/// A text of Blood, where `$name` and `${...}` stand out.
+priv fn text_with_values(mut out: str, text: str) {
+    let b: [u8] = text
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < b.len() {
+        if b[i] != '$' { i += 1; continue }
+        let end = if byte_at(b, i + 1) == '{' { std.num.min((std.text.find_from(text, "}", i) ?? b.len()) + 1, b.len()) } else { word_end(b, i + 1) }
+        if end <= i + 1 || byte_at(b, i + 1) == '$' { i += 2; continue }
+        paint(mut out, "s", text[from..i])
+        paint(mut out, "m", text[i..end])
+        i = end
+        from = end
+    }
+    if from < b.len() { paint(mut out, "s", text[from..]) }
+}

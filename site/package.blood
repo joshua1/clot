@@ -1,0 +1,10 @@
+/// clot's website: a home page, and the guides of `docs/`.
+Package {
+    name: "site"
+    entry: "site.main"
+    deps: [
+        Dep { name: "clotweb", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "md", source: .Blood }
+    ]
+}

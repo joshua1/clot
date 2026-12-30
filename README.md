@@ -44,10 +44,13 @@ If you know Topcoat: the guides have the same names as its own, and many end wit
 
 ## Start an app
 
-You need Blood 0.0.23. clot isn't published yet, so build its command from this folder first:
+You need Blood 0.0.23. clot isn't published yet, so build its command first:
 
 ```sh
+git clone https://github.com/joshua1/clot.git
+cd clot
 ./scripts/dev.sh                 # makes bin/clot; put that folder on your PATH
+cd ..
 clot new my-app                  # asks what the app should have
 cd my-app
 clot dev                         # http://127.0.0.1:3000
@@ -61,7 +64,7 @@ The app gets its own copy of the packages it needs, in its folder `clot`. `clot 
 
 ```sh
 clot add                         # what there is
-clot add l10n mail               # copies them into clot/, and names them in package.blood
+clot add l10n mail               # copies them and names them in package.blood
 ```
 
 `clot help` lists the other commands.
@@ -83,6 +86,8 @@ clot add l10n mail               # copies them into clot/, and names them in pac
 **Data and visitors:** [context](docs/context.md) · [memoize](docs/context/memoize.md) · [databases](docs/database.md) · [cookies](docs/cookie.md) · [sessions](docs/session.md) · [threads](docs/threads.md)
 
 **Look and text:** [UI components](docs/ui.md) · [Tailwind CSS](docs/tailwind.md) · [icons](docs/icon.md) · [fonts](docs/font.md) · [files and images](docs/asset.md) · [titles and link previews](docs/metadata.md) · [translations](docs/l10n.md) · [mail](docs/mail.md)
+
+The same guides are a website with a search, in [site](site). After `scripts/dev.sh`, `blood run site.main` shows it on http://127.0.0.1:4700.
 
 For coding agents, [llms.txt](llms.txt) has the whole API on one page.
 
@@ -131,7 +136,7 @@ Two larger apps are ports of Topcoat's own: the [admin panel](demos/admin) of a 
 ## Tests
 
 ```sh
-blood test pkg examples          # everything, after scripts/dev.sh
+blood test pkg examples site     # everything, after scripts/dev.sh
 python3 scripts/check_docs.py    # compiles the code in the guides
 ```
 

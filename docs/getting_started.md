@@ -4,9 +4,11 @@ Make an app with `clot new` and run it. To set one up without the generator, see
 
 ## Get the command
 
-You need [Blood](https://blood-lang.org) 0.0.23. clot isn't published yet, so build its command from this repository:
+You need [Blood](https://blood-lang.org) 0.0.23. clot isn't published yet, so build its command from its repository:
 
 ```sh
+git clone https://github.com/joshua1/clot.git
+cd clot
 ./scripts/dev.sh
 ```
 

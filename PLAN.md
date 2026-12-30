@@ -609,7 +609,7 @@ These are in Topcoat and not in clot:
 
 What could come next: Brotli, and a `suspense` that gives its thread to others while it waits.
 
-Planned for later: the guides in [docs](docs) as a website, hosted on Vercel.
+Planned for later: putting the website with the guides, [site](site), online, hosted on Vercel.
 
 ## 8. Risks
 

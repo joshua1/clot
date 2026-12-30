@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the clot command, then compiles the views of every example, demo and benchmark.
+# Builds the clot command, then compiles the views of the website and of every example, demo and benchmark.
 #
 # They are members of the workspace, and Blood can't load one whose views haven't been
 # compiled, so the command is built from a copy that holds only the compiler and the command.
@@ -17,4 +17,4 @@ printf 'Workspace {\n    members: ["pkg/*"]\n    toolchain: "%s"\n}\n' "$(sed -n
 ./bin/clot ui update --in demos/admin
 cmp registry/themes/neutral.css demos/admin/styles.css || echo "demos/admin/styles.css isn't the registry's neutral theme any more"
 # Four at a time.
-for app in examples/*/ demos/*/ benchmarks/apps/*/; do if [ -d "$app/src" ]; then echo "$app"; fi; done | xargs -P 4 -n 1 ./bin/clot build --in
+for app in site/ examples/*/ demos/*/ benchmarks/apps/*/; do if [ -d "$app/src" ]; then echo "$app"; fi; done | xargs -P 4 -n 1 ./bin/clot build --in
