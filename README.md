@@ -50,6 +50,8 @@ clot dev                         # http://127.0.0.1:3000
 
 [Getting started](docs/getting_started.md) goes on from here, and [creating an app](docs/cli/new.md) has all the options.
 
+For colours, suggestions and mistakes while you type in `.clot` files, [set up your editor](docs/editors.md). There is an extension for VS Code.
+
 The app gets its own copy of the packages it needs, in its folder `clot`. `clot add` brings the ones that not every app needs:
 
 ```sh
