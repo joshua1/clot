@@ -1,0 +1,65 @@
+{
+  "name": "clot",
+  "displayName": "Clot",
+  "description": "Highlighting, mistakes, suggestions and formatting for Clot's .clot files.",
+  "version": "0.1.0",
+  "publisher": "clot",
+  "private": true,
+  "license": "UNLICENSED",
+  "repository": { "type": "git", "url": "https://github.com/joshua1/clot.git", "directory": "editors/vscode" },
+  "engines": { "vscode": "^1.91.0" },
+  "categories": ["Programming Languages", "Formatters"],
+  "keywords": ["clot", "blood", "html"],
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The workspace can't choose which `clot` command runs.",
+      "restrictedConfigurations": ["clot.path"]
+    },
+    "virtualWorkspaces": { "supported": "limited", "description": "Only highlighting works." }
+  },
+  "contributes": {
+    "languages": [
+      { "id": "clot", "aliases": ["Clot"], "extensions": [".clot"], "configuration": "./language-configuration.json" }
+    ],
+    "grammars": [
+      {
+        "language": "clot",
+        "scopeName": "source.clot",
+        "path": "./syntaxes/clot.tmLanguage.json",
+        "embeddedLanguages": { "meta.embedded.block.javascript": "javascript", "meta.embedded.block.css": "css" },
+        "unbalancedBracketScopes": ["meta.text.clot", "keyword.operator", "punctuation.definition.tag"]
+      }
+    ],
+    "commands": [{ "command": "clot.restart", "title": "Restart Language Server", "category": "Clot" }],
+    "configuration": {
+      "title": "Clot",
+      "properties": {
+        "clot.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "The `clot` command, such as `~/clot/bin/clot`. When this is empty, it's looked for on your `PATH`."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node scripts/grammar.mjs && esbuild src/extension.ts --bundle --platform=node --target=node20 --external:vscode --minify --outfile=dist/extension.js",
+    "check": "tsc --noEmit",
+    "test": "node scripts/grammar.mjs && node --test test/*.test.mjs",
+    "package": "npm run check && npm test && npm run build && vsce package --no-dependencies --skip-license --out clot.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "1.91.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2",
+    "vscode-languageclient": "^12.0.0",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.1"
+  }
+}

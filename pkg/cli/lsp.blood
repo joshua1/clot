@@ -1,0 +1,389 @@
+namespace clotcli
+
+// `clot lsp`: answers an editor in the Language Server Protocol, over its input and output. Nothing else in here
+// may write to the output, so it doesn't download, run Tailwind or save icons as a build does.
+//
+// It knows what clot knows: mistakes in views, components and their arguments, HTML. The types of the Blood code
+// around that are for Blood's own language server, which doesn't read `.clot` files.
+
+/// A file that is open in the editor, as it is there.
+priv struct Document {
+    priv uri: str
+    priv path: str
+    priv text: str
+    /// The folder of its app, if it's in the `src` of one.
+    priv app: Option<str>
+}
+
+priv struct Server {
+    priv documents: Vec<Document> = []
+    /// The apps to check again, by their folders, and the files without one, by their paths.
+    priv waiting: Vec<str> = []
+    /// The files the editor shows mistakes in, with what they were checked for.
+    priv shown: Vec<(str, str)> = []
+    /// The icon sets that were read: they can be large.
+    priv sets: Vec<(str, std.json.Value)> = []
+    /// The editor can go to the places in a suggestion one after another.
+    priv snippets: bool = false
+    priv stopping: bool = false
+}
+
+/// Answers the editor until it says it's done, or is gone.
+priv fn serve() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let s = Server {}
+    let input = std.bytes.Bytes.new()
+    while true {
+        while true {
+            let next = message_in(mut input) catch { Trouble { message } => { std.sys.Stdio.eprintln("clot lsp: $message"); return 1 } }
+            let .Some(text) = next else { break }
+            let message = std.json.Value.parse(text) catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("clot lsp: a message isn't valid JSON"); continue } }
+            if textual(message, ["method"]) == "exit" { return if s.stopping { 0 } else { 1 } }
+            receive(mut s, message)
+        }
+        // Whoever types fast has sent more by now, and only the last of it counts.
+        for what in std.mem.take(mut s.waiting) { check_again(mut s, what) }
+        if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { return if s.stopping { 0 } else { 1 } }
+    }
+    0
+}
+
+/// Takes the first message out of `input`, if all of it is there.
+priv fn message_in(mut input: std.bytes.Bytes) -> Option<str> fails { Trouble } {
+    let b = input.view_of()
+    let end: u64 = 0
+    while end + 4 <= b.len() && !(b[end] == '\r' && b[end + 1] == '\n' && b[end + 2] == '\r' && b[end + 3] == '\n') { end += 1 }
+    if end + 4 > b.len() { return .None }
+    let length: Option<u64> = .None
+    for line in std.text.from_utf8_lossy(b[0..end]).split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[0..colon].clone()).trim() == "content-length" { length = (try std.num.parse_u64(line[colon + 1..line.len()].clone().trim())).ok() }
+    }
+    let size = length ?? fail Trouble { message: "a message came without its length" }
+    let from = end + 4
+    if b.len() - from < size { return .None }
+    let text = std.text.from_utf8_lossy(b[from..from + size])
+    input.consume(from + size)
+    .Some(text)
+}
+priv fn send(body: str) needs { std.sys.Stdio } {
+    // An editor that is gone reads nothing, and then the input ends as well.
+    std.sys.Stdio.write_out("Content-Length: ${body.len()}\r\n\r\n$body") ?? ()
+}
+
+/// What is at `path` in a message.
+priv fn within(v: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let at = v.clone()
+    for key in path { at = (at.get_view(key) ?? return .None).to_owned() }
+    .Some(at)
+}
+priv fn textual(v: std.json.Value, path: Vec<str>) -> str { match within(v, path) { .Some(x) => x.as_str() ?? "", .None => "" } }
+priv fn number(v: std.json.Value, path: Vec<str>) -> u64 { match within(v, path) { .Some(x) => x.as_u64() ?? 0, .None => 0 } }
+priv fn json(text: str) -> str { std.json.encode(text) }
+
+priv fn receive(mut s: Server, message: std.json.Value) needs { std.sys.Fs, std.sys.Stdio } {
+    let method = textual(message, ["method"])
+    let id = message.get_view("id")
+    // An answer to something the server asked, which it never does.
+    if method.is_empty() { return }
+    let p = within(message, ["params"]) ?? std.json.Value.from_u64(0)
+    let .Some(number) = id else { hear(mut s, method, p); return }
+    let answer: Option<str> = match method {
+        "initialize" => {
+            s.snippets = (within(p, ["capabilities", "textDocument", "completion", "completionItem", "snippetSupport"]) ?? std.json.Value.from_u64(0)).as_bool() ?? false
+            .Some(CAN.clone())
+        }
+        "shutdown" => { s.stopping = true; .Some("null") }
+        "textDocument/completion" => .Some(suggestions(s, p))
+        "textDocument/hover" => .Some(hover(s, p))
+        "textDocument/definition" => .Some(declared_at(s, p))
+        "textDocument/documentSymbol" => .Some(symbols(s, p))
+        "textDocument/formatting" => .Some(laid_out(s, p))
+        _ => .None
+    }
+    match answer {
+        .Some(result) => send("{\"jsonrpc\":\"2.0\",\"id\":${number.encode()},\"result\":$result}")
+        .None => send("{\"jsonrpc\":\"2.0\",\"id\":${number.encode()},\"error\":{\"code\":-32601,\"message\":${json("clot lsp has no `$method`")}}}")
+    }
+}
+/// What the server can do. It gets the whole text of a file with each change: they're small.
+priv const CAN: str = "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"completionProvider\":{\"triggerCharacters\":[\"<\",\"/\",\"@\",\":\",\"[\",\"(\",\",\",\".\",\" \"]},\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"clot\"}}"
+
+/// What the editor tells without waiting for an answer.
+priv fn hear(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Fs } {
+    let uri = textual(p, ["textDocument", "uri"])
+    match method {
+        "textDocument/didOpen" => {
+            let path = path_of(uri)
+            let app = app_of(path)
+            s.documents.retain { d => d.uri != uri }
+            await_check(mut s, app.clone() ?? path.clone())
+            s.documents.push(Document { uri, path, text: textual(p, ["textDocument", "text"]), app })
+        }
+        "textDocument/didChange" => {
+            let changes = within(p, ["contentChanges"]) ?? return
+            if changes.len() == 0 { return }
+            let last = changes.at(changes.len() - 1) ?? return
+            let text = textual(last, ["text"])
+            for d in mut s.documents { if d.uri == uri { d.text = std.mem.take(mut text) } }
+            if document(s, uri) is .Some(d) { await_check(mut s, checked_for(d)) }
+        }
+        "textDocument/didClose" => {
+            let .Some(d) = document(s, uri) else { return }
+            s.documents.retain { d => d.uri != uri }
+            await_check(mut s, checked_for(d))
+        }
+        // A file that a view names may have come or gone.
+        "textDocument/didSave" | "workspace/didChangeWatchedFiles" => {
+            let all = s.documents.map { d => checked_for(d) }
+            for what in all { await_check(mut s, what) }
+        }
+        _ => {}
+    }
+}
+priv fn await_check(mut s: Server, what: str) { if !s.waiting.contains(what) { s.waiting.push(what.clone()) } }
+priv fn checked_for(d: Document) -> str { d.app.clone() ?? d.path.clone() }
+priv fn document(s: Server, uri: str) -> Option<Document> {
+    for d in s.documents { if d.uri == uri { return .Some(Document { uri: d.uri.clone(), path: d.path.clone(), text: d.text.clone(), app: d.app.clone() }) } }
+    .None
+}
+
+/// `/a b/c.clot` for `file:///a%20b/c.clot`. A file that was never saved has no path, and keeps its address.
+priv fn path_of(uri: str) -> str {
+    if !uri.starts_with("file://") { return uri.clone() }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, uri["file://".len()..uri.len()].clone())
+    path
+}
+priv fn uri_of(s: Server, path: str) -> str {
+    for d in s.documents { if d.path == path { return d.uri.clone() } }
+    let uri = "file://"
+    for c in std.bytes.of_str(path) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' { uri.push_byte(c) }
+        else { uri.push("%${hex([c])}") }
+    }
+    uri
+}
+/// The folder of the app that the file at `path` is a view of.
+priv fn app_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? return .None
+    while dir.len() > 1 {
+        let up = std.path.parent(dir) ?? return .None
+        if dir.ends_with("/src") && is_there(std.path.join(up, "package.blood")) { return .Some(up) }
+        dir = up
+    }
+    .None
+}
+
+/// The files that belong together with one at `path`, with what is in the editor in the place of what is saved,
+/// and that one's number among them.
+priv fn together(s: Server, what: str) -> Vec<clotc.Source> needs { std.sys.Fs } {
+    let views = std.path.join(what, "src")
+    let paths: Vec<str> = []
+    for d in s.documents {
+        if d.app.is_none() && d.path == what { return [clotc.Source { path: d.path.clone(), text: d.text.clone() }] }
+        if d.app is .Some(app) && app == what { paths.push(d.path[views.len() + 1..d.path.len()].clone()) }
+    }
+    let saved: Vec<str> = []
+    find(views, "", mut saved) ?? ()
+    for path in saved { if !paths.contains(path) { paths.push(path.clone()) } }
+    paths.sort()
+    let files: Vec<clotc.Source> = []
+    for path in paths {
+        let full = std.path.join(views, path)
+        let own: Option<str> = for d in s.documents { if d.path == full { break .Some(d.text.clone()) } } else { .None }
+        let text = own ?? (try std.sys.Fs.read_text(full)).ok() ?? continue
+        files.push(clotc.Source { path: path.clone(), text })
+    }
+    files
+}
+/// The path of a view that was checked for `what`.
+priv fn full_path(what: str, path: str) -> str { if path == what { path.clone() } else { std.path.join(std.path.join(what, "src"), path) } }
+
+/// Something to underline.
+priv struct Remark { priv path: str, priv text: str, priv problem: clotc.Problem, priv severity: u64 }
+
+/// Checks an app, or a file without one, and tells the editor what is wrong now.
+priv fn check_again(mut s: Server, what: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let used = for d in s.documents { if checked_for(d) == what { break true } } else { false }
+    let remarks = if used { remarks_on(mut s, what) } else { [] }
+    let paths: Vec<str> = []
+    for r in remarks { if !paths.contains(r.path) { paths.push(r.path.clone()) } }
+    // A file that is right again has its old mistakes taken away.
+    let before = s.shown.filter { x => x.0 == what && !paths.contains(x.1) }
+    s.shown.retain { x => x.0 != what }
+    for path in paths { s.shown.push((what.clone(), path.clone())) }
+    for (_, path) in before { paths.push(path.clone()) }
+    for path in paths {
+        let all: Vec<str> = []
+        for r in remarks {
+            if r.path != path { continue }
+            let (from, to) = clotc.extent(clotc.Source { path: path.clone(), text: r.text.clone() }, r.problem)
+            all.push("{\"range\":${range(r.text, from, to)},\"severity\":${r.severity},\"source\":\"clot\",\"message\":${json(r.problem.message)}}")
+        }
+        send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":${json(uri_of(s, path))},\"diagnostics\":[${std.text.join(all, ",")}]}}")
+    }
+}
+
+priv fn remarks_on(mut s: Server, what: str) -> Vec<Remark> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let files = together(s, what)
+    // A file by itself can't be compiled, as the components it uses are elsewhere. How it's written can be checked.
+    if files.len() == 1 && files[0].path == what {
+        return match clotc.format(files[0], all_macros()) { .Ok(_) => [], .Err(p) => [Remark { path: what.clone(), text: files[0].text.clone(), problem: p.clone(), severity: 1 }] }
+    }
+    let extras = at_hand(mut s, what, files)
+    let all: Vec<Remark> = []
+    match clotc.compile_checked(files, extras) {
+        .Err(problems) => for p in problems { for f in files { if f.path == p.path { all.push(Remark { path: full_path(what, p.path), text: f.text.clone(), problem: p.clone(), severity: 1 }) } } }
+        // What `clot l10n check` says. It doesn't stop a build.
+        .Ok(made) => for t in made.translations { for f in t.found {
+            let path = std.path.join(what, f.at.path)
+            let own: Option<str> = for v in files { if full_path(what, v.path) == path { break .Some(v.text.clone()) } } else { .None }
+            let text = own ?? text_at(path)
+            all.push(Remark { path, text, problem: clotc.Problem { path: f.at.path.clone(), line: f.at.line, column: f.at.column, message: f.message.clone() }, severity: if f.serious { 2 } else { 3 } })
+        } }
+    }
+    all
+}
+
+/// What [[gather]] brings, as far as that is on this computer. What a build still has to download or make isn't a
+/// mistake, so something empty takes its place.
+priv fn at_hand(mut s: Server, folder: str, files: Vec<clotc.Source>) -> clotc.Extras needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let w = clotc.wanted(files)
+    let (families, missing) = families_for(w.families)
+    if !families.is_empty() { w = clotc.wanted(files, families) }
+    let extras = clotc.Extras { families, missing }
+    for ask in w.assets {
+        let address = ask.path.starts_with("http://") || ask.path.starts_with("https://")
+        if !address {
+            let wrong = try { let _ = whole_path(folder, ask.path)?; "" } catch { Trouble { message } => message, std.sys.IoError { .. } => unread(ask.path) }
+            if !wrong.is_empty() { extras.missing.push((ask.key(), wrong)); continue }
+        }
+        extras.assets.push(clotc.Asset { key: ask.key(), name: "file", content_type: "", data: [] })
+    }
+    for path in w.inside {
+        try { extras.inside.push((path.clone(), file_at(folder, path)?)) } catch {
+            Trouble { message } => extras.missing.push((clotc.inside_key(path), message))
+            std.sys.IoError { .. } => extras.missing.push((clotc.inside_key(path), unread(path)))
+        }
+    }
+    for path in w.messages { extras.messages.push(messages_for(folder, path) ?? clotc.Messages { path: path.clone(), files: [] }) }
+    if w.stylesheet { extras.assets.push(clotc.Asset { key: clotc.AssetAsk { path: clotc.STYLES.clone() }.key(), name: "file", content_type: "", data: [] }) }
+    if w.icons.is_empty() && w.sets.is_empty() { return extras }
+    let saved = std.json.Value.parse(text_at(std.path.join(folder, "icons.json"))) ?? std.json.Value.from_u64(0)
+    let all = Icons { folder: folder.clone(), saved, sets: std.mem.take(mut s.sets) }
+    for name in w.icons {
+        let set = name[0..name.find(":") ?? name.len()].clone()
+        if all.saved.get_view(name).is_none() && !has_set(all, set) { all.found.push(unseen(name)); continue }
+        try { find_icon(mut all, name)? } catch { Trouble { message } => all.missing.push((clotc.icon_key(name), message)), std.sys.IoError { .. } | std.Malformed { .. } => all.missing.push((clotc.icon_key(name), unread(name))) }
+    }
+    for (set, constants) in w.sets {
+        let there = has_set(all, set)
+        for c in constants {
+            let saved = names_in(all.saved).any { key => key.starts_with("$set:") && clotc.icon_constant(key[set.len() + 1..key.len()].clone()) == c }
+            if !saved && !there { all.found.push(unseen("$set:${std.text.ascii_lower_str(c).replace("_", "-")}")); continue }
+            try { find_constant(mut all, set, c)? } catch { Trouble { message } => all.missing.push((clotc.icon_key("$set $c"), message)), std.sys.IoError { .. } | std.Malformed { .. } => all.missing.push((clotc.icon_key("$set $c"), unread(set))) }
+        }
+    }
+    extras.icons = std.mem.take(mut all.found)
+    extras.missing.append_cloned(all.missing)
+    s.sets = std.mem.take(mut all.sets)
+    extras
+}
+/// Is this icon set on this computer? If not, looking for an icon in it would download it.
+priv fn has_set(all: Icons, set: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for x in all.sets { if x.0 == set { return true } }
+    // A name that no set can have is reported without looking for one.
+    if !clotc.is_set_name(set) || is_there(std.path.join(all.folder, "icons/$set.json")) { return true }
+    is_there(std.path.join(cache() ?? return false, "icons/$set.json"))
+}
+priv fn unread(what: str) -> str { "I can't read `$what`" }
+priv fn unseen(name: str) -> clotc.IconData { clotc.IconData { name: name.clone(), view_box: "0 0 1 1", body: "" } }
+
+/// Where a request is about: the file, those it belongs with, and the offset.
+priv struct Asked { priv document: Document, priv files: Vec<clotc.Source>, priv file: u64, priv offset: u64 }
+priv fn asked_about(s: Server, p: std.json.Value) -> Option<Asked> needs { std.sys.Fs } {
+    let d = document(s, textual(p, ["textDocument", "uri"])) ?? return .None
+    let what = checked_for(d)
+    let files = together(s, what)
+    let offset = offset_at(d.text, number(p, ["position", "line"]), number(p, ["position", "character"]))
+    for i in 0..files.len() { if full_path(what, files[i].path) == d.path { return .Some(Asked { document: d, files, file: i, offset }) } }
+    .None
+}
+
+priv fn suggestions(s: Server, p: std.json.Value) -> str needs { std.sys.Fs } {
+    let a = asked_about(s, p) ?? return "null"
+    let text = a.document.text.clone()
+    let found = clotc.suggest(clotc.index(a.files), a.files[a.file], a.offset)
+    // Between words a list would only be in the way: a typed character brings it up where it can only mean one thing.
+    let typed = textual(p, ["context", "triggerCharacter"])
+    if !typed.is_empty() && (found.wants == .Code || (found.wants == .Node && typed != ".")) { return "[]" }
+    let place = range(text, found.from, a.offset)
+    // In a tag and in a call, what is likeliest comes first. Elsewhere there's no such order, so there it's by name.
+    let ordered = found.wants == .Attr || found.wants == .EndTag || found.wants == .Arg
+    let count: u64 = 1000
+    let items = found.items.map { i =>
+        count += 1
+        let (kind, group): (u64, str) = match i.sort {
+            .Parameter => (5, "1"), .Component | .Shard | .Page | .Layout => (7, if i.detail == "clot" { "3" } else { "2" }), .Keyword => (14, "4"), .Tag => (10, "5"), .Attribute => (12, "5"), .Event => (23, "6")
+            .Mark => (14, "5"), .Function | .Procedure | .Route => (3, "5"), .Struct => (22, "5"), .Enum => (13, "5"), .Layer | .Service | .Trait => (8, "5"), .Constant => (21, "5"), .Macro => (15, "7"), .Word => (1, "8")
+        }
+        let written = if s.snippets { "\"insertTextFormat\":2,\"textEdit\":{\"range\":$place,\"newText\":${json(i.snippet)}}" } else { "\"textEdit\":{\"range\":$place,\"newText\":${json(i.label)}}" }
+        let about = if i.about.is_empty() { "" } else { ",\"documentation\":{\"kind\":\"markdown\",\"value\":${json(i.about)}}" }
+        "{\"label\":${json(i.label)},\"kind\":$kind,\"detail\":${json(i.detail)},\"sortText\":${json(if ordered { "$count" } else { "$group${i.label}" })},$written$about}"
+    }
+    "[${std.text.join(items, ",")}]"
+}
+priv fn hover(s: Server, p: std.json.Value) -> str needs { std.sys.Fs } {
+    let a = asked_about(s, p) ?? return "null"
+    let e = clotc.explain(clotc.index(a.files), a.files[a.file], a.offset) ?? return "null"
+    "{\"contents\":{\"kind\":\"markdown\",\"value\":${json(e.text)}},\"range\":${range(a.document.text, e.from, e.to)}}"
+}
+priv fn declared_at(s: Server, p: std.json.Value) -> str needs { std.sys.Fs } {
+    let a = asked_about(s, p) ?? return "null"
+    let d = clotc.definition(clotc.index(a.files), a.files[a.file], a.offset) ?? return "null"
+    for f in a.files { if f.path == d.path { return "{\"uri\":${json(uri_of(s, full_path(checked_for(a.document), d.path)))},\"range\":${range(f.text, d.from, d.to)}}" } }
+    "null"
+}
+priv fn symbols(s: Server, p: std.json.Value) -> str {
+    let d = document(s, textual(p, ["textDocument", "uri"])) ?? return "null"
+    let all = clotc.outline(clotc.Source { path: d.path.clone(), text: d.text.clone() }).map { x =>
+        let kind: u64 = match x.sort { .Component | .Shard | .Page | .Layout => 5, .Struct => 23, .Enum => 10, .Layer | .Service | .Trait => 11, .Constant => 14, _ => 12 }
+        "{\"name\":${json(x.name)},\"detail\":${json(if x.head.starts_with("#[") { x.head.lines()[0].clone() } else { "" })},\"kind\":$kind,\"range\":${range(d.text, x.from, x.to)},\"selectionRange\":${range(d.text, x.name_from, x.name_from + x.name.len())}}"
+    }
+    "[${std.text.join(all, ",")}]"
+}
+/// The file as `clot fmt` lays it out. A file with a mistake stays as it is: the mistake is shown already.
+priv fn laid_out(s: Server, p: std.json.Value) -> str {
+    let d = document(s, textual(p, ["textDocument", "uri"])) ?? return "null"
+    match clotc.format(clotc.Source { path: d.path.clone(), text: d.text.clone() }, all_macros()) {
+        .Err(_) => "null"
+        .Ok(new) => if new == d.text { "[]" } else { "[{\"range\":${range(d.text, 0, d.text.len())},\"newText\":${json(new)}}]" }
+    }
+}
+
+// The protocol counts lines from 0, and characters in units of UTF-16: one for most, two for those that take four
+// bytes in UTF-8.
+priv fn units(c: u8) -> u64 { if c >= 240 { 2 } else if c >= 128 && c < 192 { 0 } else { 1 } }
+priv fn offset_at(text: str, line: u64, character: u64) -> u64 {
+    let b: [u8] = text
+    let i: u64 = 0
+    for _ in 0..line {
+        while i < b.len() && b[i] != '\n' { i += 1 }
+        if i >= b.len() { return i }
+        i += 1
+    }
+    let left = character
+    while i < b.len() && b[i] != '\n' && left > 0 {
+        left -= std.num.min(units(b[i]), left)
+        i += 1
+        while i < b.len() && b[i] >= 128 && b[i] < 192 { i += 1 }
+    }
+    i
+}
+priv fn position(text: str, offset: u64) -> str {
+    let b: [u8] = text
+    let (line, character) = (0u64, 0u64)
+    for c in b[0..std.num.min(offset, b.len())] { if c == '\n' { line += 1; character = 0 } else { character += units(c) } }
+    "{\"line\":$line,\"character\":$character}"
+}
+priv fn range(text: str, from: u64, to: u64) -> str { "{\"start\":${position(text, from)},\"end\":${position(text, to)}}" }

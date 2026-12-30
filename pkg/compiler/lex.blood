@@ -132,6 +132,8 @@ priv fn closer(open: u8) -> u8 { if open == '(' { ')' } else if open == '[' { ']
 
 /// Skips a bracketed group: `i` is at `(`, `[` or `{`, and the result is after its closer.
 priv fn skip_group(b: [u8], i: u64) -> u64 fails { Bad } {
+    // A file can end where a bracket belongs, as in `module_router!`.
+    if i >= b.len() { fail Bad { at: b.len(), message: "the file ends here, where I expected a bracket" } }
     let open: Vec<u64> = [i]
     let k = i + 1
     while k < b.len() {
@@ -312,6 +314,7 @@ priv fn literal(b: [u8], i: u64) -> (str, u64) fails { Bad } {
         let (f, t, end) = raw_string(b, i)?
         return (text_of(b, f, t), end)
     }
+    if i >= b.len() { fail Bad { at: b.len(), message: "the file ends here, where I expected a text in quotes" } }
     let quote = b[i]
     let out = std.bytes.Bytes.new()
     let k = i + 1

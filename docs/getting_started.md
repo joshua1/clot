@@ -12,6 +12,8 @@ You need [Blood](https://blood-lang.org) 0.0.23. clot isn't published yet, so bu
 
 This makes `bin/clot`. Put that folder on your `PATH`, so you can run `clot` anywhere.
 
+For colours, suggestions and mistakes while you type, [set up your editor](editors.md).
+
 ## Create an app
 
 ```sh

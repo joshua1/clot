@@ -23,6 +23,8 @@ A file with a mistake in it is left alone. The mistake is reported, and the comm
 
 ## In an editor
 
+In VS Code, [the extension](../editors.md) does this with Format Document. In another editor, use its [language server](../editors.md#another-editor), or this command.
+
 `--stdin` reads a file from its input and writes the result to its output:
 
 ```sh

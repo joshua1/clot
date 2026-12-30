@@ -485,6 +485,7 @@ You chose this order: phase 6 first, then live parts that need no thread while n
   - `clot dev`: builds, runs and starts again, while open pages update in place and the old app serves until the new one is ready
   - `clot new`, with questions or flags
   - `clot fmt`, by the rules of `topcoat fmt`
+  - `clot lsp`, a language server for `.clot` files, and an extension for VS Code in [editors/vscode](editors/vscode). It doesn't know Blood's types
 - **Examples:** [asset](examples/asset), [font](examples/font), [icon](examples/icon) and [tailwind](examples/tailwind) are Topcoat's.
 
 | Check | Result |
@@ -497,6 +498,8 @@ You chose this order: phase 6 first, then live parts that need no thread while n
 | The questions of `clot new` in a terminal, also with Ctrl-C and Ctrl-D halfway | The terminal is as it was, and no half-made app is left |
 | `clot fmt` against `topcoat fmt` on two files with every kind of macro | The same, apart from the differences in section 3 |
 | `clot fmt` on 30 apps, the UI components among them | Each compiles to the same code as before, and a second run changes nothing |
+| `clot lsp` on 32 apps: 150,000 questions, at places all over their files, while they are edited | No crash, and no mistake shown where there is none. An answer usually takes 1 to 3 ms |
+| The extension in VS Code: suggestions accepted from the keyboard, hover, Go to Definition, a mistake made and mended, formatting, and a `clot` that is missing or too old | Each does what it should |
 
 The last check found a bug, now fixed: Tailwind also read what clot had generated, so building an app twice gave two different stylesheets.
 

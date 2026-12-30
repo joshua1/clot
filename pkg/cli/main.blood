@@ -8,6 +8,7 @@ const USAGE: str = """
       clot build                compile src/*.clot, and what they use, into gen
       clot check                report mistakes without writing anything
       clot fmt [FILE...]        lay out view! and the other macros, in all .clot files or these
+      clot lsp                  answer an editor: mistakes, suggestions and where things are
       clot asset list           the files the app serves, and where they come from
       clot asset bundle         write those files to a folder, for a CDN
       clot asset clean          throw away that folder and downloaded files
@@ -57,6 +58,7 @@ pub fn Told.value(t: Told, name: str) -> Option<str> {
 /// The options of each command. One that ends in `=` has a value.
 priv const OPTIONS: Vec<(str, str)> = [
     ("dev", "--in= --release"), ("build", "--in= --asset-host="), ("check", "--in="), ("asset", "--in= --asset-host= --out="), ("l10n", "--in="), ("add", "--in= --force"), ("ui", "--in= --force"), ("fmt", "--in= --check --stdin --macros=")
+    ("lsp", "--stdio")
     ("new", "--name= --no-git --no-interactive --recommended --minimal --routing= --database= --interaction= --ui --no-ui --tailwind --no-tailwind --icons= --font= --font-family= --example --no-example")
 ]
 /// Reads the command line. An option can stand anywhere, as `--in FOLDER` or `--in=FOLDER`.
@@ -113,6 +115,7 @@ priv fn run(t: Told) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.s
     if command == "new" { return new_app(t)? }
     if command == "dev" { return dev(folder, t.has("--release"))? }
     if command == "build" || command == "check" { return build(folder, command == "build", t.value("--asset-host"))? }
+    if command == "lsp" { return serve() }
     if command == "fmt" { return fmt(folder, t.words.slice(1, t.words.len()), t)? }
     if command == "asset" && what == "list" { return list_assets(folder, t.value("--asset-host"))? }
     if command == "asset" && what == "bundle" { return bundle_assets(folder, t.value("--asset-host"), t.value("--out"))? }

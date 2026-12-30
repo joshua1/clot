@@ -1,0 +1,107 @@
+namespace clotc
+
+// The names of HTML and of clot's own words, for the suggestions of an editor. The compiler takes any element and
+// attribute, so a name that is missing here is only one that isn't suggested.
+
+priv const ELEMENTS: str = "a abbr address article aside audio b base bdi bdo blockquote body br button canvas caption cite code col colgroup data datalist dd del details dfn dialog div dl dt em embed fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe img input ins kbd label legend li link main map mark menu meta meter nav noscript object ol optgroup option output p picture pre progress q rp rt ruby s samp script search section select slot small source span strong style sub summary sup svg table tbody td template textarea tfoot th thead time title tr track u ul var video wbr"
+
+/// What every element can have.
+priv const EVERYWHERE: str = "id class style title lang dir hidden tabindex role draggable contenteditable spellcheck autofocus inert popover slot translate enterkeyhint inputmode accesskey aria-label aria-labelledby aria-describedby aria-hidden aria-expanded aria-controls aria-current aria-live aria-disabled aria-selected aria-checked aria-pressed aria-haspopup aria-modal aria-invalid aria-busy"
+
+/// What some elements have besides.
+priv const OWN: [(str, str); 33] = [
+    ("a", "href target rel download hreflang type ping referrerpolicy")
+    ("audio", "src controls autoplay loop muted preload crossorigin")
+    ("base", "href target")
+    ("blockquote", "cite")
+    ("button", "type name value disabled form formaction formmethod formenctype formnovalidate formtarget popovertarget popovertargetaction")
+    ("canvas", "width height")
+    ("col", "span")
+    ("colgroup", "span")
+    ("details", "open name")
+    ("dialog", "open")
+    ("fieldset", "disabled form name")
+    ("form", "action method enctype target novalidate autocomplete name rel")
+    ("iframe", "src srcdoc name width height loading allow allowfullscreen sandbox referrerpolicy")
+    ("img", "src alt width height srcset sizes loading decoding fetchpriority crossorigin referrerpolicy usemap ismap")
+    ("input", "type name value placeholder required disabled readonly checked min max step minlength maxlength pattern autocomplete multiple accept list size form capture src alt")
+    ("label", "for")
+    ("li", "value")
+    ("link", "rel href type as media sizes crossorigin integrity fetchpriority hreflang disabled")
+    ("meta", "name content charset property http-equiv media")
+    ("meter", "value min max low high optimum")
+    ("ol", "start reversed type")
+    ("optgroup", "label disabled")
+    ("option", "value selected disabled label")
+    ("output", "for name form")
+    ("progress", "value max")
+    ("script", "src type async defer crossorigin integrity nomodule fetchpriority")
+    ("select", "name required disabled multiple size form autocomplete")
+    ("source", "src srcset type media sizes width height")
+    ("td", "colspan rowspan headers")
+    ("textarea", "name placeholder rows cols required disabled readonly minlength maxlength wrap autocomplete form")
+    ("th", "colspan rowspan headers scope abbr")
+    ("time", "datetime")
+    ("video", "src controls autoplay loop muted playsinline poster width height preload crossorigin")
+]
+
+/// Those that are there or not, without a value.
+priv const SWITCHES: str = "hidden autofocus inert disabled required readonly checked multiple selected open async defer nomodule novalidate formnovalidate controls autoplay loop muted playsinline allowfullscreen reversed ismap"
+
+priv const EVENTS: str = "click dblclick input change submit reset focus blur focusin focusout keydown keyup pointerdown pointerup pointermove pointerenter pointerleave mousedown mouseup mousemove mouseenter mouseleave wheel scroll toggle load error dragstart dragend dragover drop copy paste"
+/// The events whose handler usually asks what happened.
+priv const ASKING: str = "input change submit keydown keyup"
+
+/// What `:attribute=$(...)` often keeps up to date.
+priv const BOUND: str = "value checked disabled class hidden open selected href src style title aria-expanded aria-pressed aria-selected aria-hidden aria-busy"
+
+/// Clot's macros: the name, what an editor writes, and what it's for.
+priv const MACROS: [(str, str, str); 24] = [
+    ("view!", "view! {\n\t$$0\n}", "HTML, with Blood where something changes.")
+    ("live!", "live! {\n\temit! { $$1 }\n\t$$0\n}", "A part of a page that goes on changing. Each `emit! { }` in it takes the place of the one before.")
+    ("emit!", "emit! { $$0 }", "Shows something in the page, from a `live! { }`.")
+    ("attributes!", "attributes! { $$0 }", "A set of attributes as a value. `(attrs)` in a tag puts them there.")
+    ("class!", "class!($$0)", "Joins classes: `class!(\"base\", \"on\" if active else \"off\")`.")
+    ("expr!", "expr!($$0)", "A runtime expression as a value of type `Expr<T>`.")
+    ("raw!", "raw!(\"$$1\", $$0)", "JavaScript in a `$$(...)`, with the Blood that computes the same value on the server.")
+    ("href!", "href!($$0)", "The address of a page: `href!(app.posts.show, id: 1)`. It's checked when you build.")
+    ("asset!", "asset!(\"$$0\")", "Builds a file into the program and gives its address. `./` starts at this file.")
+    ("include_str!", "include_str!(\"$$0\")", "The text of a file, built into the program.")
+    ("include_bytes!", "include_bytes!(\"$$0\")", "The bytes of a file, built into the program.")
+    ("stylesheet!", "stylesheet!()", "The address of the stylesheet that Tailwind CSS makes for the app.")
+    ("iconify_icon!", "iconify_icon!(\"$$0\")", "One icon by its Iconify name, such as `lucide:check`.")
+    ("iconify.include!", "iconify.include!(\"$$0\")", "An icon set as constants: `feather.TRASH_2` after `iconify.include!(\"feather\")`.")
+    ("fontsource_font!", "fontsource_font!($$0)", "A font from Fontsource: `fontsource_font!(INTER, weight: [400, 700], host: Asset)`.")
+    ("font_face!", "font_face! { $$0 }", "One `@font-face` of a font, written by hand.")
+    ("messages!", "messages!(\"./l10n/{locale}.ftl\")", "The app's translations, from Fluent files.")
+    ("t!", "t!($$0)", "A translated text: `t!(greeting, name: \"Ada\")`.")
+    ("locale!", "locale!(\"$$0\")", "A language, checked when you build.")
+    ("not_found!", "not_found!($$0)", "Gives every unknown address a page inside your layouts.")
+    ("module_router!", "module_router!()", "Gives files their addresses from where they are. The file with it is `/`.")
+    ("module_param!", "module_param!($$0)", "Makes this file's part of the address a parameter: `module_param!(post_id)`.")
+    ("segment!", "segment!(rename: \"$$0\")", "Changes this file's part of the address.")
+    ("font!", "font! { $$0 }", "A font, written by hand from its faces.")
+]
+
+/// What an attribute can stand on.
+@derive(Copy, Eq)
+priv enum On { Item, Parameter, Variant, Loop }
+
+/// Clot's attributes: the name, what it stands on, what an editor writes, and what it's for.
+priv const MARKS: [(str, On, str, str); 15] = [
+    ("page", .Item, "page(\"$$1\")", "A page, at an address such as `/posts/{id}`. With `module_router!()`, `#[page]` takes the address from the file.")
+    ("layout", .Item, "layout", "Goes around the pages below its address, which it shows with `(slot)`.")
+    ("component", .Item, "component", "A piece of a page. Views call it with the name of each argument: `card(title: \"Hi\")`.")
+    ("shard", .Item, "shard", "A component that is rendered again on the server when its arguments change in the browser. Its address is public, so check in it who is asking.")
+    ("procedure", .Item, "procedure", "A function on the server that a page can call from `$$(...)`. Its address is public, so check in it who is asking.")
+    ("route", .Item, "route($${1|GET,POST,PUT,PATCH,DELETE|} \"$$2\")", "Answers requests with something other than a page: `#[route(POST \"/a\")]`.")
+    ("layer", .Item, "layer", "Goes around pages, routes, shards and procedures, and calls `next.run(req)?`.")
+    ("record", .Item, "record", "Makes a struct usable in `$$(...)`. All its fields go to the browser.")
+    ("query_params", .Item, "query_params", "A struct that a page or route reads from the query of its address.")
+    ("memoize", .Item, "memoize", "Keeps the function's result for the rest of the request. It needs `Memo`.")
+    ("rpc", .Item, "rpc", "Opens a layer's blood-rpc procedures at `/rpc`, and lets pages call them.")
+    ("default", .Parameter, "default", "Makes an argument optional. `#[default(80)]` says what it is then.")
+    ("path_param", .Parameter, "path_param(error = $${1:not_found})", "What a page answers when this part of the address is wrong.")
+    ("default", .Variant, "default", "The variant an argument gets when a call leaves it out.")
+    ("key", .Loop, "key($$1)", "What tells the turns of the `for` below it apart. It's needed when something in the loop keeps state.")
+]

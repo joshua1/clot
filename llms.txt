@@ -42,7 +42,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 
 `provide` lists every service the app uses, `APP.clotapp.Live` last. A page's `needs { ... }` that nobody provides is a compile error. There is nothing to register: pages, routes, shards, procedures, assets and fonts are found when clot compiles. In a `.clot` file, clot's names (`Request`, `Json`, `not_found`, `signal`, `Url`, `StatusCode` ...) need no prefix and can't be redefined; in `.blood` files they are `clotweb.Json` and so on.
 
-Format macros with `clot fmt` (`--check`, `--stdin`): it leaves the Blood around them alone.
+Format macros with `clot fmt` (`--check`, `--stdin`): it leaves the Blood around them alone. `clot lsp` is a language server for `.clot` files, and `editors/vscode` an extension that uses it: see [editors](docs/editors.md).
 
 ## Blood, for those who know Rust
 

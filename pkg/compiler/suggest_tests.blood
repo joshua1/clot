@@ -1,0 +1,169 @@
+namespace clotc
+
+priv const CARDS: str = """
+    namespace shop.ui
+
+    /// A box with a title.
+    #[component]
+    pub fn card(title: str, #[default] tone: Tone, child: Child) -> View { view! { <div>(child)</div> } }
+
+    #[component]
+    fn badge(label: str) -> View { view! { (label) } }
+
+    #[shard]
+    fn results(query: str) -> View { view! { (query) } }
+
+    #[page("/")]
+    fn home() -> View { view! { x } }
+
+    pub fn total(xs: Vec<u64>) -> u64 { 0 }
+    """
+
+/// The file `text` with its `^` taken out, and where that was.
+priv fn marked(text: str) -> (Source, u64) {
+    let i = text.find("^") ?? 0
+    (Source { path: "page.clot", text: "${text[0..i]}${text[i + 1..text.len()]}" }, i)
+}
+priv fn page(body: str) -> str { "namespace shop\n\n#[page(\"/a\")]\nfn a() -> View {\n    let n = signal(0)\n    view! {\n        $body\n    }\n}\n" }
+priv fn suggested(text: str) -> (Suggestions, Source) {
+    let (file, i) = marked(text)
+    (suggest(index([Source { path: "ui.clot", text: CARDS.clone() }, Source { path: file.path.clone(), text: file.text.clone() }]), file, i), file)
+}
+priv fn labels(text: str) -> Vec<str> { suggested(text).0.items.map { s => s.label.clone() } }
+priv fn snippet(text: str, label: str) -> str {
+    for s in suggested(text).0.items { if s.label == label { return s.snippet.clone() } }
+    "no $label"
+}
+
+test "a file's declarations are read, also around one that isn't finished" {
+    let all = outline(Source { path: "ui.clot", text: CARDS.clone() })
+    assert all.map({ s => s.full.clone() }) == ["shop.ui.card", "shop.ui.badge", "shop.ui.results", "shop.ui.home", "shop.ui.total"]
+    assert all.map({ s => s.sort }) == [.Component, .Component, .Shard, .Page, .Function]
+    assert all[0].about == "A box with a title." && all[0].params.len() == 3
+    assert all[0].head == "#[component]\npub fn card(title: str, #[default] tone: Tone, child: Child) -> View"
+    let text: str = CARDS.clone()
+    assert text[all[0].name_from..all[0].name_from + 4] == "card" && text[all[0].from..all[0].from + 3] == "///"
+    let broken = outline(Source { path: "a.clot", text: "namespace a\n#[component]\nfn one(x: str) -> View { view! { <p>(x \n\n#[component]\nfn two() -> View { view! { x } }\nstruct Three { a: str }\nconst FOUR: u64 = 4\npub layer Five: Six needs { Db } { fn x() { } }\n" })
+    assert broken.map({ s => s.name.clone() }) == ["one", "two", "Three", "FOUR", "Five"]
+    assert broken[0].params.len() == 1 && broken[4].head == "pub layer Five: Six needs { Db }"
+}
+test "between elements there are components, by the shortest name that means them" {
+    let all = labels(page("<p>Hi</p>\n        ^"))
+    assert all.contains("card") && all.contains("results") && all.contains("for") && all.contains("runtime.script") && !all.contains("home")
+    assert snippet(page("ca^"), "card") == "card(\n\ttitle: \"$$1\",\n\t$$0\n)"
+    assert snippet(page("ba^"), "badge") == "badge(label: \"$$1\")$$0"
+    assert snippet(page("ba^(label: x)"), "badge") == "badge"
+    assert suggested(page("ca^")).0.from == suggested(page("^ca")).0.from
+    // Bare text isn't a place for one.
+    assert labels(page("Hello ca^")).is_empty()
+}
+test "a name that two components have is written with its namespace" {
+    let one = "\n#[component]\nfn row() -> View { view! { x } }\n"
+    let ix = index([Source { path: "a.clot", text: "namespace app.a\n$one" }, Source { path: "b.clot", text: "namespace app.b\n$one" }])
+    let here = Source { path: "c.clot", text: "namespace app.c\n#[page(\"/\")]\nfn c() -> View { view! { \n } }" }
+    let found = suggest(ix, here, here.text.len() - 4).items.map { s => s.label.clone() }
+    assert found.contains("a.row") && found.contains("b.row") && !found.contains("row")
+}
+test "in a call there are the arguments that aren't given yet, and then content" {
+    let all = labels(page("card(title: \"x\", ^)"))
+    assert all.contains("tone:") && !all.contains("title:") && all.contains("badge")
+    assert labels(page("badge(^")) == ["label:"]
+    assert labels(page("badge(la^)")) == ["label:"]
+    assert snippet(page("results(^)"), "query:") == "query: \"$$1\""
+    // The value is Blood.
+    assert labels(page("badge(label: ^)")).contains("class!")
+    assert labels(page("card(title: \"x\", <b>y</b> ^)")).contains("badge")
+}
+test "in a tag there are attributes and events, and after `<` elements" {
+    let input = labels(page("<input type=\"text\" ^>"))
+    assert input.contains("placeholder") && !input.contains("type") && input.contains("@input") && input.contains(":value") && !input.contains("href")
+    assert snippet(page("<input ^>"), "disabled") == "disabled" && snippet(page("<a ^>"), "href") == "href=\"$$1\""
+    assert snippet(page("<button @cl^>"), "@click") == "@click=\\$$(|_e| $$1)"
+    assert snippet(page("<input @in^>"), "@input") == "@input=\\$$(|e: Event| $$1)"
+    assert labels(page("<a if x { ^ }>")).contains("href")
+    assert snippet(page("<se^"), "section") == "section$$1>$$0</section>" && snippet(page("<^"), "br") == "br"
+    assert snippet(page("<se^ id=\"x\"></section>"), "section") == "section"
+    assert labels(page("<div><p>x</^")) == ["p", "div"] && snippet(page("<div></^>"), "div") == "div"
+    // Not in a value, a text or a comment.
+    for quiet in ["<a href=\"^\">", "<a href=^", "\"some ^ text\"", "// not ^ here", "<!-- nor ^ -->", "<style>p { ^ }</style>"] { assert labels(page(quiet)).is_empty() }
+}
+test "in code there are macros, what the app declares and the words of the file" {
+    let all = labels(page("(^)"))
+    assert all.contains("asset!") && all.contains("shop.ui.total") && all.contains("signal")
+    let member = labels(page("(n.^)"))
+    assert !member.contains("asset!") && member.contains("signal")
+    assert labels(page("if n^")).contains("asset!") && labels(page("<p>$$(^)</p>")).contains("signal")
+}
+test "after `#[` there is what fits what it stands on" {
+    assert labels("namespace a\n\n#[^]\nfn x() {}\n").contains("component") && !labels("namespace a\n\n#[^]\n").contains("key")
+    assert labels("namespace a\n\n#[component]\nfn x(#[^] a: str) {}\n").contains("path_param")
+    assert labels(page("#[^]\n        for x in xs { }")) == ["key"]
+}
+test "a component, an argument and a macro are explained, and found where they're declared" {
+    let ui = Source { path: "ui.clot", text: CARDS.clone() }
+    for (body, start, target) in [
+        ("ca^rd(title: \"x\", y)", "```clot\n#[component]\npub fn card(", "card"), ("card(ti^tle: \"x\", y)", "```clot\ntitle: str", "title"), ("card(title: \"x\", to^ne: .A, y)", "```clot\ntone: Tone", "tone")
+        ("(ui.to^tal([]))", "```clot\npub fn total(", "total"), ("runtime.scr^ipt()", "```clot\nfn runtime.script(", ""), ("(cla^ss!(\"x\"))", "```clot\nclass!", "")
+    ] {
+        let (file, i) = marked(page(body))
+        let ix = index([Source { path: ui.path.clone(), text: ui.text.clone() }, Source { path: file.path.clone(), text: file.text.clone() }])
+        let .Some(e) = explain(ix, file, i) else { assert false; return }
+        assert e.text.starts_with(start) && e.from <= i && i <= e.to
+        match definition(ix, file, i) {
+            .Some(d) => assert d.path == "ui.clot" && ui.text[d.from..d.to] == target
+            .None => assert target.is_empty()
+        }
+    }
+    let (file, i) = marked(page("Just a wo^rd"))
+    assert explain(index([Source { path: file.path.clone(), text: file.text.clone() }]), file, i).is_none()
+}
+test "a mistake is underlined up to the end of its word" {
+    let file = Source { path: "a.clot", text: "namespace a\n  <button>é" }
+    for (line, column, length) in [(2u64, 3u64, 7u64), (1, 1, 9), (2, 11, 2), (9, 9, 0)] {
+        let (from, to) = extent(file, Problem { path: "a.clot", line, column, message: "" })
+        assert to - from == length && to <= file.text.len()
+    }
+}
+/// A page with something of everything.
+priv fn everything() -> str {
+    page("<!DOCTYPE html>\n<a href=(x) @click=$$(|e| n.set(\"$${n.get()}\")) if y { class=\"b\" }>(card(\"ü\")) $$(n.get())</a>\n#[key(i)]\nfor i in 0..3 { card(title: 'x', tone: .A, <p>(i)</p> text) }\nmatch y { .Some(z) => \"a\", _ => {} }\nlet q = 1;\n<script>let a = \"</b>\"</script>")
+}
+test "every offset of an unfinished file can be asked about" {
+    let whole = everything()
+    let count: u64 = 0
+    for i in 0..=whole.len() {
+        if !whole.is_char_boundary(i) { continue }
+        // The file as it is, and as it was when it had only been typed up to here.
+        for text in [whole.clone(), whole[0..i].clone()] {
+            let file = Source { path: "a.clot", text: text.clone() }
+            let ix = index([Source { path: file.path.clone(), text: file.text.clone() }])
+            let s = suggest(ix, file, i)
+            assert s.from <= i
+            let _ = explain(ix, file, i)
+            let _ = definition(ix, file, i)
+        }
+        count += 1
+    }
+    assert count == whole.len()
+}
+test "a file that stops anywhere is reported and doesn't end the compiler" {
+    let whole = "$CARDS\n${everything()}"
+    let names: Vec<str> = []
+    for n in FORMATTED { names.push(n.clone()) }
+    for i in 0..=whole.len() {
+        if !whole.is_char_boundary(i) { continue }
+        let text: str = whole[0..i].clone()
+        let file = Source { path: "a.clot", text: text.clone() }
+        if compile([Source { path: "a.clot", text }]) is .Err(problems) {
+            assert !problems.is_empty()
+            for p in problems { let (from, to) = extent(file, p); assert from <= to && to <= i }
+        }
+        let _ = format(file, names)
+    }
+}
+test "a file that ends after a macro's name says so" {
+    for text in ["namespace a\nmodule_router!", "namespace a\nmodule_param!", "namespace a\n#[page(\"/\")]\nfn a() -> View { view! { <img src=(asset!", "namespace a\n#[rpc]\npub layer A: B needs "] {
+        match compile([Source { path: "a.clot", text: text.clone() }]) { .Ok(_) => assert false, .Err(problems) => assert !problems.is_empty() }
+    }
+    assert (try literal(std.bytes.of_str(""), 0)) is .Err(_)
+}

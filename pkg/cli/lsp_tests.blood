@@ -1,0 +1,151 @@
+namespace clotcli
+
+priv const HOME: str = "namespace shop\n\n#[page(\"/\")]\nfn home() -> View {\n    view! {\n        card(title: \"é𝄞\", )\n        \n    }\n}\n"
+
+priv fn told_to(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}" }
+priv fn asks(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}" }
+priv fn at_place(uri: str, line: u64, character: u64) -> str { "{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":$line,\"character\":$character}}" }
+priv fn opened(uri: str, text: str) -> str { told_to("textDocument/didOpen", "{\"textDocument\":{\"uri\":\"$uri\",\"languageId\":\"clot\",\"version\":1,\"text\":${json(text)}}}") }
+priv fn changed(uri: str, text: str) -> str { told_to("textDocument/didChange", "{\"textDocument\":{\"uri\":\"$uri\",\"version\":2},\"contentChanges\":[{\"text\":${json(text)}}]}") }
+
+/// What the server says to `messages`, with an app in `/my app`.
+priv fn conversation(messages: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Trouble, std.json.Bad } {
+    std.sys.Fs.make_dir_all("/my app/src/parts")?
+    std.sys.write_text("/my app/package.blood", "Package { name: \"shop\" }\n")?
+    std.sys.write_text("/my app/src/home.clot", HOME)?
+    std.sys.write_text("/my app/src/parts/card.clot", "namespace shop\n\n/// A box.\n#[component]\nfn card(title: str, #[default] child: Child) -> View { view! { <div>(title) (child)</div> } }\n")?
+    let out = std.bytes.Bytes.new()
+    provide { std.sys.Stdio.Capture } {
+        for m in messages { std.sys.Stdio.Capture.feed_text("Content-Length: ${m.len()}\r\n\r\n$m") }
+        assert serve() == 0
+        out.push_str(std.sys.Stdio.Capture.stdout_text()?)
+    }
+    let all: Vec<std.json.Value> = []
+    while message_in(mut out)? is .Some(text) { all.push(std.json.Value.parse(text)?) }
+    assert out.is_empty()
+    all
+}
+priv const START: str = "{\"capabilities\":{\"textDocument\":{\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}"
+priv fn result_of(all: Vec<std.json.Value>, id: u64) -> str {
+    for v in all { if v.get_view("id").is_some() && number(v, ["id"]) == id { return (within(v, ["result"]) ?? std.json.Value.from_u64(0)).encode() } }
+    "nothing"
+}
+/// The mistakes shown one after another, as `file: message, message`.
+priv fn shown_in(all: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in all {
+        if textual(v, ["method"]) != "textDocument/publishDiagnostics" { continue }
+        let list = within(v, ["params", "diagnostics"]) ?? continue
+        let said: Vec<str> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(d) { said.push(textual(d.to_owned(), ["message"])) } }
+        out.push("${path_of(textual(v, ["params", "uri"]))}: ${std.text.join(said, ", ")}")
+    }
+    out
+}
+
+test "an editor gets a file's mistakes as it's written, and hears when they are gone" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let uri = "file:///my%20app/src/home.clot"
+        let wrong = HOME.replace("card(title: \"é𝄞\", )", "cart()")
+        let all = conversation([
+            asks(1, "initialize", START), told_to("initialized", "{}"), opened(uri, wrong)
+            // The other messages come at the same time, so only this last text is checked.
+            changed(uri, HOME.clone()), changed(uri, HOME.replace("title:", "titel:"))
+            asks(2, "shutdown", "null"), told_to("exit", "null")
+        ])?
+        assert result_of(all, 1).contains("\"hoverProvider\":true") && result_of(all, 2) == "null"
+        assert shown_in(all).is_empty()
+        let s = Server {}
+        for text in [wrong.clone(), HOME.clone()] {
+            hear(mut s, "textDocument/didOpen", within(std.json.Value.parse(opened(uri, text))?, ["params"]) ?? std.json.Value.from_u64(0))
+            provide { std.sys.Stdio.Capture } {
+                for what in std.mem.take(mut s.waiting) { check_again(mut s, what) }
+                let out = std.bytes.Bytes.new()
+                out.push_str(std.sys.Stdio.Capture.stdout_text()?)
+                let .Some(said) = message_in(mut out)? else { assert false; return }
+                let list = shown_in([std.json.Value.parse(said)?])
+                assert list.len() == 1 && list[0].starts_with("/my app/src/home.clot: ") && list[0].contains("no component called `cart`") == (text == wrong)
+                assert out.is_empty() && textual(std.json.Value.parse(said)?, ["params", "uri"]) == uri
+            }
+        }
+        assert s.shown.is_empty()
+    } }
+}
+test "a component's arguments, description and place are found from another file" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let uri = "file:///my%20app/src/home.clot"
+        // `é` is one unit of UTF-16 and `𝄞` two, so the place after the comma is 27.
+        let all = conversation([
+            asks(1, "initialize", START), opened(uri, HOME)
+            asks(2, "textDocument/completion", at_place(uri, 5, 27)), asks(3, "textDocument/hover", at_place(uri, 5, 10)), asks(4, "textDocument/definition", at_place(uri, 5, 14))
+            asks(5, "textDocument/documentSymbol", "{\"textDocument\":{\"uri\":\"$uri\"}}"), asks(6, "textDocument/formatting", "{\"textDocument\":{\"uri\":\"$uri\"}}")
+            asks(7, "textDocument/completion", "{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":6,\"character\":8},\"context\":{\"triggerKind\":2,\"triggerCharacter\":\" \"}}")
+            asks(8, "textDocument/completion", at_place(uri, 6, 8)), asks(9, "textDocument/rename", "{}"), asks(10, "shutdown", "null"), told_to("exit", "null")
+        ])?
+        assert !result_of(all, 2).contains("\"label\":\"title:\"") && result_of(all, 2).contains("\"label\":\"runtime.script\"")
+        assert result_of(all, 3).contains("fn card(title: str") && result_of(all, 3).contains("A box.")
+        assert result_of(all, 4) == "{\"uri\":\"file:///my%20app/src/parts/card.clot\",\"range\":{\"start\":{\"line\":4,\"character\":8},\"end\":{\"line\":4,\"character\":13}}}"
+        assert result_of(all, 5).contains("\"name\":\"home\"") && result_of(all, 6).contains("newText")
+        // A space between elements doesn't bring up a list, and asking for one does.
+        assert result_of(all, 7) == "[]" && result_of(all, 8).contains("card(title: ")
+        assert result_of(all, 9) == "0" && all[8].encode().contains("-32601")
+    } }
+}
+test "a file without an app is only checked for how it's written" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for (text, count) in [("namespace a\n#[component]\nfn x() -> View { view! { other() } }\n", 0u64), ("namespace a\n#[component]\nfn x() -> View { view! { <p>x } }\n", 1)] {
+            let s = Server { documents: [Document { uri: "untitled:Untitled-1", path: "untitled:Untitled-1", text: text.clone(), app: .None }] }
+            assert remarks_on(mut s, "untitled:Untitled-1").len() == count
+        }
+    } }
+}
+test "what a build would download or make isn't a mistake, and a file that isn't there is" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/a/src")?
+        let view = "namespace a\niconify.include!(\"no-such-set-of-mine\")\n#[page(\"/\")]\nfn a() -> View { view! { <img src=(asset!(\"https://example.com/a.png\"))> <link href=(tailwind.stylesheet!())> icon(data: no_such_set_of_mine.TRASH_2) icon(data: iconify_icon!(\"no-such-set-of-mine:x\")) } }\n"
+        std.sys.write_text("/a/src/a.clot", view)?
+        let s = Server { documents: [Document { uri: "file:///a/src/a.clot", path: "/a/src/a.clot", text: view.clone(), app: .Some("/a") }] }
+        provide { std.sys.Stdio.Capture } {
+            for r in remarks_on(mut s, "/a") { assert r.problem.message == "" }
+            s.documents[0].text = view.replace("https://example.com/a.png", "./a.png")
+            let found = remarks_on(mut s, "/a")
+            assert found.len() == 1 && found[0].problem.message.starts_with("there is no file")
+            // The output belongs to the protocol.
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert !std.sys.Fs.exists("/a/icons.json")? && !std.sys.Fs.exists("/a/gen")?
+    } }
+}
+test "a message that comes in pieces is read once it's whole" {
+    let input = std.bytes.Bytes.new()
+    for part in ["Content-Le", "ngth: 7\r\nContent-Type: x\r\n\r", "\n{\"a\":", "1"] { input.push_str(part); assert message_in(mut input)?.is_none() }
+    input.push_str("}Content-Length: 2\r\n\r\n{}")
+    assert message_in(mut input)? == .Some("{\"a\":1}") && message_in(mut input)? == .Some("{}") && message_in(mut input)?.is_none()
+    input.push_str("Hello\r\n\r\n")
+    assert (try message_in(mut input)) is .Err(_)
+}
+test "places are counted in lines and units of UTF-16" {
+    let text = "ab\né𝄞x\r\nlast"
+    for (line, character, offset) in [(0u64, 2u64, 2u64), (0, 9, 2), (1, 1, 5), (1, 3, 9), (1, 4, 10), (2, 4, 16), (7, 0, 16)] { assert offset_at(text, line, character) == offset }
+    assert position(text, 9) == "{\"line\":1,\"character\":3}"
+}
+test "what is likeliest in a tag comes first" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let uri = "file:///my%20app/src/home.clot"
+        let text = HOME.replace("card(title: \"é𝄞\", )", "<ul><li><a  >x</a></")
+        let all = conversation([asks(1, "initialize", START), opened(uri, text), asks(2, "textDocument/completion", at_place(uri, 5, 19)), asks(3, "textDocument/completion", at_place(uri, 5, 28)), asks(4, "shutdown", "null"), told_to("exit", "null")])?
+        // The element's own attributes, and the element that is open.
+        assert first_of(result_of(all, 2))? == "href" && first_of(result_of(all, 3))? == "li"
+    } }
+}
+/// The suggestion an editor shows at the top.
+priv fn first_of(list: str) -> str fails { std.json.Bad } {
+    let items = std.json.Value.parse(list)?
+    let (best, label) = ("~", "")
+    for i in 0..items.len() {
+        let item = (items.at_view(i) ?? continue).to_owned()
+        let order = textual(item, ["sortText"])
+        if order < best { best = order; label = textual(item, ["label"]) }
+    }
+    label
+}

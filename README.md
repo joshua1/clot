@@ -61,7 +61,7 @@ clot add l10n mail               # copies them into clot/, and names them in pac
 
 ## Guides
 
-**First steps:** [getting started](docs/getting_started.md) · [manual setup](docs/manual_setup.md) · [creating an app](docs/cli/new.md) · [formatting](docs/cli/fmt.md) · [going live](docs/going_live.md)
+**First steps:** [getting started](docs/getting_started.md) · [manual setup](docs/manual_setup.md) · [creating an app](docs/cli/new.md) · [editors](docs/editors.md) · [formatting](docs/cli/fmt.md) · [going live](docs/going_live.md)
 
 **Views:** [overview](docs/view.md) · [`view!`](docs/view/view.md) · [`#[component]`](docs/view/component.md) · [props](docs/view/props.md) · [`class!`](docs/view/class.md) · [`attributes!`](docs/view/attributes.md) · [`live!`, `suspense` and `error_boundary`](docs/view/live.md)
 
@@ -144,4 +144,4 @@ An app with something live provides `clotweb.Stacks.Threads` and `clotweb.Topics
 
 ## Credits
 
-The browser script and the UI components come from Topcoat (MIT, © 2026 Julien Scholz; [licence](pkg/web/LICENSE-topcoat)). The extra themes come from shadcn/ui by way of [bloodcn](https://github.com/dazacode/bloodcn) (MIT; the notice is in each theme file). The SMTP client is adapted from [vein](https://github.com/igbanam/vein) (MIT; [licence](pkg/mail/LICENSE-vein)). What `l10n` knows about languages, numbers and dates is from the Unicode CLDR, by way of ICU4X ([licence](pkg/l10n/LICENSE-UNICODE)).
+The browser script and the UI components come from Topcoat (MIT, © 2026 Julien Scholz; [licence](pkg/web/LICENSE-topcoat)). The extra themes come from shadcn/ui by way of [bloodcn](https://github.com/dazacode/bloodcn) (MIT; the notice is in each theme file). The SMTP client is adapted from [vein](https://github.com/igbanam/vein) (MIT; [licence](pkg/mail/LICENSE-vein)). What `l10n` knows about languages, numbers and dates is from the Unicode CLDR, by way of ICU4X ([licence](pkg/l10n/LICENSE-UNICODE)). The VS Code extension's grammar builds on Blood's (MIT, © 2026 Anomaly; [licence](editors/vscode/syntaxes/LICENSE-blood)).

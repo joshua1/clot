@@ -1,0 +1,270 @@
+namespace clotc
+
+// Where in a file an offset is: in Blood code, between elements, in a tag, in a call to a component. The rest of
+// the compiler needs a whole file for that. This reads only what comes before the offset, and carries on
+// after a mistake, because the text around a cursor is seldom finished.
+
+@derive(Copy, Eq, Show)
+priv enum Level {
+    /// Blood code, in brackets or at the start of a declaration.
+    Code
+    /// The value of a named argument, up to its comma.
+    Value
+    /// Between the brackets of a `view!`, or of a block in one.
+    Nodes
+    /// Between the tags of an element.
+    Element
+    /// In a tag, after its name.
+    Tag
+    /// In a block of attributes: in `attributes! { }`, or in an `if` in a tag.
+    Block
+    /// In a call to a component, where its named arguments go.
+    Call
+    /// In a call to a component, after those.
+    Content
+}
+
+priv struct Frame {
+    priv level: Level
+    /// The element's or component's name. For code, `#` when it's in `#[ ]`.
+    priv name: str = ""
+    /// Its opening bracket or `<`.
+    priv at: u64 = 0
+    /// The attributes or arguments that are there already.
+    priv given: Vec<str> = []
+}
+
+/// What belongs at an offset.
+@derive(Copy, Eq, Show)
+pub enum Wants { Nothing, Code, Mark, Node, TagName, EndTag, Attr, Arg }
+
+priv struct Surroundings {
+    /// From the outside in. The first is always code.
+    priv frames: Vec<Frame>
+    priv spot: Wants
+    /// Where the word before the offset starts.
+    priv from: u64
+}
+priv fn top(s: Surroundings) -> view Frame { s.frames[s.frames.len() - 1] }
+priv fn in_view(l: Level) -> bool { l == .Nodes || l == .Element || l == .Content }
+
+/// The bracket that closes `f`, or 0 when something else does.
+priv fn closed_by(b: [u8], f: Frame) -> u8 {
+    match f.level { .Element | .Tag | .Value => 0, _ => if f.at < b.len() { closer(b[f.at]) } else { 0 } }
+}
+/// Closes the nearest frame that `c` closes, with those in it. Nothing happens when there is none.
+priv fn close(mut frames: Vec<Frame>, b: [u8], c: u8) {
+    let i = frames.len()
+    while i > 1 {
+        i -= 1
+        if closed_by(b, frames[i]) == c { frames.truncate(i); return }
+    }
+}
+/// Closes the element called `name`, with what is left open in it. A name that nothing here has closes nothing.
+priv fn close_element(mut frames: Vec<Frame>, name: str) {
+    let i = frames.len()
+    while i > 1 {
+        i -= 1
+        if frames[i].level != .Element { return }
+        if frames[i].name == name { frames.truncate(i); return }
+    }
+}
+
+/// The offset after what `read` skips, if that ends before the end of `b`.
+priv fn ended(end: Option<u64>, b: [u8]) -> Option<u64> { if end is .Some(e) && e <= b.len() { .Some(e) } else { .None } }
+
+/// What is around the offset `cursor`.
+priv fn surroundings(whole: [u8], cursor: u64) -> Surroundings {
+    let b = whole[0..std.num.min(cursor, whole.len())]
+    let start = item_before(whole, b.len())
+    let s = Surroundings { frames: [Frame { level: .Code, at: b.len() }], spot: .Nothing, from: b.len() }
+    let k = start
+    // At the start of a node, where a quote opens a text and a word can be a component.
+    let fresh = true
+    // Every step goes on or closes something, so this only stops a mistake in here from going on forever.
+    let left = (b.len() - start) * 4 + 16
+    while k < b.len() && left > 0 {
+        left -= 1
+        let level = top(s).level
+        let c = b[k]
+        // Comments, which are the same everywhere but in bare text, as in `http://`.
+        if has(b, k, "//") && (level == .Code || level == .Value || level == .Call || (in_view(level) && fresh) || (k > 0 && is_space(b[k - 1]))) {
+            k = line_end(b, k)
+            if k >= b.len() { return s }
+            continue
+        }
+        if level == .Code || level == .Value {
+            if c == '"' || is_raw_string(b, k) {
+                let end: Option<u64> = if c == '"' { (try skip_string(b, k)).ok() } else { (try { let (_f, _t, e) = raw_string(b, k)?; e }).ok() }
+                k = ended(end, b) ?? return s
+                continue
+            }
+            if c == '\'' { k = std.num.max(skip_char(b, k), k + 1); continue }
+            if is_template(b, k) { let open = skip_blank(b, k + 5); s.frames.push(Frame { level: .Nodes, at: open }); k = open + 1; fresh = true; continue }
+            if is_the_word(b, k, "attributes") && at(b, k + 10) == '!' {
+                let open = skip_blank(b, k + 11)
+                if at(b, open) == '{' { s.frames.push(Frame { level: .Block, at: open }); k = open + 1; continue }
+            }
+            if has(b, k, "#[") { s.frames.push(Frame { level: .Code, name: "#", at: k + 1 }); k += 2; continue }
+            if c == '(' || c == '[' || c == '{' { s.frames.push(Frame { level: .Code, at: k }); k += 1; continue }
+            if level == .Value && (c == ',' || c == ')') {
+                s.frames.truncate(s.frames.len() - 1)
+                // The call sees its own closing bracket.
+                if c == ',' { k += 1 }
+                continue
+            }
+            if c == ')' || c == ']' || c == '}' { close(mut s.frames, b, c); k += 1; fresh = true; continue }
+            k = std.num.max(word_end(b, k), k + 1)
+            continue
+        }
+        if level == .Call {
+            if is_space(c) || c == ',' { k += 1; continue }
+            if c == ')' { close(mut s.frames, b, c); k += 1; fresh = true; continue }
+            let e = word_end(b, k)
+            if e > k && e >= b.len() { s.spot = .Arg; s.from = k; return s }
+            let colon = skip_blank(b, e)
+            let last = s.frames.len() - 1
+            if e > k && at(b, colon) == ':' && at(b, colon + 1) != ':' {
+                s.frames[last].given.push(text_of(b, k, e))
+                s.frames.push(Frame { level: .Value, at: colon })
+                k = colon + 1
+                continue
+            }
+            s.frames[last].level = .Content
+            fresh = true
+            continue
+        }
+        if level == .Tag || level == .Block {
+            if is_space(c) { k += 1; continue }
+            if c == '>' && level == .Tag {
+                let (name, at_tag) = (top(s).name.clone(), top(s).at)
+                s.frames.truncate(s.frames.len() - 1)
+                k += 1
+                fresh = true
+                if b[k - 2] == '/' || one_of(VOID, name) { continue }
+                s.frames.push(Frame { level: .Element, name: name.clone(), at: at_tag })
+                // The text of a script or style isn't clot's.
+                if (name == "script" || name == "style") && is_raw_body(b, k) { k = ended((try raw_end(b, k, name, k)).ok(), b) ?? return s }
+                continue
+            }
+            if c == '"' || c == '\'' { let end: Option<u64> = (try { let (_t, e) = literal(b, k)?; e }).ok(); k = ended(end, b) ?? return s; continue }
+            if c == '(' || c == '[' { s.frames.push(Frame { level: .Code, at: k }); k += 1; continue }
+            if c == '{' { s.frames.push(Frame { level: .Block, at: k }); k += 1; continue }
+            if c == ')' || c == ']' || c == '}' { close(mut s.frames, b, c); k += 1; fresh = true; continue }
+            if c == '=' && at(b, k + 1) != '>' {
+                k = skip_blank(b, k + 1)
+                if k >= b.len() { return s }
+                // A value without quotes.
+                if is_name_byte(b[k]) { while k < b.len() && !is_space(b[k]) && b[k] != '>' && b[k] != ',' { k += 1 }; if k >= b.len() { return s } }
+                continue
+            }
+            if is_word_start(c) {
+                match flow(b, k) { .Open(o) => { k = o; continue }, .Unfinished => { s.spot = .Code; s.from = word_before(b); return s }, .Neither => {} }
+            }
+            if is_name_byte(c) || c == '@' {
+                let e = k + 1
+                while is_name_byte(at(b, e)) { e += 1 }
+                if e >= b.len() { s.spot = .Attr; s.from = k; return s }
+                let last = s.frames.len() - 1
+                s.frames[last].given.push(text_of(b, k, e))
+                k = e
+                continue
+            }
+            k += 1
+            continue
+        }
+        // Between elements.
+        if is_space(c) { if c == '\n' { fresh = true }; k += 1; continue }
+        if fresh && (c == '"' || is_raw_string(b, k)) { let end: Option<u64> = (try { let (_t, e) = literal(b, k)?; e }).ok(); k = ended(end, b) ?? return s; continue }
+        if c == '<' {
+            if k + 1 >= b.len() { s.spot = .TagName; return s }
+            if has(b, k, "<!--") { k = ended((try comment_end(b, k)).ok(), b) ?? return s; fresh = true; continue }
+            if b[k + 1] == '!' { while k < b.len() && b[k] != '>' { k += 1 }; if k >= b.len() { return s }; k += 1; fresh = true; continue }
+            if b[k + 1] == '/' {
+                let e = k + 2
+                while is_name_byte(at(b, e)) { e += 1 }
+                if e >= b.len() { s.spot = .EndTag; s.from = k + 2; return s }
+                close_element(mut s.frames, text_of(b, k + 2, e))
+                if b[e] == '(' { e = ended((try skip_group(b, e)).ok(), b) ?? return s }
+                k = if at(b, e) == '>' { e + 1 } else { e }
+                fresh = true
+                continue
+            }
+            if is_word_start(b[k + 1]) || b[k + 1] == '(' {
+                let e = k + 1
+                while is_name_byte(at(b, e)) { e += 1 }
+                if e >= b.len() { s.spot = .TagName; s.from = k + 1; return s }
+                s.frames.push(Frame { level: .Tag, name: text_of(b, k + 1, e), at: k })
+                k = e
+                continue
+            }
+        }
+        if c == '$' && at(b, k + 1) == '(' { s.frames.push(Frame { level: .Code, at: k + 1 }); k += 2; continue }
+        if has(b, k, "#[") { s.frames.push(Frame { level: .Code, name: "#", at: k + 1 }); k += 2; continue }
+        if c == '(' {
+            // After a name it's a component. Otherwise it holds Blood.
+            if k > 0 && is_word(b[k - 1]) { s.frames.push(Frame { level: .Call, name: path_before(b, k), at: k }) } else { s.frames.push(Frame { level: .Code, at: k }) }
+            k += 1
+            continue
+        }
+        if c == '{' { s.frames.push(Frame { level: .Nodes, at: k }); k += 1; fresh = true; continue }
+        if c == '}' || c == ')' { close(mut s.frames, b, c); k += 1; fresh = true; continue }
+        if has(b, k, "=>") { k += 2; fresh = true; continue }
+        if is_word_start(c) {
+            let e = path_end(b, k)
+            if fresh {
+                if e >= b.len() || (at(b, e) == '.' && e + 1 >= b.len()) { s.spot = .Node; s.from = k; return s }
+                if is_the_word(b, k, "else") { k = e; continue }
+                match flow(b, k) { .Open(o) => { k = o; continue }, .Unfinished => { s.spot = .Code; s.from = word_before(b); return s }, .Neither => {} }
+            }
+            k = e
+            fresh = false
+            continue
+        }
+        fresh = level == .Content && c == ','
+        k += 1
+    }
+    let l = top(s).level
+    let from = word_before(b)
+    if l == .Code || l == .Value {
+        let mark = top(s).name == "#" && skip_blank(b, top(s).at + 1) >= from
+        s.spot = if mark { .Mark } else { .Code }
+        s.from = from
+    } else if l == .Call { s.spot = .Arg }
+    else if l == .Tag || l == .Block { if is_space(at(b, b.len() - 1)) || at(b, b.len() - 1) == '{' { s.spot = .Attr } }
+    else if fresh { s.spot = .Node }
+    s
+}
+
+/// What the word at `k` starts in a view or tag: control flow, whose `{` or whose end is at an offset, control flow
+/// that isn't written up to there, or neither.
+@derive(Copy)
+priv enum Flow { Open(u64), Unfinished, Neither }
+priv fn flow(b: [u8], k: u64) -> Flow {
+    let e = word_end(b, k)
+    let word = text_of(b, k, e)
+    if word != "if" && word != "for" && word != "match" && word != "let" { return .Neither }
+    // `for="email"` is an attribute.
+    if !is_space(at(b, e)) || at(b, skip_blank(b, e)) == '=' { return .Neither }
+    if word == "let" {
+        let end: Option<u64> = (try binding_end(b, k, b.len())).ok()
+        return if end is .Some(o) && o < b.len() { .Open(if b[o] == ';' { o + 1 } else { o }) } else { .Unfinished }
+    }
+    let open: Option<Option<u64>> = (try control_open(b, k)).ok()
+    if open is .Some(.Some(o)) && o < b.len() { return .Open(o) }
+    if line_end(b, k) >= b.len() { .Unfinished } else { .Neither }
+}
+
+/// Where the word that ends `b` starts.
+priv fn word_before(b: [u8]) -> u64 {
+    let k = b.len()
+    while k > 0 && is_word(b[k - 1]) { k -= 1 }
+    k
+}
+/// The path before the `(` at `k`: `ui.card`.
+priv fn path_before(b: [u8], k: u64) -> str {
+    let f = k
+    while f > 0 && (is_word(b[f - 1]) || b[f - 1] == '.' || (b[f - 1] == ':' && f > 1 && (b[f - 2] == ':' || at(b, f) == ':'))) { f -= 1 }
+    while f < k && !is_word_start(b[f]) { f += 1 }
+    text_of(b, f, k)
+}
