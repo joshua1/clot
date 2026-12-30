@@ -2,13 +2,12 @@ namespace clotrpc
 
 const ECHO: rpc.Proc<str, str> = rpc.query("echo", "Says it again.")
 const SAVE: rpc.Proc<str, u64> = rpc.mutation("save", "Fails.")
-const COUNT: rpc.StreamProc<rpc.Empty, u64> = rpc.stream("count", "Counts to three.")
+// Streams aren't here: those of blood-rpc 0.2.0 don't compile with Blood 0.0.28.
 
 priv layer Api: rpc.App {
     fn routes(mut r: rpc.Router, _req: http.Request) fails { rpc.Error } {
         r.on(ECHO) { said => said.clone() }?
         r.on(SAVE) { said => fail rpc.not_found("no $said") }?
-        r.stream(COUNT) { move _none, out => for i in 1..=3 { out.send(i) } }?
     }
 }
 /// Only what [[routes]] and [[serve]] answer, as the layer the compiler writes has it.
@@ -34,7 +33,6 @@ test "other programs get the answers blood-rpc gives on its own" {
         call.clone().body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"echo\",\"params\":\"hi\"}")
         call.clone().body_json("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"echo\",\"params\":\"hi\"},{\"jsonrpc\":\"2.0\",\"method\":\"save\",\"params\":\"x\"}]")
         call.clone().body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"save\",\"params\":\"x\"}")
-        call.clone().body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"count\"}")
         call.clone().body_json("{")
         call.clone().body_text("{}").header("Content-Type", "text/plain")
         call.clone().body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"echo\",\"params\":\"hi\"}").header("Origin", "https://app.example")
@@ -42,7 +40,6 @@ test "other programs get the answers blood-rpc gives on its own" {
         http.TestReq.post("/rpc/echo").body_json("\"hi\"")
         http.TestReq.get("/rpc/echo?input=%22hi%22")
         http.TestReq.get("/rpc/save?input=%22hi%22")
-        http.TestReq.get("/rpc/count")
         http.TestReq.get("/rpc/none")
         http.TestReq.get("/openapi.json")
         ask.clone().header("Origin", "https://app.example")

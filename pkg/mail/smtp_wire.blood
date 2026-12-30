@@ -25,7 +25,7 @@ priv fn next_line(mut unread: Vec<u8>, mut start: u64) -> Option<str> fails { Er
 priv const CLOSED: str = "the server closed the connection"
 priv const SLOW: str = "the server took too long"
 
-priv layer Wire.On(link: view std.sync.Mutex<Link>): Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv layer Wire.On(link: view std.sync.Mutex<Link>): Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     fn send(bytes: [u8]) fails { Error } {
         let by = in_time(link.with { l => l.step })
         let (back, result) = socket_send(take_socket(link), bytes, by)
@@ -63,15 +63,15 @@ priv layer Wire.On(link: view std.sync.Mutex<Link>): Wire needs { std.sys.Net, s
 
 priv fn in_time(step: u64) -> u64 needs { std.sys.Clock } { std.u64.saturating_add(std.sys.Clock.now(), step) }
 priv fn take_socket(link: view std.sync.Mutex<Link>) -> Socket { link.with { mut l => std.mem.replace(mut l.socket, .Closed) } }
-priv fn put_socket(link: view std.sync.Mutex<Link>, move socket: Socket) needs { std.sys.Net } { close_socket(link.with { mut l => std.mem.replace(mut l.socket, move socket) }) }
-priv fn close_socket(move socket: Socket) needs { std.sys.Net } {
+priv fn put_socket(link: view std.sync.Mutex<Link>, move socket: Socket) needs { std.sys.Net, tls.Tls } { close_socket(link.with { mut l => std.mem.replace(mut l.socket, move socket) }) }
+priv fn close_socket(move socket: Socket) needs { std.sys.Net, tls.Tls } {
     match move socket {
         .Plain { fd } => std.sys.Net.close_quiet(move fd)
         .Tls { stream } => { let _ = stream.shutdown_write().close() }
         .Closed => {}
     }
 }
-priv fn hang_up(move link: std.sync.Mutex<Link>) needs { std.sys.Net } {
+priv fn hang_up(move link: std.sync.Mutex<Link>) needs { std.sys.Net, tls.Tls } {
     let Link { socket, unread: _, start: _, step: _, reply_by: _ } = std.sync.Mutex.into_inner(move link)
     close_socket(move socket)
 }
@@ -135,7 +135,7 @@ priv fn would_block(e: std.sys.IoError) -> bool {
     false
 }
 
-priv fn socket_send(move socket: Socket, bytes: [u8], by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn socket_send(move socket: Socket, bytes: [u8], by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match move socket {
         .Plain { fd } => { let r = try plain_send(fd, bytes, by); (.Plain { fd }, r) }
         .Tls { stream } => tls_send(move stream, bytes, by)
@@ -155,7 +155,7 @@ priv fn plain_send(fd: std.os.Fd, bytes: [u8], by: u64) needs { std.sys.Net, std
         }
     }
 }
-priv fn tls_send(move stream: tls.io.Stream, bytes: [u8], by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn tls_send(move stream: tls.io.Stream, bytes: [u8], by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop (s: tls.io.Stream = move stream, at: u64 = 0) {
         if at < bytes.len() {
             let (next, flow): (tls.io.Stream, tls.io.Flow) = s.write(bytes[at..std.num.min(at + 16384, bytes.len())])
@@ -181,7 +181,7 @@ priv fn tls_send(move stream: tls.io.Stream, bytes: [u8], by: u64) -> (Socket, R
 }
 
 /// Reads at least one byte.
-priv fn socket_read(move socket: Socket, mut more: std.bytes.Bytes, by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn socket_read(move socket: Socket, mut more: std.bytes.Bytes, by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match move socket {
         .Plain { fd } => { let r = try plain_read(fd, mut more, by); (.Plain { fd }, r) }
         .Tls { stream } => tls_read(move stream, mut more, by)
@@ -200,7 +200,7 @@ priv fn plain_read(fd: std.os.Fd, mut more: std.bytes.Bytes, by: u64) needs { st
         }
     }
 }
-priv fn tls_read(move stream: tls.io.Stream, mut more: std.bytes.Bytes, by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn tls_read(move stream: tls.io.Stream, mut more: std.bytes.Bytes, by: u64) -> (Socket, Result<(), Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop (s: tls.io.Stream = move stream) {
         let (next, flow): (tls.io.Stream, tls.io.Flow) = s.read(mut more)
         match flow {
@@ -217,7 +217,7 @@ priv fn tls_read(move stream: tls.io.Stream, mut more: std.bytes.Bytes, by: u64)
 }
 
 /// The TLS handshake. The server has to prove that it's `host`, with a certificate the system trusts.
-priv fn make_secure(link: view std.sync.Mutex<Link>, host: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn make_secure(link: view std.sync.Mutex<Link>, host: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let step = link.with { l => l.step }
     let by = in_time(step)
     let name: tls.ServerName = tls.ServerName.parse(host) catch { _ => fail not_sent("TLS needs the server's name, and `${printable(host)}` isn't one", false) }
@@ -233,7 +233,10 @@ priv fn make_secure(link: view std.sync.Mutex<Link>, host: str) needs { std.sys.
         .Plain { fd } => fd
         other => { put_socket(link, move other); fail not_sent(CLOSED) }
     }
-    let first = tls.io.Handshake.client(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall(), std.sys.Clock.now() / 1_000_000, step / 1_000_000 + 1)
+    let first = tls.io.Handshake.client(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall(), std.sys.Clock.now() / 1_000_000, step / 1_000_000 + 1) catch {
+        tls.Error.Disabled => fail not_sent("the app provides `tls.Disabled`, and this server is reached over TLS", false)
+        _ => fail not_sent("TLS couldn't start")
+    }
     let opened: Result<tls.io.Stream, Error> = loop (h: tls.io.Handshake = move first) {
         let step: Result<tls.io.Drive, tls.io.HandshakeError> = try h.drive(std.sys.Clock.now() / 1_000_000)
         match move step {
@@ -257,7 +260,7 @@ priv const IDLE_MOST: u64 = 10
 priv const IDLE_FOR: u64 = 60_000_000_000
 
 /// Sends mails to an SMTP server. A connection is kept for a minute after a mail, so that the next one is quick.
-pub layer SmtpTransport(settings: Smtp): Transport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer SmtpTransport(settings: Smtp): Transport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let waiting: std.sync.Mutex<Vec<Idle>> = std.sync.Mutex.new(Vec.new_linear<Idle>())
     defer finish(move waiting)
     fn send(m: Mail) -> Receipt fails { Error } {
@@ -271,7 +274,7 @@ pub layer SmtpTransport(settings: Smtp): Transport needs { std.sys.Net, std.sys.
     }
 }
 /// A connection that mails can go over: one that waits and still answers, or a new one.
-priv fn connected(waiting: view std.sync.Mutex<Vec<Idle>>, s: Smtp) -> Idle needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn connected(waiting: view std.sync.Mutex<Vec<Idle>>, s: Smtp) -> Idle needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let all = Vec.new_linear<Idle>()
     let now = std.sys.Clock.now()
     loop {
@@ -294,15 +297,15 @@ priv fn connected(waiting: view std.sync.Mutex<Vec<Idle>>, s: Smtp) -> Idle need
         .Err(e) => { hang_up(move link); fail e }
     }
 }
-priv fn answering(link: view std.sync.Mutex<Link>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } { let r = provide { Wire.On(link) } { try still_there() }; r.is_ok() }
+priv fn answering(link: view std.sync.Mutex<Link>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } { let r = provide { Wire.On(link) } { try still_there() }; r.is_ok() }
 priv fn still_there() needs { Wire } fails { Error } { command("NOOP")?; let _ = expect(250)? }
-priv fn keep(waiting: view std.sync.Mutex<Vec<Idle>>, move one: Idle) needs { std.sys.Net } {
+priv fn keep(waiting: view std.sync.Mutex<Vec<Idle>>, move one: Idle) needs { std.sys.Net, tls.Tls } {
     let more = Vec.new_linear<Idle>()
     more.push_linear(move one)
     waiting.with { mut w => if w.len() < IDLE_MOST { match try more.pop_linear() { .Ok(x) => w.push_linear(move x), .Err(_) => {} } } }
     hang_up_all(move more)
 }
-priv fn finish(move waiting: std.sync.Mutex<Vec<Idle>>) needs { std.sys.Net } { hang_up_all(std.sync.Mutex.into_inner(move waiting)) }
-priv fn hang_up_all(move all: Vec<Idle>) needs { std.sys.Net } {
+priv fn finish(move waiting: std.sync.Mutex<Vec<Idle>>) needs { std.sys.Net, tls.Tls } { hang_up_all(std.sync.Mutex.into_inner(move waiting)) }
+priv fn hang_up_all(move all: Vec<Idle>) needs { std.sys.Net, tls.Tls } {
     for one in move all { let Idle { link, offers: _, since: _ } = move one; hang_up(move link) }
 }

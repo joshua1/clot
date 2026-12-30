@@ -11,7 +11,7 @@ priv fn extras() -> Vec<Extra> { [
     Extra { name: "alpine_ajax", about: "what Alpine AJAX asks for", folders: ["alpine_ajax"], deps: ["Dep { name: \"alpine_ajax\", $CAPS }"], next: "Load Alpine AJAX in the layout, as in clot's alpine-ajax example." }
     Extra { name: "openapi", about: "a description of the app's API, for other programs", folders: ["openapi"], deps: ["Dep { name: \"openapi\", $CAPS }"], next: "Serve `openapi.OpenApi.new(\"My API\", \"1.0.0\").generate(openapi.router())?` from a route." }
     Extra { name: "l10n", about: "translations, and numbers and dates in the visitor's language", folders: ["l10n", "fluent"], deps: ["Dep { name: \"l10n\", $CAPS }"], next: "Write `messages!(\"./l10n/{locale}.ftl\")` in src/app.clot, and put the texts in files such as src/l10n/en.ftl." }
-    Extra { name: "mail", about: "mail whose HTML is a view", folders: ["mail"], deps: ["Dep { name: \"mail\", $CAPS }"], next: "Provide a transport in main.blood, such as `mail.FileTransport(\"outbox\")`." }
+    Extra { name: "mail", about: "mail whose HTML is a view", folders: ["mail"], deps: ["Dep { name: \"mail\", $CAPS }", "Dep { name: \"tls\", source: .Blood, caps: [.Fs] }"], next: "Provide a transport in main.blood, such as `mail.FileTransport(\"outbox\")`." }
     Extra { name: "worker", about: "the app as a Cloudflare Worker", folders: ["worker"], deps: ["Dep { name: \"worker\", $CAPS, allow_ffi: true }"], next: "Clot's cloudflare-worker example has the files a Worker needs beside the app: `fetch` in main.blood, index.mjs, build.sh and wrangler.toml." }
     Extra {
         name: "rpc", about: "calls of blood-rpc procedures from pages", folders: ["rpc"], next: "Put `#[rpc]` on the layer that has your procedures."
@@ -68,7 +68,7 @@ priv fn with_deps(manifest_text: str, x: Extra) -> Option<str> {
 /// `workspace.blood` without the permissions that go through `http` to TLS: a package that uses TLS itself, as `mail`
 /// does, has its own, and Blood refuses both.
 priv fn without_tls_grants(text: str) -> str {
-    std.text.join(text.split("\n").filter { l => let t = l.trim(); !(t.starts_with("Grant { via: [\"http\", \"tls\"]") || t.starts_with("Grant { via: [\"http\", \"tls.io\"]")) }, "\n")
+    std.text.join(text.split("\n").filter { l => let t = l.trim(); !(t.starts_with("Grant { source: .Blood, via: [\"http\", \"tls\"]") || t.starts_with("Grant { source: .Blood, via: [\"http\", \"tls.io\"]")) }, "\n")
 }
 
 /// `clot add NAME...`.

@@ -26,8 +26,9 @@ test "each package that can be added is there, with what it needs" {
 }
 priv fn why_no_extra(name: str) -> str { try { let _ = extra_named(name)?; "fine" } catch { Trouble { message } => message } }
 test "mail has its own way to TLS" {
-    let grants = "    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]"
-    assert without_tls_grants(grants) == "    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n    ]"
+    assert (with_deps("Package {\n    deps: []\n}", some_extra("mail")) ?? "").contains("Dep { name: \"tls\", source: .Blood, caps: [.Fs] }")
+    let grants = "    grants: [\n        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { source: .Blood, via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { source: .Blood, via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]"
+    assert without_tls_grants(grants) == "    grants: [\n        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Clock] }\n    ]"
     // The app that `clot new` makes has them in this form.
     let c = choices(told(["new", "x", "--minimal"])?)?
     for (path, text) in app_files("x", "x", c)? { if path == "workspace.blood" { assert without_tls_grants(text).split("Grant {").len() + 2 == text.split("Grant {").len() } }

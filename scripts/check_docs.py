@@ -57,14 +57,14 @@ def check(doc):
     for old in space.glob("apps/*"): shutil.rmtree(old)
     (space / "pkg").mkdir(parents=True, exist_ok=True)
     subprocess.run(["rsync", "-a", "--delete", "--delete-excluded", "--exclude=*_tests.blood", *(f"{root}/pkg/{p}" for p in [*OWN, "fluent"]), f"{space}/pkg/"], check=True)
-    write(space / "workspace.blood", f'Workspace {{\n    members: ["pkg/*", "apps/*"]\n    toolchain: "{toolchain}"\n    grants: [\n        Grant {{ via: ["http", "schedule"], caps: [.Clock] }}\n        Grant {{ via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }}\n    ]\n}}\n')
+    write(space / "workspace.blood", f'Workspace {{\n    members: ["pkg/*", "apps/*"]\n    toolchain: "{toolchain}"\n    grants: [\n        Grant {{ source: .Blood, via: ["http", "schedule"], caps: [.Clock] }}\n        Grant {{ source: .Blood, via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }}\n    ]\n}}\n')
     ok = True
     for line, kind, code, parts in found:
         app = f"{name}_{line}"
         place = space / "apps" / app
         deps = [f'Dep {{ name: "{n}", {CAPS}, allow_ffi: true }}' for n in OWN.values()]
-        deps += ['Dep { name: "html", source: .Blood }', 'Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }',
-                 'Dep { name: "sql", source: .Blood, caps: [.Clock] }', 'Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }']
+        deps += ['Dep { name: "html", source: .Blood }', 'Dep { name: "tls", source: .Blood, caps: [.Fs] }', 'Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }',
+                 'Dep { name: "sql", source: .Blood, caps: [.Clock] }', 'Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }']
         write(place / "package.blood", f'Package {{\n    name: "{app}"\n    deps: [\n' + "".join(f"        {d}\n" for d in deps) + "    ]\n}\n")
         clot, blood = [t for k, _, t in parts if k in ("hidden", "clot")], [t for k, _, t in parts if k == "main"]
         if kind == "main":

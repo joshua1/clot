@@ -53,10 +53,10 @@ fn count_posts(search: str) -> i64 needs { sql.Db } fails { sql.Error } {
 ```blood ignore
 deps: [
     Dep { name: "sql", source: .Blood, caps: [.Clock] }
-    Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
 ]
 grants: [
-    Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    Grant { source: .Blood, via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
 ]
 ```
 
@@ -165,7 +165,7 @@ struct Title { title: str }
 -->
 ```blood main
 test "the posts are listed" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()), APP.clotapp.Live } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()), APP.clotapp.Live } {
         sql"INSERT INTO posts(title) VALUES('Hello')".exec()?
         assert clotweb.ask(http.TestReq.get("/posts")).body_text()?.contains("Hello")
     }
@@ -174,18 +174,26 @@ test "the posts are listed" {
 
 ## PostgreSQL
 
-Use the package `sql.pg` instead of `sql.sqlite`:
+Use the package `sql.pg` instead of `sql.sqlite`. It signs in and connects with the cryptography and TLS that you choose. In `package.blood`:
 
 ```blood ignore
 Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
-Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "crypto", source: .Blood }
+Dep { name: "tls", source: .Blood, caps: [.Fs] }
+```
+
+In `workspace.blood`, these take the place of the grants for `http` and `tls`:
+
+```blood ignore
+Grant { source: .Blood, via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+Grant { source: .Blood, via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
 ```
 
 `main` opens a pool of connections:
 
 ```blood ignore
 pub fn main() fails { sql.Error, std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
         let pool = sql.pg.Pool.open_url("postgres://ada:secret@127.0.0.1:5432/app")?
         defer pool.close()
         provide { sql.pg.Pooled(pool), APP.clotapp.Live } {
@@ -204,4 +212,4 @@ pub fn main() fails { sql.Error, std.sys.IoError, http.RouteConflict } {
 
 A query holds its thread until the answer is there. For how many can wait at once, see [threads](threads.md). In a `live!`, an event stream or a WebSocket, finish the query before you wait for anything else, and never wait inside a transaction.
 
-The example [sql-todo](../examples/sql-todo) is a small app with a database, and [demos/admin](../demos/admin) a larger one. The [sql package](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/sql) has more, such as many rows at once and partial updates.
+The example [sql-todo](../examples/sql-todo) is a small app with a database, and [demos/admin](../demos/admin) a larger one. The [sql package](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/sql) has more, such as many rows at once and partial updates.

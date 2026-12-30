@@ -7,7 +7,7 @@ The Harbor Market storefront of Topcoat's benchmark suite, written with clot. Ma
 | Piece | Version |
 |-------|---------|
 | clot from this repository | workspace members |
-| Blood, with its own `http` package | 0.0.23 |
+| Blood, with its own `http` package | 0.0.28 |
 | Tailwind CSS standalone CLI, run by `clot build` | 4.3.2 (the suite's shell has 4.3.3) |
 | Client-side behavior | Topcoat's browser runtime, about 50 KB, served by `clotweb` |
 

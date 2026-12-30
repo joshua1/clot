@@ -7,9 +7,9 @@ namespace mail
 @derive(Copy, Eq)
 priv enum Secure { AtOnce, Asked, Never }
 
-/// How to reach an SMTP server, for [[SmtpTransport]]:
+/// How to reach an SMTP server, for [[SmtpTransport]]. It uses the TLS that the app provides, such as `tls.Unaudited`:
 ///
-///     mail.SmtpTransport(mail.Smtp.relay("smtp.example.com").credentials("username", "password"))
+///     tls.Unaudited, mail.SmtpTransport(mail.Smtp.relay("smtp.example.com").credentials("username", "password"))
 pub struct Smtp {
     priv host: str
     priv to_port: u16

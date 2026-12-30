@@ -268,7 +268,7 @@ priv fn expr(mut j: Js, b: [u8], power: u64) fails { Bad } {
         if sum {
             let call = if method == "rem" { "clotweb.Remains.rem(" } else { "clotweb.Calc.$method(" }
             insert(mut j.blood, blood_at, call)
-            if left_loose is .Some(l) { left_loose = .Some(Loose { blood_at: l.blood_at + call.len(), ..l }) }
+            if left_loose is .Some(l) { left_loose = .Some(Loose { blood_at: l.blood_at + call.len(), ..l.clone() }) }
             j.blood.push_str(", ")
         } else { j.blood.push_str(" $op ") }
         let right_at = j.blood.len()

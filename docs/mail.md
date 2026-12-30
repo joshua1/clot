@@ -105,7 +105,11 @@ fn welcome() -> str needs { mail.Transport } fails { mail.Error } {
 pub fn main() fails { std.sys.IoError, http.RouteConflict, mail.Error } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let address = std.sys.Env.var("SMTP_URL") ?? "smtp://localhost:1025"
-        provide { mail.SmtpTransport(mail.Smtp.from_url(address)?), APP.clotapp.Live } { clotweb.start(3000)? }
+        provide {
+            tls.Unaudited
+            mail.SmtpTransport(mail.Smtp.from_url(address)?)
+            APP.clotapp.Live
+        } { clotweb.start(3000)? }
     }
 }
 ```
@@ -118,7 +122,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, mail.Error } {
 
 In code, `.credentials("me", "secret")` adds the name and password, and `.port(2525)` another port. In an address, letters such as `@` in a password are written as `%40`.
 
-The mail server has to know TLS 1.3. Blood's TLS has no older version, and nobody has audited it yet.
+`tls.Unaudited` is the encryption, written in Blood. As its name says, nobody has audited it yet. Blood also has `tls.awslc`, which uses Amazon's AWS-LC: [its README](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/tls/awslc) says what to add to `package.blood`. Both need a mail server that knows TLS 1.3.
 
 `mail.send` waits until the server has answered, up to 60 seconds for each step. `.timeout(...)` changes that. The visitor waits too, so send mail from elsewhere if a page has to be quick.
 

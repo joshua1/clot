@@ -223,7 +223,12 @@ Recommendation: clot depends on `pkg/sql` only. The project template can offer s
 - **Pin 0.0.23 and upgrade on purpose** (recommended). Blood can pin the compiler per project. Upgrade between phases, with the full test suite as the gate.
 - **Follow every release:** newest features sooner, but every release can break the build.
 
-Decided: pinned to 0.0.23, which is now also the version installed on this Mac.
+Decided: pinned, first to 0.0.23. On 30 December 2026 clot moved to 0.0.28, with the full test suite, the guides and the website's image as the gate.
+
+- **TLS is now the app's choice.** `mail` and `sql.pg` ask for a `tls.Tls` layer, and `sql.pg` for a `crypto.Crypto` one too: `tls.Unaudited` is written in Blood, `tls.awslc` uses Amazon's AWS-LC.
+- **SQLite asks for random numbers,** so its permissions include `.Random`, and tests provide `std.sys.Random.Live`.
+- **Permissions in `workspace.blood` name their source:** `Grant { source: .Blood, ... }`.
+- **Streams of blood-rpc 0.2.0 don't compile any more.** It takes `std.Storable` in two places there: `Router.stream` and `Client.stream`. Until a new version has it, `blood check` without a folder refuses those two functions of blood-rpc.
 
 ### Decision 10: remote procedure calls
 
@@ -243,7 +248,7 @@ Decided: pinned to 0.0.23, which is now also the version installed on this Mac.
   | 60 callers, more than there are threads | Not measured | 1.2 ms |
 
   These are medians, taken while the Mac was very busy with other work. The differences between the small numbers mean nothing.
-- **Checked:** 18 kinds of request get the same answer as from blood-rpc alone, including batches, streams and questions from browsers on other websites. A test keeps it so.
+- **Checked:** 16 kinds of request get the same answer as from blood-rpc alone, including batches and questions from browsers on other websites. A test keeps it so.
 - **Limits:**
   - Its streams are collected in full before sending, so live updates stay with clot.
 - **Risk:** it is days old. We pin the tag, and clot works without it.
@@ -615,13 +620,13 @@ The website with the guides, [site](site), is at <https://clot-docs.vercel.app>.
 
 | Risk | What we do about it |
 |---|---|
-| Small stacks rely on how Blood 0.0.23 keeps things for each thread | A program doesn't link when a name has changed. Check the list in [stacks.c](pkg/web/stacks.c), and run [stacks_tests.blood](pkg/web/stacks_tests.blood), with every upgrade |
+| Small stacks rely on how Blood 0.0.28 keeps things for each thread | A program doesn't link when a name has changed. Check the list in [stacks.c](pkg/web/stacks.c), and run [stacks_tests.blood](pkg/web/stacks_tests.blood), with every upgrade |
 | Blood is pre-alpha: five releases between 22 and 25 December | Pin the version, and upgrade between phases only |
 | Server and browser disagree on an expression | The coherence suite from phase 1, before the expression language grows |
 | One trap ends the server | A supervisor in `clot start` and `clot dev`, no trapping calls in clot, documented rules for apps |
 | Blood's TLS and cryptography are unaudited, by its own description | Put TLS at a reverse proxy. Don't use clot for real accounts or payments until that changes |
 | Community packages are days old | Pin exact versions, keep each behind a small interface, and prefer Blood's own packages |
-| `pkg/http` allows 32 request headers, which some proxies exceed | Raise it upstream, and test behind the real proxy in phase 2 |
+| clot's server takes at most 32 request headers, which some proxies exceed | `http.Config` has a setting for it since Blood 0.0.24, which clot doesn't use yet. The website has nginx in front |
 | Topcoat keeps moving | Port from commit `2a3ce694`, and review its changelog between phases |
 
 ## 9. Limits of this analysis

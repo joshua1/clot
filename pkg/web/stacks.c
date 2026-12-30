@@ -22,7 +22,7 @@
 #define MAP_NORESERVE 0
 #endif
 
-/* What Blood 0.0.23 keeps for each thread. Linking fails when a later version has other names. */
+/* What Blood 0.0.28 keeps for each thread. Linking fails when a later version has other names. */
 extern HIDDEN __thread char __blood_rt_tls[512];
 extern HIDDEN __thread void *__blood_arena_base;
 extern HIDDEN __thread uint64_t __blood_arena_wm;

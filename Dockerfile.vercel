@@ -3,16 +3,17 @@
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git lld python3 rsync
 # The same Blood as in workspace.blood.
-ARG BLOOD=0.0.23
-ARG BLOOD_SHA256=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+ARG BLOOD=0.0.28
+ARG BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 RUN curl -fsSLo /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz" \
     && echo "$BLOOD_SHA256  /tmp/blood.tar.gz" | sha256sum -c - \
     && mkdir /opt/blood && tar -xzf /tmp/blood.tar.gz -C /opt/blood && rm /tmp/blood.tar.gz
 ENV PATH="/opt/blood:$PATH"
 WORKDIR /clot
 COPY . .
-# Only the examples use SQLite, and they aren't here. Blood doesn't load a permission or a locked package that nothing uses.
-RUN sed -i '/"bsqlite"/d' workspace.blood && blood pkg lock
+# Only the examples and demos use SQLite, and the website doesn't need them. Blood doesn't load a permission or a locked
+# package that nothing uses.
+RUN rm -rf examples demos benchmarks && sed -i '/"bsqlite"/d' workspace.blood && blood pkg lock
 RUN scripts/dev.sh site && blood build site.main --release -o /site
 
 FROM debian:trixie-slim
