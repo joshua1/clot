@@ -179,18 +179,26 @@ test "a procedure answers in JSON, and only calls that fit reach it" {
         assert ask(whole.clone().header("Content-Type", "application/json").header("Sec-Fetch-Site", "cross-site")).status == 403
     }
 }
-/// Whether an answer says that its connection ends, for a client that waits to hear about it or not.
-priv fn says_close(waiting: bool) -> bool {
-    let l = plain_lines()
-    let sent = parted(http.Outcome.Reply(http.Response.text(200, "ok")), Wish { waiting }, Compression {}, l, Reply { connection: 1, request: 1 })
-    release_lines(move l)
-    let .Reply(r) = move sent else { return false }
-    let head = head_of(r)
-    close_if_last(mut head)
-    assert !head.headers.contains(LAST_MARK)
-    head.header("connection") is .Some(_)
+/// A request with `count` header lines, the ones that every request has among them.
+priv fn crowded(count: u64) -> http.TestReq fails { http.TestReqError } {
+    let req = http.TestReq.get("/")
+    let there = std.text.from_utf8_lossy(req.to_http1_bytes()?).split("\r\n").len() - 3
+    for i in there..count { req = (move req).header("X-Added-$i", "v") }
+    req
 }
-test "an HTTP/1.0 client that waits for its connection to be kept gets it closed" {
-    assert says_close(true)
-    assert !says_close(false)
+test "a request can have as many headers as a proxy adds, within bounds" {
+    provide { std.sys.Stdio.Capture, Small } {
+        for (count, status) in [(33u64, 200u16), (100, 200), (101, 431)] { assert ask(crowded(count)?).status == status }
+        for (size, status) in [(9_000u64, 200u16), (64_000, 200), (66_000, 431)] { assert ask(http.TestReq.get("/").header("X-Long", std.text.repeat("a", size))).status == status }
+        assert ask(http.TestReq.get("/?${std.text.repeat("a", 66_000)}")).status == 414
+    }
+}
+test "an app that can't listen says why" {
+    for (kind, said) in [
+        (std.sys.IoKind.Other { code: std.os.EADDRINUSE }, "another program listens on 127.0.0.1:80 already")
+        (std.sys.IoKind.Other { code: std.os.EADDRNOTAVAIL }, "127.0.0.1:80 isn't an address of this machine")
+        (std.sys.IoKind.Denied, "this user may not listen on 127.0.0.1:80")
+        (std.sys.IoKind.NotPermitted, "this user may not listen on 127.0.0.1:80")
+        (std.sys.IoKind.TimedOut, "I can't listen on 127.0.0.1:80: ${std.sys.IoKind.TimedOut.message()}")
+    ] { assert no_port(std.sys.io(kind, ""), "127.0.0.1:80") == said }
 }

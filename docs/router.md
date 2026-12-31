@@ -155,6 +155,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 | `region_workers` | The same for what is in a `suspense` | 64, or 24 |
 | `max_in_flight` | How many requests can run or wait. The next one is answered with a 503 | 1024 |
 | `max_connections` | How many connections can be open | 65,536 |
+| `max_headers` | How many headers a request can have. One with more is answered with a 431 | 100 |
+| `max_head` | How many bytes its address and headers can have together. One with more is answered with a 431, or a 414 if the address alone is that long | 65,536 |
 | `max_live`, `live_workers` | How many [`live!`](view/live.md), event streams and WebSockets can be open, and the threads they share | 65,536 on about 90 threads |
 | `shutdown_ms` | How long answers get to finish after Ctrl-C | 5000 |
 | `compression` | See below | gzip |
@@ -163,7 +165,7 @@ Blood has no `async`, so a page that waits for a database holds one of the `work
 
 ### Compression
 
-Answers are compressed with gzip when the browser takes it. These go as they are:
+Answers are compressed with gzip when the browser takes it, and clot's own browser script with Brotli. These go as they are:
 
 - answers with fewer than 256 bytes
 - types that are compressed already, such as photos, videos, fonts and zip files

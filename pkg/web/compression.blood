@@ -2,6 +2,9 @@ namespace clotweb
 
 // Compressing answers with gzip, for browsers that take it. One that is sent in parts, such as a page with a
 // `suspense`, is compressed part by part: see [[Packing]]. Event streams go as they are.
+//
+// The browser script is there in Brotli too, made ahead of time at its highest level. Pages aren't: on them, the
+// encoder that comes with Blood takes longer than gzip and saves nothing.
 
 /// How hard to try. More takes more time for an answer that is a little smaller.
 @derive(Copy, std.Eq, std.Show)
@@ -14,24 +17,26 @@ priv fn CompressionLevel.number(l: CompressionLevel) -> u8 { match l { .Fastest 
 pub struct Compression {
     pub gzip: bool = true
     /// The fastest makes a page of 32 KB into 5.7 KB in a twentieth of a millisecond. [[CompressionLevel.Balanced]]
-    /// takes six times as long and saves half a kilobyte more.
+    /// takes two and a half times as long and saves half a kilobyte more.
     pub level: CompressionLevel = .Fastest
     /// Answers with fewer bytes go as they are.
     pub min_size: u64 = 256
 }
 priv fn level_of(c: Compression) -> u8 { c.level.number() }
+/// How hard to try with a file. It's compressed once and sent many times.
+priv const FILE_LEVEL: u8 = 9
 /// Compresses nothing, for an app behind a proxy or CDN that does.
 pub fn Compression.disable() -> Compression { Compression { gzip: false } }
 
-/// Whether an `Accept-Encoding` takes gzip.
-priv fn takes_gzip(accepts: str) -> bool {
+/// Whether an `Accept-Encoding` takes `coding`: `gzip`, or `br` for Brotli.
+priv fn takes(accepts: str, coding: str) -> bool {
     let any = false
     for one in accepts.split(",") {
         let parts = one.split(";")
         let name = parts[0].trim()
         let refused = false
         for p in parts { if p.trim().starts_with("q=") { refused = (std.num.parse_f64(p.trim().replace("q=", "")) ?? 0.0) <= 0.0 } }
-        if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") { return !refused }
+        if name.eq_ignore_ascii_case(coding) || (coding == "gzip" && name.eq_ignore_ascii_case("x-gzip")) { return !refused }
         if name == "*" { any = !refused }
     }
     any
@@ -61,13 +66,25 @@ priv fn packed(move r: http.Response, takes: bool, c: Compression) -> http.Respo
 /// The same for the file `name`. Its address changes when its content does, so it's compressed once, and better.
 priv fn packed_file(l: view Lines, name: str, move r: http.Response, takes: bool, c: Compression) -> http.Response {
     if !takes || !is_packable(r, c) { return packed(move r, false, c) }
-    let kept = l.board.with { mut b => b.packed.lookup(name) }
-    let small = if kept is .Some(data) { data } else {
-        let data = std.compress.gzip.compress_level(r.body.as_bytes(), 6)
-        l.board.with { mut b => b.packed.insert(name.clone(), data.clone()) }
-        data
-    }
-    let all = r.with_added_header("Vary", "Accept-Encoding").with_header("Content-Encoding", "gzip")
+    let small = kept_or(l, name) { std.compress.gzip.compress_level(r.body.as_bytes(), FILE_LEVEL) }
+    in_coding(move r, "gzip", move small)
+}
+/// The browser script, in Brotli when the browser takes it.
+priv fn packed_script(l: view Lines, move r: http.Response, w: Wish, c: Compression) -> http.Response {
+    if !w.brotli || !is_packable(r, c) { return packed_file(l, RUNTIME_PATH, move r, w.gzip, c) }
+    let small = kept_or(l, "br $RUNTIME_PATH") { std.enc.base64_decode_vec(RUNTIME_BR, .Standard) ?? [] }
+    in_coding(move r, "br", move small)
+}
+/// What is kept under `key`, made the first time it's asked for.
+priv fn kept_or(l: view Lines, key: str, make: () -> Vec<u8>) -> Vec<u8> {
+    let kept = l.board.with { mut b => b.packed.lookup(key) }
+    if kept is .Some(data) { return data }
+    let data = make()
+    l.board.with { mut b => b.packed.insert(key.clone(), data.clone()) }
+    data
+}
+priv fn in_coding(move r: http.Response, coding: str, move small: Vec<u8>) -> http.Response {
+    let all = r.with_added_header("Vary", "Accept-Encoding").with_header("Content-Encoding", coding)
     all.body = http.Body.Bytes(move small)
     all
 }

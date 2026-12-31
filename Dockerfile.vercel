@@ -17,10 +17,8 @@ RUN rm -rf examples demos benchmarks && sed -i '/"bsqlite"/d' workspace.blood &&
 RUN scripts/dev.sh site && blood build site.main --release -o /site
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends nginx-light && rm -rf /var/lib/apt/lists/*
-COPY site/nginx.conf /etc/nginx/nginx.conf
 COPY --from=build /site /site
-# Vercel sends requests to port 80, where nginx listens. It starts once the website answers, and when either of the two
-# ends, so does the container.
+# Vercel sends requests to port 80.
+ENV HOST=0.0.0.0 PORT=80
 EXPOSE 80
-CMD ["/bin/bash", "-c", "trap 'exit 0' TERM; PORT=4700 /site & until (: < /dev/tcp/127.0.0.1/4700) 2> /dev/null; do sleep 0.02; done; nginx & wait -n; exit 1"]
+CMD ["/site"]
