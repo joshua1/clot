@@ -1,0 +1,36 @@
+namespace hello
+
+priv fn home_page() -> str needs { clotweb.Pages, std.sys.Stdio } { clotweb.ask(http.TestReq.get("/")).body_text() ?? "" }
+
+test "the page greets, and shows an empty list" {
+    provide { std.sys.Stdio.Capture, Todos.InMemory, hello.clotapp.Live } {
+        let page = home_page()
+        assert page.contains("Welcome ") && page.contains("Your name")
+        assert page.contains("Nothing to do yet.") && !page.contains("<li ")
+    }
+}
+
+test "todos are added, ticked and removed" {
+    provide { std.sys.Stdio.Capture, Todos.InMemory, hello.clotapp.Live } {
+        add_todo(" Buy <milk> ")
+        add_todo("Water the plants")
+        add_todo("   ")
+        add_todo("x".repeat(401))
+        let page = home_page()
+        assert page.split("<li ").len() == 3
+        assert page.contains(">Buy &lt;milk&gt;</label>")
+
+        set_done(1, true)
+        assert Todos.list()[0].done && !Todos.list()[1].done
+        // Ticking it twice changes nothing.
+        set_done(1, true)
+        assert Todos.list()[0].done
+        set_done(9, true)
+
+        remove_todo(1)
+        assert Todos.list().len() == 1 && Todos.list()[0].title == "Water the plants"
+        // The next one doesn't get the number of one that is still there.
+        add_todo("Call Ada")
+        assert Todos.list()[1].id == 3
+    }
+}
