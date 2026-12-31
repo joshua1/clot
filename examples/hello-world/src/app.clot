@@ -125,6 +125,9 @@ fn todo_list(changes: Signal<u32>) -> View needs { Todos } {
     let _ = changes.get()
     let todos = Todos.list()
     let done = todos.filter { t => t.done }.len()
+    // `checked=(...)` is only how a box starts: once the visitor has clicked it, the browser leaves it alone.
+    // A bound `:checked` follows the list after that too, and stays in the page only if it reads a signal.
+    let follows = signal(true)
 
     view! {
         <p role="status" class="mt-6 text-sm text-muted-foreground">
@@ -140,6 +143,7 @@ fn todo_list(changes: Signal<u32>) -> View needs { Todos } {
         <ul class="mt-2 flex flex-col">
             for todo in todos {
                 let id = todo.id
+                let ticked = todo.done
                 let checkbox_id = "done-$id"
                 // With an id of its own, a row stays the same element when another one goes.
                 <li
@@ -149,7 +153,7 @@ fn todo_list(changes: Signal<u32>) -> View needs { Todos } {
                     ui.checkbox(
                         attrs: attributes! {
                             id=(checkbox_id)
-                            checked=(todo.done)
+                            :checked=$(if follows.get() { ticked } else { false })
                             @change=$(async |e: Event| {
                                 set_done(id, e.target.checked).await;
                                 changes.increment();
