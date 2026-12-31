@@ -31,6 +31,12 @@ test "what a page asks for has the headers of its connection" {
             .Err(_) => assert false
         }
         assert refused_with(request_for(t, kept, "GET", "/nowhere", [], "")) == 404
+        // As many as a connection can have, and still room for what the page adds.
+        let many = "Host: here\r\n"
+        for i in 1..t.max_headers { many.push("X-Added-$i: v\r\n") }
+        assert refused_with(request_for(t, many, "GET", "/live/3", [("content-type", "a"), ("x-topcoat-identity", "1"), ("x-topcoat-runtime", "true")], "")) == 200
+        let long = "Host: here\r\nX-Long: ${std.text.repeat("a", t.max_head)}\r\n"
+        assert refused_with(request_for(t, long, "GET", "/live/3?${std.text.repeat("a", 60_000)}", [], "")) == 200
         assert refused_with(request_for(t, kept, "PUT", "/live/3", [], "")) == 405
         assert refused_with(request_for(t, kept, "GET", "https://elsewhere.example/", [], "")) == 400
         assert refused_with(request_for(t, kept, "GET", "/live/3 HTTP/1.1\r\nX: y", [], "")) == 400

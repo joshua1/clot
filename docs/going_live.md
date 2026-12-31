@@ -14,7 +14,7 @@ Copy that program to the server. Have something start it again if it ends, such 
 
 ## What a proxy is for
 
-The app speaks HTTP/1.1 without encryption. Put a proxy such as Caddy or nginx in front of it for HTTPS and HTTP/2. The app then has to know how visitors reach it, for links that have to be whole addresses:
+The app speaks HTTP/1.1 without encryption. Put a proxy such as Caddy or nginx in front of it for HTTPS and HTTP/2. A proxy adds headers of its own, and clot takes 100 with each request: [`max_headers`](router.md#options) changes that. The app also has to know how visitors reach it, for links that have to be whole addresses:
 
 ```blood main
 pub fn main() fails { std.sys.IoError, http.RouteConflict, clotweb.BadBaseUrl } {
@@ -24,7 +24,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, clotweb.BadBaseUrl } 
 
 ## Compression
 
-Answers are compressed with gzip for browsers that take it, and files only once. A page with a `suspense` or a `live!` is compressed part by part. Event streams go as they are. A proxy that compresses can do it instead:
+Answers are compressed with gzip for browsers that take it, and files only once. clot's own browser script goes in Brotli, which is 8% smaller. A page with a `suspense` or a `live!` is compressed part by part. Event streams go as they are. A proxy that compresses can do it instead:
 
 ```blood main
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
@@ -33,7 +33,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 }
 ```
 
-`clotweb.Compression { level: .Balanced }` makes answers a little smaller and takes about six times as long for it.
+`clotweb.Compression { level: .Balanced }` makes answers a little smaller and takes about two and a half times as long for it.
 
 ## A CDN for the files
 

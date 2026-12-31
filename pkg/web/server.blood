@@ -401,7 +401,12 @@ pub struct Table {
     /// The address of the dev server, when `clot dev` runs the app.
     priv dev: str = ""
     priv compression: Compression = Compression {}
+    priv max_headers: u64 = MOST_HEADERS
+    priv max_head: u64 = LARGEST_HEAD
 }
+/// The header lines and the bytes a request's head can have when an app doesn't say.
+priv const MOST_HEADERS: u64 = 100
+priv const LARGEST_HEAD: u64 = 65_536
 pub fn table() -> Table needs { Pages } {
     let endpoints = Pages.endpoints()
     let public = try router_of(endpoints, false)
@@ -424,6 +429,7 @@ priv fn largest_body(t: Table) -> u64 {
     for e in t.endpoints { largest = std.num.max(largest, e.limit.bytes) }
     largest
 }
+priv fn limits_of(t: Table) -> http.Config { http.Config { max_body: largest_body(t), max_headers: t.max_headers, max_head: t.max_head } }
 
 /// The methods the app has at the address of `req`, when it's one of the app's.
 priv fn methods_at(t: Table, req: http.Request) -> Option<str> {
@@ -438,27 +444,19 @@ priv fn methods_at(t: Table, req: http.Request) -> Option<str> {
 /// What a request says about how its answer is sent, whatever the answer is.
 @derive(Copy)
 priv struct Wish {
-    /// An HTTP/1.0 client that asked to keep its connection. It waits for the server to say so too, which `http`
-    /// doesn't, so its connection ends with the answer.
-    priv waiting: bool = false
     priv gzip: bool = false
+    /// For what is there in Brotli already: see [[packed_script]].
+    priv brotli: bool = false
 }
 priv fn wish_of(req: http.Request, route: u32) -> Wish {
     // What is mounted beside the app sends its answers as it likes.
     let own = route >= ROUTE_SCRIPT && route != http.NO_ROUTE
-    Wish { waiting: req.head.minor == 0 && req.head.keep_alive, gzip: own && takes_gzip(req.header("accept-encoding") ?? "") }
-}
-/// Only `on_send` may end a connection, so the answer carries a mark that far.
-priv const LAST_MARK: str = "X-Clot-Last"
-priv fn parting(move r: http.Response, waiting: bool) -> http.Response { if waiting { r.with_header(LAST_MARK, "1") } else { r } }
-priv fn close_if_last(mut head: http.ResponseHead) {
-    if !head.headers.contains(LAST_MARK) { return }
-    head.headers.remove(LAST_MARK)
-    head.headers.set("Connection", "close") ?? ()
+    let accepts = if own { req.header("accept-encoding") ?? "" } else { "" }
+    Wish { gzip: takes(accepts, "gzip"), brotli: takes(accepts, "br") }
 }
 priv fn parted(move out: http.Outcome, w: Wish, c: Compression, l: Lines, flight: Reply) -> http.Outcome {
     match move out {
-        .Reply(r) => http.Outcome.Reply(parting(packed(move r, w.gzip, c), w.waiting))
+        .Reply(r) => http.Outcome.Reply(packed(move r, w.gzip, c))
         .Pull { head, flight: id } => {
             if c.gzip && !is_dense(head.headers.get("Content-Type") ?? "") && !head.headers.contains("Content-Encoding") {
                 head.headers.append("Vary", "Accept-Encoding") ?? ()
@@ -476,7 +474,7 @@ priv fn handled(t: Table, l: view Lines, meta: http.RequestMeta, mut req: http.R
     if meta.route_id == http.NO_ROUTE || meta.route_id < ROUTE_SCRIPT { return http.Exchange.handle(meta, mut req, body) }
     if meta.route_id == ROUTE_SCRIPT {
         let script = http.Response.text(200, RUNTIME_JS.clone()).with_content_type("text/javascript; charset=utf-8").with_header("Cache-Control", FOREVER)
-        return http.Outcome.Reply(packed_file(l, RUNTIME_PATH, script, w.gzip, t.compression))
+        return http.Outcome.Reply(packed_script(l, script, w, t.compression))
     }
     if meta.route_id == ROUTE_FILE {
         let name = req.param(0) ?? ""
@@ -499,16 +497,13 @@ pub layer Site(t: Table, l: view Lines): http.Exchange needs { Pages, http.Excha
         l.note_door(door)
         if door { return http.ExchangeHeadVerdict.Proceed }
         if meta.route_id == http.NO_ROUTE || meta.route_id < ROUTE_SCRIPT { return http.Exchange.check_head(meta, req) }
-        if refusal(route_of(meta, req, t.endpoints), req, t.endpoints) is .Some(no) { http.ExchangeHeadVerdict.Reply(parting(respond(no), wish_of(req, meta.route_id).waiting)) } else { http.ExchangeHeadVerdict.Proceed }
+        if refusal(route_of(meta, req, t.endpoints), req, t.endpoints) is .Some(no) { http.ExchangeHeadVerdict.Reply(respond(no)) } else { http.ExchangeHeadVerdict.Proceed }
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let w = wish_of(req, meta.route_id)
         parted(handled(t, l, meta, mut req, body, w), w, t.compression, l, reply_of(meta))
     }
-    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        close_if_last(mut head)
-        http.Exchange.on_send(meta, mut head)
-    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) { http.Exchange.on_send(meta, mut head) }
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         if meta.route_id >= ROUTE_PAGES && meta.route_id != http.NO_ROUTE { l.pull(reply_of(meta), mut out) } else { http.Exchange.pull(meta, flight, mut out) }
     }
@@ -614,7 +609,7 @@ pub fn request_of(req: http.TestReq) -> http.Request fails { http.TestReqError, 
 }
 priv fn ask_with(l: view Lines, req: http.TestReq) -> http.TestRes needs { Pages, std.sys.Stdio } {
     let t = table()
-    provide { OnlyPages } { provide { Site(t, l) } { http.call_exchange(req, http.Config { max_body: largest_body(t) }) } }
+    provide { OnlyPages } { provide { Site(t, l) } { http.call_exchange(req, limits_of(t)) } }
 }
 
 /// How an app is served.
@@ -641,6 +636,12 @@ pub struct Options {
     pub max_connections: u64 = 0
     /// Page requests taken at once. Beyond it the answer is 503, so a rush can't use up memory.
     pub max_in_flight: u64 = 1024
+    /// Header lines a request can have. Beyond it the answer is 431. Proxies and hosts add theirs to the 15 or so of
+    /// a browser.
+    pub max_headers: u64 = MOST_HEADERS
+    /// Bytes a request's address and headers can have together. Beyond it the answer is 431, or 414 when the address
+    /// alone is that long.
+    pub max_head: u64 = LARGEST_HEAD
     /// After Ctrl-C: how long answers and streams that are under way get to finish. 0 cuts them off.
     pub shutdown_ms: u64 = 5000
     /// How answers are compressed. `clotweb.Compression.disable()` leaves that to a proxy in front of the app.
@@ -682,7 +683,7 @@ priv fn check_with(l: view Lines, t: Table) needs { Pages, http.Exchange, std.sy
 pub fn start_with(options: Options) needs { Pages, http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let t = Table { dev: std.sys.Env.var("CLOT_DEV_URL") ?? "", compression: options.compression, ..table() }
+    let t = Table { dev: std.sys.Env.var("CLOT_DEV_URL") ?? "", compression: options.compression, max_headers: options.max_headers, max_head: options.max_head, ..table() }
     check_site(t)?
     let live = Pages.has_live()
     // The rest is for this thread, those that wait for others, and what an app starts itself. The threads for what
@@ -694,13 +695,28 @@ pub fn start_with(options: Options) needs { Pages, http.Exchange, std.sys.Net, s
     let call_lane = new_lane(options.max_in_flight)
     defer release_lane(move call_lane)
     let (addr, port) = listen_at(options)
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port, max_conns: asked_or(options.max_connections, MOST_OPEN), drain_ms: options.shutdown_ms, config: http.Config { max_body: largest_body(t) } })?
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port, max_conns: asked_or(options.max_connections, MOST_OPEN), drain_ms: options.shutdown_ms, config: limits_of(t) }) catch {
+        e => {
+            std.sys.Stdio.eprintln("clot can't start: ${no_port(e, "${std.sys.Ipv4Addr.from_bits(addr).text()}:$port")}")
+            fail e
+        }
+    }
     if t.dev.is_empty() { std.sys.Stdio.eprintln("clot is listening on http://${std.sys.Ipv4Addr.from_bits(addr).text()}:${server.port()}") } else { tell_ready(t.dev, addr, server.port()) }
     let many = live && Pages.is_many()
     let most = if many { asked_or(options.max_live, MOST_OPEN) } else { count.live }
     let l = new_lines(count.live, most, count.pages + count.regions, many, .Some(handle))
     defer release_lines(move l)
     serve(lane, call_lane, l, count, t, move server, signals)?
+}
+
+/// Why the app can't listen at `place`.
+priv fn no_port(e: std.sys.IoError, place: str) -> str {
+    match e.kind {
+        .Other { code } if code == std.os.EADDRINUSE => "another program listens on $place already"
+        .Other { code } if code == std.os.EADDRNOTAVAIL => "$place isn't an address of this machine"
+        .Denied | .NotPermitted => "this user may not listen on $place"
+        kind => "I can't listen on $place: ${kind.message()}"
+    }
 }
 
 /// Answers until a signal asks to stop, and then lets every thread finish what it has.

@@ -1,8 +1,10 @@
 namespace clotweb
 
-test "a browser says whether it takes gzip" {
-    for yes in ["gzip", "gzip, deflate, br, zstd", "br;q=1.0, GZIP;q=0.5", "*", "x-gzip"] { assert takes_gzip(yes) }
-    for no in ["", "br", "gzip;q=0", "identity", "*;q=0", "gzip;q=0, *"] { assert !takes_gzip(no) }
+test "a browser says whether it takes gzip and Brotli" {
+    for yes in ["gzip", "gzip, deflate, br, zstd", "br;q=1.0, GZIP;q=0.5", "*", "x-gzip"] { assert takes(yes, "gzip") }
+    for no in ["", "br", "gzip;q=0", "identity", "*;q=0", "gzip;q=0, *"] { assert !takes(no, "gzip") }
+    for yes in ["br", "gzip, deflate, br, zstd", "gzip, BR;q=0.1", "*"] { assert takes(yes, "br") }
+    for no in ["", "gzip", "br;q=0", "x-gzip", "gzip, br;q=0, *"] { assert !takes(no, "br") }
 }
 
 priv fn answer_of(content_type: str, size: u64) -> http.Response { http.Response.text(200, std.text.repeat("ab ", size / 3)).with_content_type(content_type) }
@@ -29,5 +31,20 @@ test "a file is compressed once" {
         let again = packed_file(l, "app.css", answer_of("text/css", 6000), true, Compression {})
         assert encoding(first) == "gzip" && first.body.as_bytes().len() < 100 && again.body == first.body
         assert encoding(packed_file(l, "app.css", answer_of("text/css", 3000), false, Compression {})) == ""
+    }
+}
+test "the browser script goes in Brotli, in gzip or as it is" {
+    with_lines() { l =>
+        let script = http.Response.text(200, RUNTIME_JS.clone()).with_content_type("text/javascript; charset=utf-8")
+        let small = packed_script(l, script.clone(), Wish { gzip: true, brotli: true }, Compression {})
+        let middle = packed_script(l, script.clone(), Wish { gzip: true }, Compression {})
+        assert encoding(small) == "br" && encoding(middle) == "gzip"
+        assert (small.header("Vary") ?? "") == "Accept-Encoding"
+        assert small.body.as_bytes().len() < middle.body.as_bytes().len()
+        // The second one asks for what is kept.
+        assert packed_script(l, script.clone(), Wish { brotli: true }, Compression {}).body == small.body
+        for plain in [packed_script(l, script.clone(), Wish {}, Compression {}), packed_script(l, script.clone(), Wish { gzip: true, brotli: true }, Compression.disable())] {
+            assert encoding(plain) == "" && plain.body == script.body
+        }
     }
 }

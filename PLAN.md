@@ -85,10 +85,9 @@ Size: about 125,000 lines of Rust including tests and docs, plus about 9,000 lin
 - **Not available from `pkg/http` today:**
   - the client's IP address
   - streaming uploads: a body is read in full first, up to the route's limit
-  - Brotli compression
   - HTTP/2 in the app server
 
-  A reverse proxy covers HTTP/2 and Brotli. The IP address needs a change in Blood itself.
+  A reverse proxy covers HTTP/2. The IP address needs a change in Blood itself.
 - **Slow regions have threads of their own**, 64 by default (`Options.region_workers`), so they never hold up a page. Blood allows about 254 threads per process.
 - **What stays open waits on a small stack of its own**, which Blood doesn't have. A little C in [stacks.c](pkg/web/stacks.c) adds it, so an app allows clot to use C (`allow_ffi: true`) and provides `clotweb.Stacks.Small`. 65,536 can be open in one program (`Options.max_live`), and the next one gets a 503. Topcoat has no such limit.
 - **About 500 waiting visitors share a thread at that number.** Each always goes on with the thread it began on, so code that waits for a database, a lock or `Clock.sleep` holds up the others there. In Topcoat, blocking code does the same to its workers.
@@ -113,7 +112,7 @@ Size: about 125,000 lines of Rust including tests and docs, plus about 9,000 lin
 - **The database speaks SQL.** Topcoat's example uses the Toasty ORM. In clot a query is `sql"SELECT … WHERE id = $id".query_as<Todo>()`, with values always sent apart from the SQL.
 - **Failures are printed in the terminal.** Topcoat leaves that to the app: its todo example says nothing when a route fails. clot prints the page or route and the kind of failure, such as `sql.Error.UniqueViolation`. That is all Blood's packages give, and for a type of the app's own it's only the name.
 - **Metadata that nothing shows doesn't compile.** Topcoat ignores a title when no layout has `metadata::tags()`.
-- **Answers are compressed with gzip only, at its fastest level.** Topcoat uses Brotli or gzip at a middle level, which makes them 10 to 25% smaller and takes three times the processor time for the whole answer. Event streams aren't compressed. Answers under 256 bytes go as they are; in Topcoat that is 32. Files are compressed once.
+- **Answers are compressed with gzip, at its fastest level.** Topcoat uses Brotli or gzip at a middle level, which makes them 10 to 25% smaller and takes three times the processor time for the whole answer. Event streams aren't compressed. Answers under 256 bytes go as they are; in Topcoat that is 32. Files are compressed once. Only the browser script goes in Brotli, made ahead of time at its highest level. For pages, the encoder that Blood has since 0.0.26 is no help: on the website's pages it takes 1.2 to 3 times as long as gzip's middle level, and they come out the same size.
 - **`with(...)` holds values, made once for each request** before the page runs. Topcoat makes them once for the app, and takes a function where they depend on the request. In clot they can use the parameters of the page. Routes and layers have no such values, and shards, procedures and parts that are sent late can't read them.
 - **What a function reads from around it is in its `needs`:** `Context<X>`, or `Memo` for `#[memoize]`. Topcoat takes both from `cx`.
 - **`#[memoize]` keeps only successes,** and doesn't notice when the context has changed since.
@@ -300,7 +299,7 @@ About a dozen Rust crates need no replacement, because they work around Rust's o
 
 | Need | Options | Recommendation |
 |---|---|---|
-| Brotli compression (`pkg/brotli` only decompresses) | [blood-brotli](https://github.com/arch-fan/blood-brotli), MIT; or gzip only | Done with gzip, using `std.compress`. Brotli can come later |
+| Brotli compression (`pkg/brotli` stops at level 6 and doesn't do parts) | [blood-brotli](https://github.com/arch-fan/blood-brotli), MIT, all 12 levels and parts; or gzip only | Done with gzip, using `std.compress`, and with Brotli for the browser script. blood-brotli could do the pages, and hasn't been measured on them yet |
 | Multipart uploads | [vein](https://github.com/igbanam/vein)'s `vein.mime`, MIT, whole body in memory; or our own streaming parser | Start from vein's. `pkg/http` can't stream uploads yet, so a streaming parser gains nothing today |
 | Sending mail | vein's `vein.mail`, MIT, attachments and STARTTLS; [blood-mail](https://github.com/adonm/blood-mail), Apache-2.0, implicit TLS only | Done: the SMTP part is vein's, copied in at a fixed commit with its licence. The mails themselves are our own code, to come out as Topcoat's do |
 | Locale data for numbers and dates | [parla-blood](https://github.com/parlajs/parla-blood), MIT; [BIntl](https://github.com/six-tech/BIntl), about 150 locales but **no licence**; generate from CLDR | Done: generated from CLDR |
@@ -612,7 +611,7 @@ These are in Topcoat and not in clot:
 - **Tools:** `ui init` and `ui remove`, and merging your changes with a newer component
 - **A test suite that compares `$(...)` with a real JavaScript engine.** What clot's tests cover is in [the same on both sides](docs/runtime/coherence.md).
 
-What could come next: Brotli, and a `suspense` that gives its thread to others while it waits.
+What could come next: Brotli for pages, and a `suspense` that gives its thread to others while it waits.
 
 The website with the guides, [site](site), is at <https://clot-docs.vercel.app>. Vercel builds it from [Dockerfile.vercel](Dockerfile.vercel): `vercel deploy --prod --project clot-docs` in this folder puts the current state online.
 
@@ -626,7 +625,6 @@ The website with the guides, [site](site), is at <https://clot-docs.vercel.app>.
 | One trap ends the server | A supervisor in `clot start` and `clot dev`, no trapping calls in clot, documented rules for apps |
 | Blood's TLS and cryptography are unaudited, by its own description | Put TLS at a reverse proxy. Don't use clot for real accounts or payments until that changes |
 | Community packages are days old | Pin exact versions, keep each behind a small interface, and prefer Blood's own packages |
-| clot's server takes at most 32 request headers, which some proxies exceed | `http.Config` has a setting for it since Blood 0.0.24, which clot doesn't use yet. The website has nginx in front |
 | Topcoat keeps moving | Port from commit `2a3ce694`, and review its changelog between phases |
 
 ## 9. Limits of this analysis

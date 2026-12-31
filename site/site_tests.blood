@@ -123,3 +123,15 @@ test "pages answer" {
         }
     }
 }
+
+test "the browser script is the same in Brotli" {
+    provide { std.sys.Stdio.Capture, site.Guides.Ready(library()), site.clotapp.Live } {
+        let page = clotweb.ask(http.TestReq.get("/")).body_text() ?? ""
+        let start = page.find("/_clot/runtime-")?
+        let path = page[start..page.find_from(".js", start)? + 3].clone()
+        let plain = clotweb.ask(http.TestReq.get(path))
+        let small = clotweb.ask(http.TestReq.get(path).header("Accept-Encoding", "gzip, deflate, br"))
+        assert small.header("Content-Encoding") == .Some("br")
+        assert brotli.decompress(small.body.view_of(), 1_000_000)? == plain.body.view_of().to_vec()
+    }
+}

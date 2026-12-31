@@ -332,7 +332,9 @@ priv fn request_for(t: Table, kept: str, method: str, path: str, headers: Vec<(s
     }
     rx.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
     let scan: u64 = 0
-    let wire = match http.next_request_with_limits(rx, mut scan, http.ConnLimits { max_body: ASK_MAX }) { .Whole { req } => req, _ => { return .Err(400) } }
+    // What is kept came in under the server's own limits, so it leaves as much room as a request has there.
+    let limits = http.ConnLimits { max_body: ASK_MAX, max_head: kept.len() + t.max_head, max_headers: t.max_headers + ASKED_WITH.len() + 1 }
+    let wire = match http.next_request_with_limits(rx, mut scan, limits) { .Whole { req } => req, _ => { return .Err(400) } }
     let req = http.Request.from_wire(wire, move rx)
     let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
     let .Some(router) = t.whole else { return .Err(500) }
