@@ -212,4 +212,4 @@ pub fn main() fails { sql.Error, std.sys.IoError, http.RouteConflict } {
 
 A query holds its thread until the answer is there. For how many can wait at once, see [threads](threads.md). In a `live!`, an event stream or a WebSocket, finish the query before you wait for anything else, and never wait inside a transaction.
 
-The example [sql-todo](../examples/sql-todo) is a small app with a database, and [demos/admin](../demos/admin) a larger one. The [sql package](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/sql) has more, such as many rows at once and partial updates.
+The example [sql-todo](../examples/sql-todo) is a small app with a database, and [demos/admin](../demos/admin) a larger one. The [sql package](https://github.com/anomalyco/blood/tree/v0.0.29/pkg/sql) has more, such as many rows at once and partial updates.

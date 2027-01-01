@@ -3,8 +3,8 @@
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git lld python3 rsync
 # The same Blood as in workspace.blood.
-ARG BLOOD=0.0.28
-ARG BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+ARG BLOOD=0.0.29
+ARG BLOOD_SHA256=9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083
 RUN curl -fsSLo /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz" \
     && echo "$BLOOD_SHA256  /tmp/blood.tar.gz" | sha256sum -c - \
     && mkdir /opt/blood && tar -xzf /tmp/blood.tar.gz -C /opt/blood && rm /tmp/blood.tar.gz

@@ -3,7 +3,7 @@
 /// database files; nothing else in here gets them.
 Workspace {
     members: ["pkg/*", "examples/*", "demos/*", "benchmarks/apps/*", "site"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
         Grant { source: .Blood, via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }

@@ -30,7 +30,7 @@ Package {
 ```text
 Workspace {
     members: [".", "clot/*"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
         Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] }

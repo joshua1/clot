@@ -113,7 +113,7 @@ To let pages of another website call, name it:
 
 Failures are reported in the terminal. `#[rpc(observer = MyObserver)]` sends them to your own `rpc.Observer`.
 
-blood-rpc 0.2.0 was made for Blood 0.0.23. Its queries and mutations work with 0.0.28, but its streams (`rpc.stream`) don't compile.
+blood-rpc 0.2.0 was made for Blood 0.0.23. Its queries and mutations work with 0.0.29, but its streams (`rpc.stream`) don't compile.
 
 ## Tests
 

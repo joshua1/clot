@@ -44,7 +44,7 @@ If you know Topcoat: the guides have the same names as its own, and many end wit
 
 ## Start an app
 
-You need Blood 0.0.28. clot isn't published yet, so build its command first:
+You need Blood 0.0.29. clot isn't published yet, so build its command first:
 
 ```sh
 git clone https://github.com/joshua1/clot.git
