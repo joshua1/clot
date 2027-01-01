@@ -6,7 +6,7 @@ The linked guides describe the APIs in this checkout, and every code block in th
 
 ## Start
 
-Needs Blood 0.0.28. `./scripts/dev.sh` makes `bin/clot`; then `clot new app --recommended`, `cd app`, `clot dev` (build, run, reload; port 3000, or `HOST`/`PORT`). `--minimal` is a small app without a database; without either, `clot new` asks. Edit `src/app.clot` and `src/app/`, never `gen/`. Compile only: `clot build`, then `blood check`, `blood test` or `blood build app.main`. Layout: `package.blood`, `workspace.blood`, `main.blood`, `src/*.clot`, `styles.css`, `clot/` (the app's copy of the packages). `clot add [htmx|datastar|alpine_ajax|openapi|l10n|mail|worker|rpc]` copies an optional package in and names it in `package.blood`. See [manual setup](docs/manual_setup.md), [creating an app](docs/cli/new.md).
+Needs Blood 0.0.29. `./scripts/dev.sh` makes `bin/clot`; then `clot new app --recommended`, `cd app`, `clot dev` (build, run, reload; port 3000, or `HOST`/`PORT`). `--minimal` is a small app without a database; without either, `clot new` asks. Edit `src/app.clot` and `src/app/`, never `gen/`. Compile only: `clot build`, then `blood check`, `blood test` or `blood build app.main`. Layout: `package.blood`, `workspace.blood`, `main.blood`, `src/*.clot`, `styles.css`, `clot/` (the app's copy of the packages). `clot add [htmx|datastar|alpine_ajax|openapi|l10n|mail|worker|rpc]` copies an optional package in and names it in `package.blood`. See [manual setup](docs/manual_setup.md), [creating an app](docs/cli/new.md).
 
 A `.clot` file starts with `namespace app` or `namespace app.part`:
 

@@ -222,12 +222,20 @@ Recommendation: clot depends on `pkg/sql` only. The project template can offer s
 - **Pin 0.0.23 and upgrade on purpose** (recommended). Blood can pin the compiler per project. Upgrade between phases, with the full test suite as the gate.
 - **Follow every release:** newest features sooner, but every release can break the build.
 
-Decided: pinned, first to 0.0.23. On 30 December 2026 clot moved to 0.0.28, with the full test suite, the guides and the website's image as the gate.
+Decided: pinned, first to 0.0.23. On 30 December 2026 clot moved to 0.0.28, with the full test suite, the guides and the website's image as the gate. On 1 January 2027 it moved to 0.0.29 in the same way.
+
+What 0.0.28 changed:
 
 - **TLS is now the app's choice.** `mail` and `sql.pg` ask for a `tls.Tls` layer, and `sql.pg` for a `crypto.Crypto` one too: `tls.Unaudited` is written in Blood, `tls.awslc` uses Amazon's AWS-LC.
 - **SQLite asks for random numbers,** so its permissions include `.Random`, and tests provide `std.sys.Random.Live`.
 - **Permissions in `workspace.blood` name their source:** `Grant { source: .Blood, ... }`.
 - **Streams of blood-rpc 0.2.0 don't compile any more.** It takes `std.Storable` in two places there: `Router.stream` and `Client.stream`. Until a new version has it, `blood check` without a folder refuses those two functions of blood-rpc.
+
+What 0.0.29 changed:
+
+- **Taking over a WebSocket's connection can fail,** when it isn't a socket of this machine. clot then closes it and gives its place back.
+- **What Blood keeps for each thread is laid out as before,** so the list in [stacks.c](pkg/web/stacks.c) still holds. To check it at the next upgrade, compare `std/rt/mem.blood` in Blood's repository between the two versions.
+- **Conditions from `sql.where_all` and its relatives come in brackets.** They mean the same, and nothing in clot compares the text.
 
 ### Decision 10: remote procedure calls
 
@@ -619,7 +627,7 @@ The website with the guides, [site](site), is at <https://clot-docs.vercel.app>.
 
 | Risk | What we do about it |
 |---|---|
-| Small stacks rely on how Blood 0.0.28 keeps things for each thread | A program doesn't link when a name has changed. Check the list in [stacks.c](pkg/web/stacks.c), and run [stacks_tests.blood](pkg/web/stacks_tests.blood), with every upgrade |
+| Small stacks rely on how Blood 0.0.29 keeps things for each thread | A program doesn't link when a name has changed. Check the list in [stacks.c](pkg/web/stacks.c), and run [stacks_tests.blood](pkg/web/stacks_tests.blood), with every upgrade |
 | Blood is pre-alpha: five releases between 22 and 25 December | Pin the version, and upgrade between phases only |
 | Server and browser disagree on an expression | The coherence suite from phase 1, before the expression language grows |
 | One trap ends the server | A supervisor in `clot start` and `clot dev`, no trapping calls in clot, documented rules for apps |

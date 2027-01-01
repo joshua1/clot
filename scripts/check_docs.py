@@ -87,9 +87,13 @@ def check(doc):
             print(f"{doc.relative_to(root)}:{line}: clot refuses it\n{textwrap.indent((made.stdout + made.stderr).replace(str(place) + '/', ''), '    ')}")
             shutil.rmtree(place)
     env = {**os.environ, "PATH": f"{pathlib.Path.home()}/.blood/bin:{os.environ['PATH']}"}
-    # Blood's packages are the same for every document.
-    if not (space / "package.lock").exists():
+    # Blood's packages are the same for every document, so one lock file, for this version of Blood, serves them all.
+    shared = root / ".stage" / f"docs-{toolchain}.lock"
+    if not shared.exists():
+        (space / "package.lock").unlink(missing_ok=True)
         subprocess.run(["blood", "pkg", "lock"], cwd=space, env=env, capture_output=True, stdin=subprocess.DEVNULL)
+        if (space / "package.lock").exists(): shutil.copy(space / "package.lock", shared)
+    else: shutil.copy(shared, space / "package.lock")
     done = subprocess.run(["blood", "check", "--all-errors"], cwd=space, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if done.returncode != 0:
         ok = False

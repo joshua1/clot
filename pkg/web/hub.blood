@@ -465,14 +465,18 @@ priv fn finish_socket(mut b: Board, serial: u64, status: u16) {
     if !p.dropped { b.sockets.insert(serial, p); mark_due(mut b, serial) }
 }
 
-/// Takes over a connection.
-priv fn admit(move a: Arrival, now: u64) -> Conn needs { std.sys.Net } {
+/// Takes over a connection. One that isn't a socket can't be waited for, and is given up.
+priv fn admit(l: Lines, move a: Arrival, now: u64) -> Option<Conn> needs { std.sys.Net } {
     let Arrival { wire, serial, app, headers, refused } = move a
-    let (fd, rx) = wire.into_fd()
-    std.sys.Net.set_nonblocking(fd, true) ?? ()
-    let c = Conn { fd, serial, app, headers, rx, tx: std.bytes.Bytes.new(), parts: std.bytes.Bytes.new(), runs: [], heard_at: now, watched: std.sys.Interest.empty() }
-    if refused { say_bye(mut c, CloseFrame { code: 1013 }, now) }
-    c
+    match wire.into_fd() {
+        .Ok((fd, rx)) => {
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            let c = Conn { fd, serial, app, headers, rx, tx: std.bytes.Bytes.new(), parts: std.bytes.Bytes.new(), runs: [], heard_at: now, watched: std.sys.Interest.empty() }
+            if refused { say_bye(mut c, CloseFrame { code: 1013 }, now) }
+            .Some(c)
+        }
+        .Err(other) => { other.close(); leave(l, serial, app); .None }
+    }
 }
 /// Watches a connection for what it waits for now.
 priv fn watch(mut poller: std.sys.Poller, mut c: Conn) needs { std.sys.Poll } {
@@ -493,6 +497,11 @@ priv fn drop_conn(l: Lines, mut poller: std.sys.Poller, move c: Conn) needs { st
 priv fn let_go_of(l: Lines, move c: Conn) -> std.os.Fd {
     let Conn { fd, serial, app, runs, headers: _, rx: _, tx: _, parts: _, kind: _, closing: _, parting: _, dead: _, heard_at: _, asked: _, watched: _, paused: _ } = move c
     for r in runs { l.forget(r.1) }
+    leave(l, serial, app)
+    fd
+}
+/// Gives back a connection's place, and tells the route that answers it that it's gone.
+priv fn leave(l: Lines, serial: u64, app: bool) {
     l.board.with { mut b =>
         b.sockets_open -= 1
         if app { if b.sockets.remove(serial) is .Some(p) {
@@ -502,7 +511,6 @@ priv fn let_go_of(l: Lines, move c: Conn) -> std.os.Fd {
             if !p.done { b.sockets.insert(serial, p) }
         } }
     }
-    fd
 }
 
 /// Sends what keeps quiet event streams alive.
@@ -566,9 +574,10 @@ priv fn hub_loop(l: view Lines, pages: view Lane, t: Table, mut poller: std.sys.
         loop { match l.arrivals.try_recv() {
             .Ok(a) => {
                 let serial = a.serial
+                let .Some(c) = admit(l, move a, now) else { continue }
                 let _ = due.insert(serial)
                 at.insert(serial, conns.len())
-                conns.push_linear(admit(move a, now))
+                conns.push_linear(c)
                 // What it sent along with its handshake.
                 take_frames(l, pages, t, mut conns[conns.len() - 1], now)
             }

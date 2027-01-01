@@ -2,7 +2,7 @@ namespace clotrpc
 
 const ECHO: rpc.Proc<str, str> = rpc.query("echo", "Says it again.")
 const SAVE: rpc.Proc<str, u64> = rpc.mutation("save", "Fails.")
-// Streams aren't here: those of blood-rpc 0.2.0 don't compile with Blood 0.0.28.
+// Streams aren't here: those of blood-rpc 0.2.0 don't compile with Blood 0.0.29.
 
 priv layer Api: rpc.App {
     fn routes(mut r: rpc.Router, _req: http.Request) fails { rpc.Error } {
