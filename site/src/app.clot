@@ -266,7 +266,7 @@ fn home() -> View needs { Guides } {
         header_bar(path: "")
         <main id="the-text" class="home">
             <div class="opening">
-                <h1>"Write HTML in Blood"</h1>
+                <h1>"Full Stack Web Framework in Blood"</h1>
                 <p>
                     "Clot is a web framework for "
                     <a href="https://blood-lang.org">"Blood"</a>
