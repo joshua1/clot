@@ -19,8 +19,8 @@ const MONO: Font = fontsource_font!(
 
 #[layout("/", with(
     Metadata.new()
-        .title("Clot, a web framework for Blood")
-        .description("Clot is a web framework for Blood. You write HTML directly in Blood, and clot compiles it ahead of time.")
+        .title("Clot, a full stack web framework in Blood")
+        .description("Clot is a full stack web framework in Blood: pages rendered on the server, interaction without writing JavaScript, live updates, databases, sessions and UI components.")
 ))]
 fn shell(slot: Slot) -> View needs { Guides } fails { Error } {
     view! {
