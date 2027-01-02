@@ -335,7 +335,7 @@ One repository, with separate packages so an app takes only what it needs. The c
 
 | Package | Contents | Topcoat crates |
 |---|---|---|
-| `clot` | What an app adds: re-exports and `clot.start` | `topcoat` |
+| `clotweb` | What an app adds: re-exports and `clotweb.start`. It isn't `clot`, because [an ORM](https://github.com/elcoosp/clot) has that package name | `topcoat` |
 | `clotc` | The compiler: `.clot` files to Blood, including `$(...)` to JavaScript | `view/grammar`, `runtime/grammar` |
 | `clot.view` | Output, components, attributes, regions | `view`, part of `core` |
 | `clot.router` | Routes, layouts, layers, errors, links, forms, uploads, origin checks | `router` |

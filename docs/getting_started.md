@@ -43,4 +43,12 @@ The tables of the database come from `migrations()` in `main.blood`, which run w
 HOST=0.0.0.0 PORT=8080 clot dev
 ```
 
-Next, read about [routing](router.md) and [views](view.md), or choose a topic from the [list of guides](../README.md#guides). When the app is ready for others, see [going live](going_live.md).
+## Why the code says `clotweb`
+
+The framework is called clot, and its main package is `clotweb`. You see that name in `main.blood`, as in `clotweb.start(3000)`, and in front of some functions, such as `clotweb.cookies()`. In `.clot` files many names work without it, such as `Cookies` and `Metadata`.
+
+The package isn't called `clot` because [an ORM for Blood](https://github.com/elcoosp/clot), a separate project, already uses that name. Blood doesn't let an app depend on two packages with the same name, so clot's has one of its own.
+
+## Where to go next
+
+Read about [routing](router.md) and [views](view.md), or choose a topic from the [list of guides](../README.md#guides). When the app is ready for others, see [going live](going_live.md).
